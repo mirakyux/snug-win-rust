@@ -17,6 +17,15 @@ Snug 在被控电脑上创建独立的虚拟屏幕。通过 UU 远程切换到�
 
 这是独立维护的 Rust 版，参考 macOS 原版 Snug 和 Windows 社区版 SnugWin。应用和虚拟显示驱动在同一仓库维护，随单个 EXE 交付。 [Snug 原项目](https://github.com/zephyr4123/snug) · [SnugWin 社区版](https://github.com/nicocart/snug-win)
 
+## 界面预览
+
+<p align="center">
+  <img src="docs/images/mobile-library.png" width="260" alt="手机屏的应用资源库，包含搜索和运行中、全部两个页签">
+  <img src="docs/images/mobile-settings.png" width="260" alt="手机端的屏幕设置，包含显示模式和分辨率">
+  <br>
+  手机端的应用资源库和屏幕设置
+</p>
+
 ## 下载与安装
 
 发布包面向 Windows x64。实际安装和远控验证以 Windows 11 x64 和网易 UU 远程为主。 [发布页](https://github.com/mirakyux/snug-win-rust/releases/latest)
@@ -46,6 +55,12 @@ Snug 在被控电脑上创建独立的虚拟屏幕。通过 UU 远程切换到�
 | 虚拟屏投影 | 从桌面设置或托盘打开在线虚拟屏的投影。点击画面可在虚拟屏的对应位置单击。 |
 
 要改变虚拟屏上 QQ 或资源管理器等应用的显示大小，可在 Snug 的屏幕设置中查看当前缩放并打开 Windows 显示设置。选中这块 Snug 虚拟屏，再调整系统缩放。桌面设置跟随所在实体屏的缩放，手机界面使用独立缩放。 [画面与字号设置](docs/usage.md#缩放和字号)
+
+<p align="center">
+  <img src="docs/images/desktop-display-settings.png" width="640" alt="Snug 桌面设置的屏幕详情，展示虚拟屏缩放、分辨率和应用按钮">
+  <br>
+  Windows 桌面设置中的虚拟屏详情
+</p>
 
 ## 登录自启、更新与排障
 
