@@ -1,139 +1,74 @@
-# Snug for Windows
+<p align="center"><img src="crates/snug-app/assets/snugwin-logo.png" width="112" height="112" alt="Snug for Windows 图标"></p>
 
-Snug 是配合网易 UU 远程使用的 Windows 工具。它在电脑上创建虚拟手机屏，把选中的窗口放到屏上，方便在手机上操作。
+<h1 align="center">Snug for Windows</h1>
 
-这是独立维护的 Rust 重写版，交付内嵌虚拟显示器驱动的单个 EXE。 [更新记录](CHANGELOG.md)
+<p align="center">
+  用手机和平板远程操作 Windows 应用。<br>
+  手机、平板和电脑虚拟屏 · 触屏手势 · 应用资源库
+</p>
 
-## macOS Snug 功能对齐
+<p align="center">
+  <a href="https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe"><strong>下载 snug.exe</strong></a>
+  · <a href="https://github.com/mirakyux/snug-win-rust/releases/latest">发布说明与证书</a>
+  · <a href="docs/usage.md">使用指南</a>
+</p>
 
-| macOS Snug 版本 | Windows 开发版功能 |
+Snug 在被控电脑上创建独立的虚拟屏幕。通过 UU 远程切换到这块屏幕，再从 Snug 的应用资源库选择窗口，即可在手机或平板上操作 QQ、浏览器和其他 Windows 应用。控制端使用远控客户端，Snug 安装在被控电脑上。
+
+这是独立维护的 Rust 版，参考 macOS 原版 Snug 和 Windows 社区版 SnugWin。应用和虚拟显示驱动在同一仓库维护，随单个 EXE 交付。 [Snug 原项目](https://github.com/zephyr4123/snug) · [SnugWin 社区版](https://github.com/nicocart/snug-win)
+
+## 下载与安装
+
+发布包面向 Windows x64。实际安装和远控验证以 Windows 11 x64 和网易 UU 远程为主。 [发布页](https://github.com/mirakyux/snug-win-rust/releases/latest)
+
+1. 下载 **snug.exe**，放到当前用户有写入权限的固定目录。
+2. v1.4.0 的程序和内嵌驱动使用项目自签证书。在发布页下载 `Snug-Self-Signed.cer`，核对其 SHA-256，再按 Windows 的测试证书说明配置被控电脑的证书信任。驱动能否安装还取决于该电脑的签名策略。 [v1.4.0 发布说明](https://github.com/mirakyux/snug-win-rust/releases/tag/v1.4.0) · [Microsoft 测试证书说明](https://learn.microsoft.com/zh-cn/windows-hardware/drivers/install/installing-test-certificates)
+3. 双击 **snug.exe**，在 Windows 权限提示中允许以管理员身份运行。Snug 会在后台准备驱动，启动后可从系统托盘打开设置。
+
+升级已有安装时，先从托盘退出旧版，再替换 EXE 并启动新版本。
+
+## 快速上手
+
+1. 在电脑和手机上安装并打开 UU 远程，在电脑上启动 Snug。 [网易 UU 远程](https://uuyc.163.com/)
+2. 双击 Snug 托盘图标打开桌面设置。在「屏幕 → 手机屏显示」选择「连接时显示」。
+3. 从手机连入电脑，在 UU 的屏幕列表切换到「Snug 手机屏」。
+4. 在屏上的应用资源库轻点应用或窗口。轻点底部指示条可以返回列表并切换窗口。
+5. 断开连接后，Snug 会还原窗口并按显示模式撤下虚拟屏。需要提前建屏时，可以把显示模式改为「始终显示」。
+
+## 屏幕、手势与字号
+
+| 功能 | 使用方式 |
 | --- | --- |
-| [v2.9.0](https://github.com/zephyr4123/snug/releases/tag/v2.9.0) | 电脑虚拟屏的左缘 App 资源库，支持按窗口位置分组、搜索、切换和移动窗口。 |
-| [v2.8.2](https://github.com/zephyr4123/snug/releases/tag/v2.8.2) | 跟进 UU 切屏防误断。接入 Windows 捕获监视后，同一会话短暂重建抓屏时会保留连接状态。 |
-| [v2.8.0](https://github.com/zephyr4123/snug/releases/tag/v2.8.0) | CrossDesk 连接检测和绝对鼠标手势仍处于实验阶段，默认关闭。 |
+| 手机、平板和电脑屏 | 在「屏幕」中添加对应类型。默认手机竖屏是 1080 × 1920。可按常用预设或自定义宽高配置，也可分别添加竖屏和横屏。 |
+| 固定分辨率 | 在屏幕详情页点击「应用分辨率」才会更改已配置的尺寸。打开或切换应用时沿用当前分辨率，升级会保留既有尺寸。 |
+| 触屏手势 | 在「交互」中按需开启单指滚动、长按拖选或长按触发右键。 |
+| 应用资源库 | 可浏览运行中的窗口、搜索或打开应用。电脑虚拟屏可从左边缘打开资源库，切换或移入窗口。 |
+| 虚拟屏投影 | 从桌面设置或托盘打开在线虚拟屏的投影。点击画面可在虚拟屏的对应位置单击。 |
 
-## 下载
+要改变虚拟屏上 QQ 或资源管理器等应用的显示大小，可在 Snug 的屏幕设置中查看当前缩放并打开 Windows 显示设置。选中这块 Snug 虚拟屏，再调整系统缩放。桌面设置跟随所在实体屏的缩放，手机界面使用独立缩放。 [画面与字号设置](docs/usage.md#缩放和字号)
 
-从 [GitHub Releases](https://github.com/mirakyux/snug-win-rust/releases/latest) 下载 `snug.exe`。
-把文件放在当前用户可写的目录，双击即可启动。程序内嵌虚拟显示器驱动安装包和安装脚本。
+## 登录自启、更新与排障
 
-从资源管理器手动打开 Snug 时，Windows 会在主界面启动前通过 UAC 请求管理员权限。已用管理员身份启动时，Snug 直接打开，并在后台准备驱动连接。
+- **登录自启**。用当前管理员账户打开 Snug，在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。该账户下次登录时，Windows 任务计划程序会直接以管理员权限在后台启动 Snug。
+- **检查更新**。在「通用 → 更新与关于」点击「检查更新」。如果当前实例由登录任务启动，从平时使用的 EXE 打开新版，以同步登录启动副本。 [更新说明](docs/usage.md#登录自启与更新)
+- **虚拟屏未出现**。打开「通用 → 驱动与日志」查看组件状态，选择「重试连接」或「安装或修复驱动」。更改分辨率后，如果 UU 点按位置偏移，在 UU 中切换到另一块屏再切回来。 [排障步骤](docs/usage.md#排查常见问题)
 
-也可以在仓库目录运行 `pwsh -File scripts/install-windows.ps1`。脚本从 GitHub Releases 下载 `snug.exe`，核对 SHA-256 后放到 `%LOCALAPPDATA%\Programs\Snug`。覆盖同一路径的旧版本前，请先从托盘退出 Snug。
+## 兼容性
 
-### CrossDesk（实验性）
+- 可以配置多块虚拟屏。Snug 在同一时刻创建当前选中的屏幕。 [多屏使用与实现](docs/multi-screen.md)
+- CrossDesk 接入处于实验阶段，默认关闭。在「通用 → 偏好」启用后，可在手机端尝试「绝对鼠标」模式。手机连入、切屏和断开仍待完整实机验证。 [实机验收](docs/acceptance.md)
 
-在「桌面设置 → 通用 → 偏好」开启「启用 CrossDesk（实验性）」。如果 CrossDesk 未发现虚拟屏，在「屏幕 → 手机屏显示」选「始终显示」，等虚拟屏就绪后重启 CrossDesk，再从控制端选屏。手机端可选绝对鼠标以尝试触控。
+## 开发
 
-会话检测适用于同一 Windows 登录会话中的 CrossDesk 桌面程序。手机连入、常驻主机识屏、切屏和断开仍待真机验证。
-
-## 虚拟显示器驱动
-
-Snug 用 virtual-display-rs 创建和撤销手机屏，由 Windows 设置实际显示模式，UU 负责采集和传输画面。Snug 为手机屏配置固定分辨率和 60 Hz，应用切换时保持当前分辨率。
-
-在「通用 → 驱动与日志」可查看虚拟显示组件的状态。连接中断时，可在实体屏上点「重试连接」，也可在同一页修复组件或展开日志。分辨率应用失败时，屏幕详情页允许重新应用同一尺寸。
-
-如需登录 Windows 后无人值守，用当前 Windows 管理员账户打开 Snug 并完成 UAC 确认，然后在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。此后登录同一账户，任务计划程序会以管理员权限在后台启动 Snug，无需再次确认 UAC。升级前已开启登录自启的用户，退出旧版后手动打开新版即可迁移已有任务。取消勾选会停止登录自启。
-
-Snug 在同一仓库维护虚拟显示驱动。正式构建将已通过签名和完整性校验的驱动包内嵌到 Snug EXE。见 [驱动构建与验收](driver/README.md)。
-
-手动启动时，Snug 会安装缺失的驱动或升级旧版驱动。登录自启只连接已安装的驱动，避免登录期间切换显示设备。
-
-## 更新
-
-在设置的「通用 → 更新与关于」中点击「检查更新」，或开启「启动时自动检查新版本」。程序默认查询本仓库的 GitHub Releases。
-找到更高版本后，可从程序内切换到普通权限安装更新。安装需要 EXE 所在目录可写。从登录自启启动时，打开日常使用的 Snug EXE 安装更新，再手动打开新版以同步启动副本。受保护安装目录中的 EXE 需由管理员手动替换。
-
-## 目录
-
-```text
-crates/
-  snug-core/   纯逻辑层，零 Win32 依赖（geometry / screen_fit / touch / scrolling /
-               phone_models / config / record / left_behind / crop / zoom / store /
-               screen_plan / desk 状态机）
-  snug-win/    Windows 平台层（虚拟屏 IPC + CCD、DWM 搬窗、底层鼠标钩子、UIA、
-               shell 图标、截图、UU 连接探测、自动更新）
-  snug-app/    托盘程序与手机屏界面（egui/eframe）
-assets/
-  phone-models.json   手机、平板和电脑机型库
-  *.ico               应用与托盘图标
-docs/                 移植对照、验收单、多屏与线程模型、体积预算
-driver/               虚拟显示器驱动安装脚本
-references/           上游源码的浅克隆，仅供对照，已在 .gitignore 中
-```
-
-## 功能
-
-手机屏资源库包含「运行中」「全部」和搜索。运行中的 App 卡片直接列出窗口，全部应用采用四列网格，横屏显示 App 和窗口双栏。设置包含「屏幕」「交互」和「通用」，更新、驱动和日志位于「通用」。
-
-双击托盘图标或选择「打开桌面设置」，可在实体屏上打开带侧栏和紧凑表单的桌面设置。桌面与手机面板共用配置，分辨率在点击「应用分辨率」后同步生效。
-
-在「屏幕 → 手机屏显示」或托盘的「手机屏显示」菜单中，可选择「关闭」「连接时显示」或「始终显示」。「连接时显示」会在远控连入后建屏，会话结束后撤屏。「始终显示」在 Snug 运行时保持已启用的虚拟屏可用，退出 Snug 时撤屏。显示方式会保存，下次启动继续使用。
-
-在桌面设置的「屏幕」页或托盘菜单打开「虚拟屏投影」，即可查看当前在线虚拟屏。单击画面会在虚拟屏的对应位置执行一次左键点击。托盘菜单也可直达「驱动与日志」。
-
-在「屏幕」中添加并启用「电脑」类型的虚拟屏，然后从屏幕菜单切换过去。点击电脑虚拟屏左缘的「应用资源库」，可切换到这块屏上的窗口、移入其他位置的窗口或打开应用。搜索框支持应用名、窗口标题和拼音，按 Enter 执行第一项。移入的窗口可从资源库还原。屏幕名称可在桌面设置的屏幕详情中修改。
-
-当 UU 缩到托盘时，Snug 可根据服务端持续的硬件视频编码判断有远控连入。接入可选的 UU 捕获监视后，同一会话短暂重建抓屏时会保留连接状态，减少切屏误断。打开已运行的单实例应用时，Snug 也会尝试接续它唤醒的已有窗口。 [捕获监视与真机验收](docs/acceptance.md)
-
-桌面可运行 `snug.exe --preview` 查看界面。预览中的资源库动作不会启动、关闭或搬移应用；设置仍可修改真实配置或执行系统操作。
-实际手机屏按物理短边统一缩放。桌面预览用于检查布局，真实远控操作仍需验收。
-
-可直接指定预览页面，并保存当前程序视口的 PNG 截图：
+仓库默认分支 `main` 保留稳定代码，日常开发在 `dev` 进行。开发环境使用 Rust 1.89 或更高版本、MSVC 工具链和 Windows SDK。
 
 ```powershell
-snug.exe --preview-all
-snug.exe --preview-search=edge
-snug.exe --preview-settings=screens    # 也可选 interaction、general 或 diagnostics
-snug.exe --preview --preview-output=preview.png
+cargo test --workspace --locked
+cargo build --release -p snug-app --locked
 ```
 
-`--preview-output` 使用 egui 的帧缓冲截图，约 3 秒后写入指定路径；可与上述页面参数组合使用。输出目录需事先存在。
-
-屏幕直接按分辨率配置，不必选择机型。新屏默认 1080×1920，提供常见竖屏、横屏、平板预设和自定义宽高；点击“应用分辨率”才生效，应用切换不会改变分辨率。旧配置保留原有像素尺寸。
-
-登录自启任务 `SnugWinAutoStart-<SID>` 在该账户登录 20 秒后，以最高可用权限运行 `System32` 下受保护的启动副本，并传入 `--minimized`。Snug 后台常驻托盘，手机屏就绪时再显示界面。
-
-与原版的差别与取舍理由集中在 [`docs/upstream-watch.md`](docs/upstream-watch.md)；
-多屏形态（单窗口 + 屏幕菜单切换）见 [`docs/multi-screen.md`](docs/multi-screen.md)；
-线程与锁纪律见 [`docs/desk-threading.md`](docs/desk-threading.md)。
-本轮响应优化、编译体积对照与验证边界见 [`docs/optimization-20261119.md`](docs/optimization-20261119.md)。
-
-## 构建
-
-需要 Rust（stable 1.89+，edition 2024）+ MSVC 工具链 + Windows SDK。
-
-```powershell
-pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
-cargo test --workspace
-cargo build --release -p snug-app --features bundled-driver
-pwsh -File scripts/build-release.ps1    # dist/snug.exe；另保留自动更新 zip 与校验和
-```
-
-`target\release\snug.exe` 正在运行时无法被覆盖，验证构建可用独立目录：
-
-```powershell
-cargo build --release -p snug-app --offline --features bundled-driver --target-dir target\release-check
-```
-
-## 发版
-
-在 GitHub Actions 中运行 `Release`。工作流依据 `Cargo.toml` 的版本构建和打包，通过检查后创建 Release 草稿。
-验收同一份 EXE 后，运行 `Publish verified draft` 校验并公开草稿。发布页提供单个含驱动的 EXE，以及应用内更新所需的 ZIP 和校验和。
-
-本地等价流程与资产命名规则见 [docs/release.md](docs/release.md)。
-
-## 文档
-
-- [docs/acceptance.md](docs/acceptance.md) — 真机与更新验收
-- [docs/release.md](docs/release.md) — 发版流程（版本号、门禁、资产名、更新源）
-- [docs/real-machine-test.md](docs/real-machine-test.md) — 真机测试记录
-- [docs/display-parity.md](docs/display-parity.md) — 虚拟屏链路与原版逐行对拍
-- [docs/ui-parity.md](docs/ui-parity.md) — 界面与原版对照
-- [docs/ui-fusion-20261122.md](docs/ui-fusion-20261122.md) — 界面融合与验证记录
-- [docs/size-budget.md](docs/size-budget.md) — 体积预算与已做的取舍
-- [docs/quality.md](docs/quality.md) — 质量门禁（rustc 零警告、clippy 怎么用）
+上述命令构建开发用程序。将驱动嵌入 EXE 前，先准备与源码对应的已签名驱动归档。 [驱动构建](driver/README.md) · [打包与发布](docs/release.md) · [更新记录](CHANGELOG.md)
 
 ## 许可
 
-Snug 应用与仓库内维护的虚拟显示驱动使用 MIT 许可证。详见 [应用许可证](LICENSE) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。
+Snug 及仓库维护的虚拟显示驱动采用 MIT 许可证。 [应用许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
