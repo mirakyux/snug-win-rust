@@ -7,11 +7,11 @@
 
 ```powershell
 # 1) 改 Cargo.toml 的 [workspace.package] version
-# 2) 编译前取官方驱动包（3 MB，核对 SHA-256；已存在且哈希正确就跳过）
-pwsh -File scripts\fetch-driver.ps1
+# 2) 校验当前 Snug 源码对应的已签名驱动包
+pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
 
 # 3) 构建（target\release\snug.exe 正在运行时占用文件，用独立目录）
-cargo build --release -p snug-app --offline --target-dir target\release-check
+cargo build --release -p snug-app --offline --features bundled-driver --target-dir target\release-check
 
 # 4) 生成 dist\snug.exe、更新 ZIP 与 checksums.txt，并核对更新源
 pwsh -File scripts\build-release.ps1 -Exe target\release-check\release\snug.exe -ReleasesRepo mirakyux/snug-win-rust
@@ -20,7 +20,7 @@ pwsh -File scripts\build-release.ps1 -Exe target\release-check\release\snug.exe 
 pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe -ReleasesRepo mirakyux/snug-win-rust
 ```
 
-驱动 ZIP 必须在编译前就绪，Rust 会把它和安装脚本原样嵌入 exe。
+正式构建把驱动 ZIP、清单和脚本嵌入 EXE。普通 Cargo 构建可以连接已有驱动，安装与修复需要带 `bundled-driver` 特性的构建。
 打包必须在门禁前完成，门禁会核对 `dist` 里的文件和校验和。
 
 产物：
@@ -40,13 +40,9 @@ snug.exe
 日常交付只需 `snug.exe`。驱动包和带 BOM 的安装脚本已嵌入程序，缺少驱动时在后台
 释放到独占临时目录并调用原安装脚本；正常结束后清理临时目录。
 设置页的安装/修复也使用同一内嵌包。机型库同时内嵌，无需带 `assets\`。
-默认安装包来自 [virtual-display-rs v0.3.1](https://github.com/MolotovCherry/virtual-display-rs/releases/tag/v0.3.1)，
-版本与三个哈希写死在 `scripts/fetch-driver.ps1` 和 `driver/Install-SnugDriver.ps1` 两处，
-升级驱动要同时改这两处，更新 `driver.rs` 的固定哈希回归断言，并重跑真机验收。
+驱动源码与应用一同维护。使用 [build-driver.ps1](../scripts/build-driver.ps1) 生成驱动，再按 Windows 驱动签名流程签署对应源码的包。归档根目录放 `VirtualDisplayDriver.dll`、`VirtualDisplayDriver.inf`、`VirtualDisplayDriver.cat` 和两份许可证。将审核通过的 ZIP 放到 `driver/release/virtual-desktop-driver-installer-x64.zip`，在 [source.lock.json](../driver/source.lock.json) 登记该归档的 `releaseArchiveSha256` 和对应的 `releaseSourceTreeSha256`。准备脚本核对锁定的源码、INF/DLL 版本和签名目录，并生成内嵌清单。缺少正式签名包时发布构建会停止。
 
-驱动源码随项目维护于 [vendor/virtual-display-rs](../vendor/virtual-display-rs/)，构建入口为 [build-driver.ps1](../scripts/build-driver.ps1)，版本与来源记录在 [source.lock.json](../driver/source.lock.json)。更换内嵌驱动前，需核对发行签名和哈希，并在 Windows 上验收全新安装、升级及卸载。
-
-使用双向 V2 驱动时，建屏和更新要求驱动支持带归属确认的 `SnugReserve`、`SnugCreate`、`SnugReplace`、`SnugRelease`，以避免并发更新和应答丢失时误删其他客户端的屏幕。[仓库驱动源码](../driver/README.md) 自 `0.4.0.5` 引入这些操作，当前锁定的源码候选为 `0.4.0.12`，包含旧协议归属保护和首选 EDID 时序；`0.4.0.10`、`0.4.0.11` 仅为隔离实验版本。未支持归属请求的 V2 驱动会明确失败，不回退到全量 `Notify`。已登记旧版权限代理的机器需重新登记新版代理。默认内嵌的 0.3.1 仍走 Legacy 协议。
+Windows 按 INF 中的日期和四段版本选择驱动。内部版本记录在 `driver/source.lock.json`，应用发布标签从根 Cargo.toml 读取。发布前在 Windows 核验干净机器首次安装、旧驱动升级、已加载 DLL 身份及五项 owner 协议。已登记旧版权限代理的机器需重新登记新版代理。
 
 `build-release.ps1` 会用 Rust 侧的 `sha256_hex` 再算一遍 exe 与 zip，和 `Get-FileHash`
 比对——两套独立实现，发布链最容易在这里悄悄分叉。
@@ -60,7 +56,7 @@ snug.exe
 
 工作流（`.github/workflows/release.yml`）按顺序做：
 
-1. `scripts/fetch-driver.ps1`（编译前下载官方驱动安装包，核对 SHA-256）；
+1. `scripts/prepare-driver.ps1` 校验同一检出的签名驱动归档，生成内嵌输入；
 2. 全仓 Debug 与 Release 两种 profile 的 `cargo test --workspace`；
 3. 正确性/可疑用法 Clippy 门禁、显式管理员 staging ACL 测试，以及 `cargo build --release -p snug-app`；
 4. `scripts/build-release.ps1`（`dist/` 里的单 exe、更新 zip 与 `checksums.txt`）；
@@ -105,6 +101,6 @@ C# 版与 Rust 版各自维护版本号、更新仓库和资产命名。C# 版�
 
 自动更新会下载 zip → 用 `checksums.txt` 校验 → 解压到 staging → 写
 `apply-update.ps1`（等本进程退出 → 覆盖 → 重启 → 删临时目录）。
-自动更新的下载、暂存、替换与重启都只在普通权限下执行，不提供管理员更新入口。暂存目录在当前 EXE 同级原子创建，避免跨卷复制进运行文件；既有哈希校验、原子替换和失败回滚保留。管理员兼容模式需先退出并普通启动再更新；受保护安装目录会明确报错，请手动替换 EXE。这样无需让高权限进程按用户可改的目标路径写入。
+自动更新由普通权限进程下载、暂存和替换文件。以管理员权限运行的 Snug 会切换到普通权限进程执行更新。暂存目录在目标 EXE 同级原子创建，更新器会校验哈希、原子替换文件并在失败时回滚。更新后的常规启动可以触发 UAC，获得管理员权限后会同步已启用的自启副本。受保护安装目录中的 EXE 需由管理员手动替换。
 
 自动测试会在隔离目录中实际执行替换、校验失败、锁定、超时和回滚。真实发布文件的 UAC、受保护安装目录和驱动效果仍须按验收单验证。

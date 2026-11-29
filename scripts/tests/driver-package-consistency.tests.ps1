@@ -5,176 +5,132 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $PSScriptRoot) 'driver-package-consistency.ps1')
-Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-$capabilities = @('SnugReserve', 'SnugCreate', 'SnugReplace', 'SnugRelease', 'SnugCheck')
-$passed = 0
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function New-Fixture {
-    $root = Join-Path ([IO.Path]::GetTempPath()) ("snug-driver-consistency-{0}" -f [guid]::NewGuid().ToString('N'))
-    $vendor = Join-Path $root 'vendor/virtual-display-rs'
-    $ipcDir = Join-Path $vendor 'driver-ipc/src'
-    $driverDir = Join-Path $vendor 'virtual-display-driver'
-    $handlerDir = Join-Path $driverDir 'src'
-    $repoDriver = Join-Path $root 'driver'
-    New-Item -ItemType Directory -Path $ipcDir,$handlerDir,$repoDriver -Force | Out-Null
-
-    $capabilityLines = $capabilities | ForEach-Object { "    $_ { owner: String }," }
-    [IO.File]::WriteAllText((Join-Path $ipcDir 'core.rs'), "pub enum RequestCommand {`n$($capabilityLines -join "`n")`n}`n")
-    $handlerLines = $capabilities | ForEach-Object { "RequestCommand::$_ => {}" }
-    [IO.File]::WriteAllText((Join-Path $handlerDir 'ipc.rs'), ($handlerLines -join "`n"))
-    [IO.File]::WriteAllText((Join-Path $driverDir 'Cargo.toml'), "[package]`nname = `"virtual-display-driver`"`nversion = `"0.4.0`"`n")
-    [IO.File]::WriteAllText((Join-Path $driverDir 'build.rs'), @'
-winres
-    .set("FileVersion", "0.4.0.12")
-    .set("ProductVersion", "0.4.0.12")
-'@)
-    $msiName = 'virtual-display-driver-0.4.0.12-x86_64.msi'
-    $msiBytes = [byte[]](0x4D,0x53,0x49,0x21)
-    $rsa = [System.Security.Cryptography.RSA]::Create(2048)
-    $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-        'CN=Snug offline fixture', $rsa,
-        [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-        [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
-    $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
-    $certificateBytes = $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
-    $certificateInfo = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certificateBytes)
-    $zipPath = Join-Path $repoDriver 'virtual-desktop-driver-installer-x64.zip'
-    $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+function Assert-Throws {
+    param([string]$ErrorPattern, [scriptblock]$Body)
     try {
-        foreach ($entry in @(
-            @{ Name = $msiName; Bytes = $msiBytes },
-            @{ Name = 'DriverCertificate.cer'; Bytes = $certificateBytes }
-        )) {
-            $zipEntry = $archive.CreateEntry($entry.Name)
-            $stream = $zipEntry.Open()
-            try { $stream.Write($entry.Bytes, 0, $entry.Bytes.Length) } finally { $stream.Dispose() }
-        }
-    } finally {
-        $archive.Dispose()
-        $certificateInfo.Dispose()
-        $certificate.Dispose()
-        $rsa.Dispose()
+        & $Body | Out-Null
+    } catch {
+        if ($_.Exception.Message -match $ErrorPattern) { return }
+        throw
     }
-
-    $archiveHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
-    $msiHash = Get-BytesSha256 $msiBytes
-    $certificateHash = Get-BytesSha256 $certificateBytes
-    $thumbprint = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certificateBytes).Thumbprint
-    $sourceHash = Get-DriverSourceTreeSha256 -SourceRoot $vendor
-    $lock = [ordered]@{
-        repository = 'https://example.invalid/virtual-display-rs'
-        commit = '0123456789abcdef0123456789abcdef01234567'
-        license = 'MIT'
-        cargoPackage = 'virtual-display-driver'
-        driverVersion = '0.4.0.12'
-        minimumDriverVersion = '0.4.0.9'
-        driverDate = '11/26/2026'
-        sourceArchiveSha256 = ('A' * 64)
-        sourceTreeSha256 = $sourceHash
-        requiredProtocolCapabilities = $capabilities
-        releasePackage = [ordered]@{
-            driverVersion = '0.4.0.12'
-            archiveName = 'virtual-desktop-driver-installer-x64.zip'
-            archiveSha256 = $archiveHash
-            msiSha256 = $msiHash
-            certificateSha256 = $certificateHash
-            certificateThumbprint = $thumbprint
-            protocolCapabilities = $capabilities
-        }
-    }
-    $lockPath = Join-Path $repoDriver 'source.lock.json'
-    $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $lockPath -Encoding utf8
-    $installer = @"
-`$ExpectedVersion = `"0.4.0.12`"
-`$ExpectedZipSha256 = `"$archiveHash`"
-`$ExpectedMsiSha256 = `"$msiHash`"
-`$ExpectedCertSha256 = `"$certificateHash`"
-`$ExpectedThumbprint = `"$thumbprint`"
-"@
-    Set-Content -LiteralPath (Join-Path $repoDriver 'Install-SnugDriver.ps1') -Value $installer -Encoding utf8
-
-    return [pscustomobject]@{ Root = $root; Vendor = $vendor; Zip = $zipPath; LockPath = $lockPath }
+    throw "应拒绝无效输入：$ErrorPattern"
 }
 
-function Invoke-FixtureIssues($Fixture, [switch]$SourceOnly) {
-    Get-DriverPackageConsistencyIssues -RepositoryRoot $Fixture.Root -ArchivePath $Fixture.Zip -CheckProtocolSource -SourceOnly:$SourceOnly
-}
-
-function Invoke-Test([string]$Name, [scriptblock]$Body) {
+function Test-Case {
+    param([string]$Name, [scriptblock]$Body)
     & $Body
-    $script:passed++
     Write-Host "PASS $Name"
 }
 
-$fixtures = [System.Collections.Generic.List[object]]::new()
-try {
-    $fixture = New-Fixture
-    $fixtures.Add($fixture)
-    Invoke-Test 'valid source, installer, ZIP, MSI, certificate, and protocol pass' {
-        $issues = @(Invoke-FixtureIssues $fixture)
-        Assert-True ($issues.Count -eq 0) ($issues -join "`n")
-    }
-    Invoke-Test 'source-only candidate check works before building a driver' {
-        $issues = @(Invoke-FixtureIssues $fixture -SourceOnly)
-        Assert-True ($issues.Count -eq 0) ($issues -join "`n")
-    }
-    Invoke-Test 'source hash ignores checkout line-ending conversion' {
-        $ipcPath = Join-Path $fixture.Vendor 'driver-ipc/src/core.rs'
-        $text = [IO.File]::ReadAllText($ipcPath).Replace("`r`n", "`n")
-        [IO.File]::WriteAllText($ipcPath, $text.Replace("`n", "`r`n"), [Text.UTF8Encoding]::new($false))
-        $issues = @(Invoke-FixtureIssues $fixture -SourceOnly)
-        Assert-True ($issues.Count -eq 0) ($issues -join "`n")
-    }
+# 使用当前 checkout 的驱动源码；伪造 ZIP 只覆盖失败分支，不能成为可发布的输入。
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$root = [IO.Directory]::CreateTempSubdirectory('snug-driver-consistency-test-').FullName
+$zip = Join-Path $root 'test.zip'
+$lock = Read-DriverSourceLock -RepositoryRoot $repo
+$entries = [ordered]@{
+    'VirtualDisplayDriver.dll' = 'not a PE file'
+    'VirtualDisplayDriver.inf' = "DriverVer = $($lock.driverDate),$($lock.driverVersion)"
+    'VirtualDisplayDriver.cat' = 'not a signed catalog'
+    'LICENSE.txt' = 'fixture license'
+    'DRIVER-LOGGER-LICENSE.txt' = 'fixture logger license'
+}
 
-    Invoke-Test 'old release package version is rejected' {
-        $lock = Get-Content -LiteralPath $fixture.LockPath -Raw | ConvertFrom-Json
-        $lock.releasePackage.driverVersion = '0.3.1'
-        $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $fixture.LockPath -Encoding utf8
-        $issues = @(Invoke-FixtureIssues $fixture)
-        Assert-True (@($issues | Where-Object { $_ -match '发行包版本|低于所需协议版本' }).Count -ge 1) ($issues -join "`n")
-    }
-    $fixture = New-Fixture
-    $fixtures.Add($fixture)
-    Invoke-Test 'archive hash mismatch is rejected' {
-        $lock = Get-Content -LiteralPath $fixture.LockPath -Raw | ConvertFrom-Json
-        $lock.releasePackage.archiveSha256 = ('0' * 64)
-        $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $fixture.LockPath -Encoding utf8
-        $issues = @(Invoke-FixtureIssues $fixture)
-        Assert-True (@($issues | Where-Object { $_ -match '归档 SHA-256' }).Count -eq 1) ($issues -join "`n")
-    }
-    $fixture = New-Fixture
-    $fixtures.Add($fixture)
-    Invoke-Test 'missing owned protocol capability is rejected' {
-        $lock = Get-Content -LiteralPath $fixture.LockPath -Raw | ConvertFrom-Json
-        $lock.releasePackage.protocolCapabilities = @($lock.releasePackage.protocolCapabilities | Where-Object { $_ -ne 'SnugCheck' })
-        $lock | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $fixture.LockPath -Encoding utf8
-        $issues = @(Invoke-FixtureIssues $fixture)
-        Assert-True (@($issues | Where-Object { $_ -match '缺少源码要求的协议能力：SnugCheck' }).Count -eq 1) ($issues -join "`n")
-    }
-    $fixture = New-Fixture
-    $fixtures.Add($fixture)
-    Invoke-Test 'changed vendored source tree is rejected' {
-        Add-Content -LiteralPath (Join-Path $fixture.Vendor 'virtual-display-driver/Cargo.toml') -Value '# modified'
-        $issues = @(Invoke-FixtureIssues $fixture -SourceOnly)
-        Assert-True (@($issues | Where-Object { $_ -match '源码树哈希' }).Count -eq 1) ($issues -join "`n")
-    }
-
-    $workspaceRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    Invoke-Test 'current shipping archive is rejected as incompatible with the locked source' {
-        $issues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $workspaceRoot -CheckProtocolSource)
-        Assert-True (@($issues | Where-Object { $_ -match '低于所需协议版本' }).Count -eq 1) ($issues -join "`n")
-        Assert-True (@($issues | Where-Object { $_ -match '发行包缺少源码要求的协议能力' }).Count -eq 5) ($issues -join "`n")
-    }
-} finally {
-    foreach ($fixture in $fixtures) {
-        if (Test-Path -LiteralPath $fixture.Root) { Remove-Item -LiteralPath $fixture.Root -Recurse -Force }
+function New-TestArchive($InputEntries) {
+    [IO.File]::Delete($zip)
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($name in $InputEntries.Keys) {
+            $writer = [IO.StreamWriter]::new($archive.CreateEntry($name).Open())
+            try {
+                $writer.Write($InputEntries[$name])
+            } finally {
+                $writer.Dispose()
+            }
+        }
+    } finally {
+        $archive.Dispose()
     }
 }
 
-Write-Host "All $passed offline driver package consistency tests passed."
+try {
+    Test-Case 'source and owned protocol are consistent before release signing' {
+        $issues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repo -CheckProtocolSource -SourceOnly)
+        if ($issues.Count -ne 0) { throw ($issues -join '；') }
+    }
+
+    Test-Case 'missing release approval is rejected' {
+        $lock.releaseArchiveSha256 = $null
+        $lock.releaseSourceTreeSha256 = $null
+        Assert-Throws '未登记' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+    }
+
+    New-TestArchive $entries
+    $lock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+    Test-Case 'signed artifact from a different source tree is rejected at the same version' {
+        $lock.releaseSourceTreeSha256 = 'F' * 64
+        Assert-Throws '源码树不一致' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+    }
+    $lock.releaseSourceTreeSha256 = $lock.sourceTreeSha256
+
+    Test-Case 'archive mutation is rejected before reading package entries' {
+        $entries['LICENSE.txt'] = 'changed after hash was pinned'
+        New-TestArchive $entries
+        Assert-Throws 'ZIP 的 SHA-256' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+    }
+
+    Test-Case 'nested files are rejected even if the archive hash matches' {
+        $license = $entries['LICENSE.txt']
+        $entries.Remove('LICENSE.txt')
+        $entries['nested/LICENSE.txt'] = $license
+        New-TestArchive $entries
+        $lock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        Assert-Throws '根目录文件缺失' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+        $entries.Remove('nested/LICENSE.txt')
+        $entries['LICENSE.txt'] = $license
+    }
+
+    Test-Case 'stale Windows driver metadata is rejected even if the archive hash matches' {
+        $matchingInf = $entries['VirtualDisplayDriver.inf']
+        $entries['VirtualDisplayDriver.inf'] = 'DriverVer = 11/26/2026,0.3.1.0'
+        New-TestArchive $entries
+        $lock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        Assert-Throws 'INF DriverVer' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+        $entries['VirtualDisplayDriver.inf'] = $matchingInf
+    }
+
+    Test-Case 'an unversioned DLL is rejected even if the INF and archive hash match' {
+        New-TestArchive $entries
+        $lock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        Assert-Throws 'DLL 文件版本' { Read-VerifiedDriverPackage -Lock $lock -ArchivePath $zip }
+    }
+
+    Test-Case 'unsigned catalog fails the actual Windows driver trust check' {
+        $fakeCatalog = Join-Path $root 'VirtualDisplayDriver.cat'
+        [IO.File]::WriteAllText($fakeCatalog, $entries['VirtualDisplayDriver.cat'])
+        Assert-Throws 'Windows 驱动签名校验失败' {
+            Assert-DriverCatalog -CatalogPath $fakeCatalog -InfPath $fakeCatalog -DllPath $fakeCatalog
+        }
+    }
+
+    Test-Case 'stale staged manifest cannot approve a different driver DLL' {
+        $expected = [ordered]@{
+            driverVersion = $lock.driverVersion
+            driverDate = $lock.driverDate
+            archiveSha256 = $lock.releaseArchiveSha256
+            files = [ordered]@{ 'VirtualDisplayDriver.dll' = ('A' * 64) }
+            sourceTreeSha256 = $lock.sourceTreeSha256
+            protocolCapabilities = $lock.requiredProtocolCapabilities
+        }
+        $manifest = $expected | ConvertTo-Json -Depth 4 | ConvertFrom-Json -AsHashtable
+        Assert-DriverPackageManifest -Manifest $manifest -Expected $expected
+        $manifest.files['VirtualDisplayDriver.dll'] = 'B' * 64
+        Assert-Throws 'VirtualDisplayDriver.dll SHA-256' {
+            Assert-DriverPackageManifest -Manifest $manifest -Expected $expected
+        }
+    }
+} finally {
+    [IO.File]::Delete($zip)
+    [IO.File]::Delete((Join-Path $root 'VirtualDisplayDriver.cat'))
+    [IO.Directory]::Delete($root)
+}

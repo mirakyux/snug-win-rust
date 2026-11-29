@@ -539,6 +539,7 @@ impl VddClient {
     /// Reserve a vacant V2 ID for a persisted owner token without changing topology.
     /// Legacy drivers return false without sending a reservation command.
     pub fn reserve_owned(&mut self, id: u32, owner: &str) -> Result<bool, VddError> {
+        self.require_owner_safe_device()?;
         if self.needs_broker() {
             let reply = self.broker(crate::vdd_broker::Request::ReserveOwned {
                 id, owner: owner.into(),
@@ -583,6 +584,7 @@ impl VddClient {
 
     /// Create only through a matching V2 reservation; never downgrade to an unguarded Add.
     pub fn create_owned(&mut self, monitors: &[VddMonitor], owner: &str) -> Result<(), VddError> {
+        self.require_owner_safe_device()?;
         if self.needs_broker() {
             return self.broker(crate::vdd_broker::Request::CreateOwned {
                 monitors: monitors.to_vec(), owner: owner.into(),
@@ -595,6 +597,7 @@ impl VddClient {
 
     /// Update modes without dropping the V2 ownership reservation.
     pub fn replace_owned(&mut self, monitors: &[VddMonitor], owner: &str) -> Result<(), VddError> {
+        self.require_owner_safe_device()?;
         if self.needs_broker() {
             return self.broker(crate::vdd_broker::Request::ReplaceOwned {
                 monitors: monitors.to_vec(), owner: owner.into(),
@@ -607,6 +610,7 @@ impl VddClient {
 
     /// Idempotently release only displays and reservations matching the persisted token.
     pub fn remove_owned(&mut self, ids: &[u32], owner: &str) -> Result<RemoveDisposition, VddError> {
+        self.require_owner_safe_device()?;
         if self.needs_broker() {
             let reply = self.broker(crate::vdd_broker::Request::RemoveOwned {
                 ids: ids.to_vec(), owner: owner.into(),
@@ -622,6 +626,25 @@ impl VddClient {
             Err(VddError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(RemoveDisposition::NotOwned)
             }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn require_owner_safe_device(&self) -> Result<(), VddError> {
+        if self.name == DEFAULT_PIPE_NAME {
+            crate::driver_health::require_owner_safe_device()?;
+        }
+        Ok(())
+    }
+
+    /// Exercise the driver's read-only owner request without changing topology.
+    pub fn probe_owner_protocol(&mut self) -> Result<(), VddError> {
+        self.require_owner_safe_device()?;
+        let token = unsafe { windows::Win32::System::Com::CoCreateGuid() }
+            .map_err(std::io::Error::other)?;
+        match self.verify_owner(0, Some(&format!("{:032x}", token.to_u128()))) {
+            Ok(()) => Ok(()),
+            Err(VddError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
     }

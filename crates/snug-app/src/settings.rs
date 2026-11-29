@@ -130,6 +130,7 @@ pub enum SettingsAction {
     InstallUpdate,
     /// 打开日志目录（C# `OnOpenLogDir`，资源管理器）。
     OpenLogDirectory,
+    OpenWindowsDisplaySettings,
     /// 安装 / 修复虚拟显示器驱动（C# `OnInstallDriver`）。
     InstallDriver,
     RetryDriverConnection,
@@ -165,8 +166,10 @@ pub struct StatusInfo {
     pub failed_resolution_screen: Option<String>,
     /// 当前进程是否管理员。
     pub elevated: bool,
+    pub protected_login_copy: bool,
     /// 手机屏是否已就绪（决定状态灯颜色）。
     pub phone_screen_ready: bool,
+    pub phone_scale_percent: Option<i32>,
     /// 能不能"重新进入手机屏"（C# `CanReenterPhoneScreen`：会话中且被收起过）。
     pub can_reenter: bool,
     /// 一句话状态（C# `GetStatusSummary()`）。
@@ -190,7 +193,9 @@ impl Default for StatusInfo {
             driver_connection_result: None,
             failed_resolution_screen: None,
             elevated: false,
+            protected_login_copy: false,
             phone_screen_ready: false,
+            phone_scale_percent: None,
             can_reenter: false,
             status_summary: "待机中".to_string(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -343,13 +348,30 @@ pub fn version_line(current_version: &str, self_contained: bool) -> String {
     format!("当前版本：v{current_version}（{kind}）")
 }
 
-/// 驱动页的管道文案（C# `DiagPipeText`）。
-pub fn pipe_text(available: bool) -> String {
-    if available {
-        "检测到驱动管道".to_string()
-    } else {
-        "未检测到驱动管道".to_string()
+fn virtual_display_status(status: &StatusInfo) -> &str {
+    use snug_win::VddProtocol;
+    use snug_win::driver_health::PipeAccess;
+
+    if status.driver_reconnecting {
+        return "正在准备虚拟屏…";
     }
+    if let Some(health) = &status.driver_health {
+        if !health.installed {
+            return "尚未安装";
+        }
+        if health.problem_code.is_some() || health.started == Some(false) {
+            return "Windows 设备异常，可尝试修复";
+        }
+        return match health.access {
+            PipeAccess::Direct(VddProtocol::Legacy) => "需要修复",
+            PipeAccess::Direct(VddProtocol::V2) => "已检测到，可尝试连接",
+            PipeAccess::RequiresElevation if status.driver_broker_connected => "连接成功",
+            PipeAccess::RequiresElevation => "连接需要管理员权限",
+            PipeAccess::Busy => "连接繁忙，可稍后重试",
+            PipeAccess::ElevatedAccessDenied | PipeAccess::Missing | PipeAccess::Unavailable => "暂不可用",
+        };
+    }
+    if status.pipe_available { "已检测到，可尝试连接" } else { "尚未检测到" }
 }
 
 /// 提权文案（C# `ElevationText`）。
@@ -675,6 +697,12 @@ impl SettingsWindow {
         self.show_on_surface(ctx, cfg, true)
     }
 
+    pub fn show_update_only(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            Self::card(ui, "软件更新", |ui| self.update_controls(ui));
+        });
+    }
+
     fn show_on_surface(&mut self, ctx: &egui::Context, cfg: &mut AppConfig, desktop: bool) -> SettingsOutcome {
         if !self.open {
             return SettingsOutcome::Idle;
@@ -930,7 +958,7 @@ impl SettingsWindow {
             let mut enabled = self.status.autostart.unwrap_or(false);
             let label = self.autostart_label();
             let response = ui.add_enabled_ui(self.autostart_editable(), |ui| {
-                Self::labeled_checkbox(ui, &mut enabled, label, "登录后等待 20 秒，以普通权限常驻托盘")
+                Self::labeled_checkbox(ui, &mut enabled, label, self.autostart_description())
             });
             if response.inner {
                 self.actions.push(SettingsAction::SetAutoStart(enabled));
@@ -1012,12 +1040,20 @@ impl SettingsWindow {
         } else if self.status.autostart.is_none() {
             "正在读取登录自启状态…"
         } else {
-            "登录后后台启动"
+            "登录后以管理员身份启动"
         }
     }
 
     fn autostart_editable(&self) -> bool {
-        self.status.autostart.is_some() && !self.status.autostart_changing
+        self.status.elevated && self.status.autostart.is_some() && !self.status.autostart_changing
+    }
+
+    fn autostart_description(&self) -> &'static str {
+        if self.status.elevated {
+            "登录约 20 秒后在后台启动，无需再次确认 UAC"
+        } else {
+            "请在管理员 Snug 中修改此设置"
+        }
     }
 
     fn show_autostart_error(&self, ui: &mut egui::Ui) {
@@ -1070,6 +1106,7 @@ impl SettingsWindow {
             }
         });
         ui.add_space(8.0);
+        self.show_windows_display_scale(ui);
 
         let screens = cfg.effective_screens();
         if screens.is_empty() {
@@ -1146,6 +1183,21 @@ impl SettingsWindow {
         }
         self.screen_session_actions(ui);
         self.page_footer(ui, cfg);
+    }
+
+    fn show_windows_display_scale(&mut self, ui: &mut egui::Ui) {
+        if !self.status.phone_screen_ready {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(percent) = self.status.phone_scale_percent {
+                ui.label(format!("虚拟屏缩放 {percent}%"));
+            }
+            if ui.button("打开 Windows 显示设置").clicked() {
+                self.actions.push(SettingsAction::OpenWindowsDisplaySettings);
+            }
+        });
+        ui.label("在 Windows 中选中 Snug 虚拟屏。调大缩放可放大这块屏上的应用文字。");
     }
 
     fn page_screen_detail(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, id: &str) {
@@ -1487,39 +1539,7 @@ impl SettingsWindow {
     }
 
     fn page_diagnostics(&mut self, ui: &mut egui::Ui) {
-        use snug_win::VddProtocol;
-        use snug_win::driver_health::PipeAccess;
-        ui.label(egui::RichText::new("Virtual Display 驱动").strong());
-        ui.label(
-            egui::RichText::new(pipe_text(self.status.pipe_available))
-                .small()
-                .weak(),
-        );
-        if let Some(health) = &self.status.driver_health {
-            ui.label(match &health.version {
-                Some(version) => format!("已安装版本 {version}"),
-                None if health.installed => "已安装，版本读取失败".into(),
-                None => "未检测到设备".into(),
-            });
-            if let Some(code) = health.problem_code {
-                ui.label(format!("Windows 设备问题代码 {code}"));
-            } else if health.started == Some(false) {
-                ui.label("Windows 设备尚未启动");
-            }
-            ui.label(match health.access {
-                PipeAccess::Direct(VddProtocol::V2) => "可直接连接 · 双向协议",
-                PipeAccess::Direct(VddProtocol::Legacy) => "可直接连接 · 旧版协议",
-                PipeAccess::RequiresElevation if self.status.driver_broker_connected => "已通过驱动代理连接",
-                PipeAccess::RequiresElevation => "连接需要管理员授权",
-                PipeAccess::ElevatedAccessDenied => "驱动拒绝已提权的 Snug 连接",
-                PipeAccess::Busy => "驱动管道繁忙",
-                PipeAccess::Missing => "驱动管道尚未出现",
-                PipeAccess::Unavailable => "驱动管道暂不可访问",
-            });
-        }
-        if let Some(result) = &self.status.driver_connection_result {
-            ui.label(result);
-        }
+        self.show_virtual_display_status(ui);
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -1550,17 +1570,28 @@ impl SettingsWindow {
         });
         ui.add_space(10.0);
 
-        // 只读文本框：可以选中复制，但不能编辑。
-        ui.add(
-            egui::TextEdit::multiline(&mut self.logs)
-                .code_editor()
-                .desired_rows(8)
-                .desired_width(ui.available_width())
-                .interactive(false),
-        );
+        ui.collapsing("运行日志", |ui| {
+            let mut logs = self.logs.as_str();
+            ui.add(
+                egui::TextEdit::multiline(&mut logs)
+                    .code_editor()
+                    .desired_rows(8)
+                    .desired_width(ui.available_width()),
+            );
+        });
     }
 
-    fn page_about(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+    fn show_virtual_display_status(&self, ui: &mut egui::Ui) {
+        ui.strong("虚拟屏组件");
+        ui.label(virtual_display_status(&self.status));
+        if !self.status.driver_reconnecting
+            && let Some(result) = &self.status.driver_connection_result
+        {
+            ui.label(result);
+        }
+    }
+
+    fn update_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(
             egui::RichText::new(version_line(
                 &self.status.current_version,
@@ -1569,15 +1600,24 @@ impl SettingsWindow {
             .size(15.0)
             .strong(),
         );
-        ui.label(
-            egui::RichText::new(self.update.status_text(&self.status.current_version))
-                .small()
-                .weak(),
-        );
+        let status_text = match &self.update {
+            UpdateUiState::Available { version, .. } if self.status.protected_login_copy => {
+                format!("发现新版本 v{version}")
+            }
+            _ => self.update.status_text(&self.status.current_version),
+        };
+        ui.label(egui::RichText::new(status_text).small().weak());
         if let Some(progress) = self.update.progress() {
             ui.add(egui::ProgressBar::new(progress).desired_width(ui.available_width().min(320.0)));
         }
         ui.add_space(8.0);
+        let install_label = if self.status.protected_login_copy {
+            "打开发布页"
+        } else {
+            "下载并更新重启"
+        };
+        let install_enabled = self.update.install_enabled()
+            || self.status.protected_login_copy && matches!(self.update, UpdateUiState::Available { .. });
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.update.check_enabled(), egui::Button::new("检查更新"))
@@ -1587,14 +1627,21 @@ impl SettingsWindow {
             }
             if ui
                 .add_enabled(
-                    self.update.install_enabled(),
-                    egui::Button::new("下载并更新重启"),
+                    install_enabled,
+                    egui::Button::new(install_label),
                 )
                 .clicked()
             {
                 self.actions.push(SettingsAction::InstallUpdate);
             }
         });
+        if self.status.protected_login_copy {
+            ui.label("退出此后台实例，再打开平时使用的 Snug 程序进行更新。下次手动打开时会同步登录自启的副本。");
+        }
+    }
+
+    fn page_about(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        self.update_controls(ui);
 
         ui.add_space(12.0);
         if Self::labeled_checkbox(
@@ -1616,7 +1663,7 @@ impl SettingsWindow {
             .weak(),
         );
         ui.label(
-            egui::RichText::new("• 虚拟显示器驱动采用 MolotovCherry/virtual-display-rs（0.3.1）")
+            egui::RichText::new("• 虚拟屏组件源自 MolotovCherry/virtual-display-rs")
                 .small()
                 .weak(),
         );
@@ -1910,9 +1957,21 @@ mod tests {
         let mut window = SettingsWindow::new();
         window.select_tab(SettingsTab::from_index(2));
         window.open();
+        window.status.driver_health = Some(snug_win::driver_health::DriverHealth {
+            installed: true,
+            version: Some("0.4.0.13".into()),
+            started: Some(true),
+            problem_code: None,
+            access: snug_win::driver_health::PipeAccess::Direct(snug_win::VddProtocol::V2),
+        });
+        window.logs = "驱动诊断：0.4.0.13".into();
         assert_eq!(window.tab(), SettingsTab::Home);
         assert!(window.needs_logs());
         let output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "已检测到，可尝试连接")));
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains("0.4.0.13"))));
         click_settings_label(&ctx, &output, "重试驱动连接", &mut window, &mut cfg);
         assert_eq!(window.take_actions(), vec![SettingsAction::RetryDriverConnection]);
         let output = settle_settings(&ctx, &mut window, &mut cfg);
@@ -2331,6 +2390,25 @@ mod tests {
     }
 
     #[test]
+    fn online_screen_scale_is_read_only_and_opens_windows_settings() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut cfg = standard().sanitize();
+        let before = cfg.clone();
+        let mut window = SettingsWindow::new();
+        window.status.phone_screen_ready = true;
+        window.status.phone_scale_percent = Some(175);
+        window.open();
+
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "虚拟屏缩放 175%")));
+        click_settings_label(&ctx, &output, "打开 Windows 显示设置", &mut window, &mut cfg);
+        assert_eq!(window.take_actions(), vec![SettingsAction::OpenWindowsDisplaySettings]);
+        assert_eq!(cfg, before);
+    }
+
+    #[test]
     fn mobile_dismiss_requires_confirmation_and_preserves_screen_mode() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
@@ -2386,9 +2464,7 @@ mod tests {
     }
 
     #[test]
-    fn pipe_and_elevation_text_match_csharp() {
-        assert_eq!(pipe_text(true), "检测到驱动管道");
-        assert_eq!(pipe_text(false), "未检测到驱动管道");
+    fn elevation_text_matches_csharp() {
         assert_eq!(elevation_text(true), "管理员权限运行中");
         assert_eq!(elevation_text(false), "当前权限：普通用户");
     }
@@ -2510,6 +2586,40 @@ mod tests {
         assert!(both_off_hint(&cfg, true).is_none());
         cfg.auto_check_updates = true;
         assert!(both_off_hint(&cfg, false).is_none());
+    }
+
+    #[test]
+    fn login_start_toggle_requires_an_administrator_session() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut cfg = standard().sanitize();
+        let mut window = SettingsWindow::new();
+        window.open();
+        window.select_tab(SettingsTab::Home);
+        window.set_status(StatusInfo { autostart: Some(false), ..Default::default() });
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        click_settings_label(&ctx, &output, "登录后以管理员身份启动", &mut window, &mut cfg);
+        assert!(window.take_actions().is_empty());
+
+        window.set_status(StatusInfo { autostart: Some(false), elevated: true, ..Default::default() });
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        click_settings_label(&ctx, &output, "登录后以管理员身份启动", &mut window, &mut cfg);
+        assert_eq!(window.take_actions(), vec![SettingsAction::SetAutoStart(true)]);
+    }
+
+    #[test]
+    fn protected_login_exposes_release_page_even_without_a_download_asset() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut cfg = standard().sanitize();
+        let mut window = SettingsWindow::new();
+        window.open();
+        window.select_tab(SettingsTab::About);
+        window.set_status(StatusInfo { protected_login_copy: true, elevated: true, ..Default::default() });
+        window.set_update_state(UpdateUiState::Available { version: "9.0.0".into(), downloadable: false });
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        click_settings_label(&ctx, &output, "打开发布页", &mut window, &mut cfg);
+        assert_eq!(window.take_actions(), vec![SettingsAction::InstallUpdate]);
     }
 
     #[test]

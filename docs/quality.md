@@ -3,7 +3,7 @@
 ## 硬门禁：`rustc` 零警告
 
 ```powershell
-pwsh -File scripts\fetch-driver.ps1  # 内嵌驱动必须在编译前就绪
+pwsh -File scripts/tests/driver-package-consistency.tests.ps1
 cargo test --workspace --offline     # 全部测试通过、0 rustc warning；以当前运行摘要为准
 cargo test --workspace --release --offline  # Release 同样必须全部通过
 cargo build --release -p snug-app --offline

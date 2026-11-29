@@ -1,6 +1,4 @@
 use super::super::*;
-use snug_win::VddProtocol;
-use snug_win::driver_health::PipeAccess;
 
 impl SettingsWindow {
     pub(super) fn desktop_general(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
@@ -79,7 +77,7 @@ impl SettingsWindow {
         {
             self.actions.push(SettingsAction::SetAutoStart(enabled));
         }
-        ui.weak("登录后自动启动 Snug 并连接虚拟屏驱动。首次开启可能需要管理员确认。");
+        ui.weak(self.autostart_description());
         self.show_autostart_error(ui);
         ui.add_space(6.0);
         ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
@@ -88,47 +86,7 @@ impl SettingsWindow {
 
     fn desktop_diagnostics(&mut self, ui: &mut egui::Ui) {
         ui.label(elevation_text(self.status.elevated));
-        egui::Grid::new("desktop-driver-status")
-            .num_columns(2)
-            .spacing([16.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("驱动管道");
-                ui.label(pipe_text(self.status.pipe_available));
-                ui.end_row();
-                if let Some(health) = &self.status.driver_health {
-                    ui.label("驱动版本");
-                    ui.label(match &health.version {
-                        Some(version) => version.as_str(),
-                        None if health.installed => "已安装，版本读取失败",
-                        None => "未检测到设备",
-                    });
-                    ui.end_row();
-                    ui.label("连接方式");
-                    ui.label(match health.access {
-                        PipeAccess::Direct(VddProtocol::V2) => "直接连接（双向协议）",
-                        PipeAccess::Direct(VddProtocol::Legacy) => "直接连接（旧版协议）",
-                        PipeAccess::RequiresElevation if self.status.driver_broker_connected => "已通过驱动代理连接",
-                        PipeAccess::RequiresElevation => "需要管理员授权",
-                        PipeAccess::ElevatedAccessDenied => "驱动拒绝已提权的 Snug 连接",
-                        PipeAccess::Busy => "管道繁忙",
-                        PipeAccess::Missing => "管道尚未出现",
-                        PipeAccess::Unavailable => "管道暂不可访问",
-                    });
-                    ui.end_row();
-                    if let Some(code) = health.problem_code {
-                        ui.label("设备问题代码");
-                        ui.label(code.to_string());
-                        ui.end_row();
-                    } else if health.started == Some(false) {
-                        ui.label("设备状态");
-                        ui.label("Windows 设备尚未启动");
-                        ui.end_row();
-                    }
-                }
-            });
-        if let Some(result) = &self.status.driver_connection_result {
-            ui.label(result);
-        }
+        self.show_virtual_display_status(ui);
         ui.horizontal_wrapped(|ui| {
             let retry_label = if self.status.driver_reconnecting {
                 "正在连接…"
@@ -160,56 +118,33 @@ impl SettingsWindow {
             });
         }
         ui.separator();
-        ui.label("运行日志");
-        let mut logs = self.logs.as_str();
-        egui::ScrollArea::vertical()
-            .id_salt("desktop-runtime-log")
-            .stick_to_bottom(true)
-            .max_height(176.0)
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut logs)
-                        .id_salt("desktop-log-text")
-                        .font(egui::TextStyle::Monospace)
-                        .desired_rows(8)
-                        .desired_width(ui.available_width()),
-                );
-            });
+        ui.collapsing("运行日志", |ui| {
+            let mut logs = self.logs.as_str();
+            egui::ScrollArea::vertical()
+                .id_salt("desktop-runtime-log")
+                .stick_to_bottom(true)
+                .max_height(176.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut logs)
+                            .id_salt("desktop-log-text")
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(8)
+                            .desired_width(ui.available_width()),
+                    );
+                });
+        });
     }
 
     fn desktop_updates(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        ui.strong(version_line(
-            &self.status.current_version,
-            self.status.self_contained,
-        ));
-        ui.label(self.update.status_text(&self.status.current_version));
-        if let Some(progress) = self.update.progress() {
-            ui.add(egui::ProgressBar::new(progress).desired_width(ui.available_width().min(320.0)));
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.update.check_enabled(), egui::Button::new("检查更新"))
-                .clicked()
-            {
-                self.actions.push(SettingsAction::CheckUpdate);
-            }
-            if ui
-                .add_enabled(
-                    self.update.install_enabled(),
-                    egui::Button::new("下载并重启更新"),
-                )
-                .clicked()
-            {
-                self.actions.push(SettingsAction::InstallUpdate);
-            }
-        });
+        self.update_controls(ui);
         ui.checkbox(&mut cfg.auto_check_updates, "启动时自动检查新版本")
             .on_hover_text("自动下载前校对 SHA-256 校验和。");
 
         ui.separator();
         ui.strong("开源信息");
         ui.label("MIT License。参考 nicocart/snug-win 与 zephyr4123/snug。");
-        ui.label("虚拟显示驱动采用 MolotovCherry/virtual-display-rs 0.3.1。");
+        ui.label("虚拟屏组件源自 MolotovCherry/virtual-display-rs。");
         if ui.button("打开 GitHub 仓库").clicked() {
             self.actions.push(SettingsAction::OpenRepository);
         }
@@ -256,6 +191,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         settings.select_tab(SettingsTab::Home);
         settings.open();
+        settings.status.elevated = true;
 
         let mut frame = |settings: &mut SettingsWindow, events| {
             ctx.run(
@@ -286,7 +222,7 @@ mod tests {
             settings.status.autostart_changing = false;
             let output = frame(&mut settings, Vec::new());
             assert!(settings.take_actions().is_empty());
-            let pos = button_pos(&output, "登录后后台启动").expect("login startup control is visible");
+            let pos = button_pos(&output, "登录后以管理员身份启动").expect("login startup control is visible");
             for pressed in [true, false] {
                 frame(
                     &mut settings,
@@ -313,7 +249,19 @@ mod tests {
         assert!(!settings.autostart_editable());
 
         settings.select_tab(SettingsTab::Diagnostics);
+        settings.status.driver_health = Some(snug_win::driver_health::DriverHealth {
+            installed: true,
+            version: Some("0.4.0.13".into()),
+            started: Some(false),
+            problem_code: Some(31),
+            access: snug_win::driver_health::PipeAccess::Missing,
+        });
+        settings.logs = "驱动诊断：0.4.0.13".into();
         let output = frame(&mut settings, Vec::new());
-        assert!(button_pos(&output, "登录后自动连接驱动").is_none());
+        assert!(button_pos(&output, "Windows 设备异常，可尝试修复").is_some());
+        assert!(button_pos(&output, "安装或修复驱动").is_some());
+        assert!(button_pos(&output, "运行日志").is_some());
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains("0.4.0.13"))));
     }
 }

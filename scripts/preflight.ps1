@@ -201,25 +201,19 @@ if ($driverPackageIssues.Count -eq 0) {
 } else {
     foreach ($issue in $driverPackageIssues) { Fail "驱动包一致性：$issue" }
 }
-$driverLock = Get-Content -LiteralPath (Join-Path $driverDir 'source.lock.json') -Raw | ConvertFrom-Json
-foreach ($name in @($driverZipName, 'Install-SnugDriver.ps1')) {
+foreach ($name in @($driverZipName, 'driver-package.json', 'Install-SnugDriver.ps1')) {
     $source = Join-Path $driverDir $name
     if (-not (Test-Path -LiteralPath $source)) {
-        Fail "缺少内嵌内容的比对源 driver\$name（先运行 scripts/fetch-driver.ps1）"
+        Fail "缺少内嵌内容的比对源 driver/$name（先运行 scripts/prepare-driver.ps1）"
         continue
     }
     $sourceBytes = [System.IO.File]::ReadAllBytes($source)
-    if ($name -eq $driverZipName) {
-        $driverHash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
-        if ($driverHash -eq $driverLock.releasePackage.archiveSha256) {
-            Pass '驱动安装包 SHA-256 与 source.lock.json 一致'
+    if ($name -eq 'Install-SnugDriver.ps1') {
+        if ($sourceBytes.Length -ge 3 -and $sourceBytes[0] -eq 0xEF -and $sourceBytes[1] -eq 0xBB -and $sourceBytes[2] -eq 0xBF) {
+            Pass '内嵌安装脚本的比对源是 UTF-8 with BOM'
         } else {
-            Fail '驱动安装包与 source.lock.json 的 SHA-256 不符'
+            Fail 'driver/Install-SnugDriver.ps1 缺 UTF-8 BOM，powershell.exe 5.1 会按 ANSI 解析'
         }
-    } elseif ($sourceBytes.Length -ge 3 -and $sourceBytes[0] -eq 0xEF -and $sourceBytes[1] -eq 0xBB -and $sourceBytes[2] -eq 0xBF) {
-        Pass '内嵌安装脚本的比对源是 UTF-8 with BOM'
-    } else {
-        Fail 'driver/Install-SnugDriver.ps1 缺 UTF-8 BOM，powershell.exe 5.1 会按 ANSI 解析'
     }
     # Latin1 一字节对应一个字符；Ordinal 查找完整内容，不能只匹配文件名或魔数。
     if ($sourceBytes.Length -gt 0 -and $exeContent.Contains([System.Text.Encoding]::Latin1.GetString($sourceBytes), [System.StringComparison]::Ordinal)) {

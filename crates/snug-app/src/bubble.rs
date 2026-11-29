@@ -69,6 +69,10 @@ impl Default for CopyBubble {
 }
 
 impl CopyBubble {
+    pub fn viewport_id() -> egui::ViewportId {
+        egui::ViewportId::from_hash_of("snug-copy-bubble")
+    }
+
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Shared {
@@ -123,7 +127,7 @@ impl CopyBubble {
     }
 
     /// 每帧调：处理超时、画气泡、返回"用户在哪个点按了复制"。
-    pub fn poll(&mut self, ctx: &egui::Context) -> Option<Point> {
+    pub fn poll(&mut self, ctx: &egui::Context, touch_zoom: f32) -> Option<Point> {
         if !self.is_visible() {
             return None;
         }
@@ -149,17 +153,19 @@ impl CopyBubble {
         });
 
         let shared = self.shared.clone();
+        // eframe's native viewport builder still expects unscaled window coordinates.
+        let native_ppp = ppp / f64::from(touch_zoom);
         let builder = egui::ViewportBuilder::default()
             .with_title("Snug 复制")
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
-            .with_inner_size(BUBBLE_SIZE)
-            .with_position([(origin.x / ppp) as f32, (origin.y / ppp) as f32]);
+            .with_inner_size(BUBBLE_SIZE * touch_zoom)
+            .with_position([(origin.x / native_ppp) as f32, (origin.y / native_ppp) as f32]);
 
         let mut outcome = None;
         ctx.show_viewport_deferred(
-            egui::ViewportId::from_hash_of("snug-copy-bubble"),
+            Self::viewport_id(),
             builder,
             move |ctx, _class| {
                 let p = crate::theme::palette(ctx.style().visuals.dark_mode);

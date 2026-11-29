@@ -12,7 +12,7 @@
 //! - 找不到 `rc.exe` 时只 `cargo:warning`，**不阻塞编译**：没有资源的 exe 依然能跑，
 //!   只是不是最终发布形态（exe 图标、清单里的 DPI 感知都会缺）。
 //! - 用 `rustc-link-arg-bins` 限定到 bin 目标；Cargo 的 bin 测试 harness 也可能继承资源。
-//!   GUI 清单使用 asInvoker，仅固定驱动安装入口和受限 VDD 代理请求 UAC。
+//!   清单使用 asInvoker。手动启动由 GUI 入口请求 UAC。登录任务以最高可用权限运行，更新入口使用普通权限。
 //!
 //! 手动验证：`cargo build --release -p snug-app` 之后
 //! `mt.exe -inputresource:snug.exe;#1 -out:x.manifest` 抽清单、

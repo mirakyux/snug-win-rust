@@ -17,8 +17,9 @@ tools/refdump/geometry/obj/
 # 提交用的临时消息文件（每笔提交前写这里，别进仓库）
 .commitmsg.txt
 
-# 驱动安装包（3 MB，打包时由 scripts/fetch-driver.ps1 下载并核对 SHA-256）
+# 通过 scripts/prepare-driver.ps1 校验后生成的应用构建输入。
 driver/virtual-desktop-driver-installer-x64.zip
+driver/driver-package.json
 driver/installer/
 
 # 驱动使用独立的固定 nightly 工作区；生成文件不进入源码。

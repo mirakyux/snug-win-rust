@@ -9,7 +9,7 @@ SnugWin incorporates or relies on the following third-party projects and data:
    - Usage: Product design, core state machine architecture (`PhoneDesk`, `ScreenFit`, `TouchTranslator`, `Screenshots`, `CropGeometry`, `RemoteSession`), brand dual-screen app icon (`Assets/AppIcon`), and phone model dataset (`Assets/phone-models.json`).
 
 2. **MolotovCherry/virtual-display-rs**
-   - The default embedded Windows IddCx driver is the upstream [v0.3.1 installer ZIP](https://github.com/MolotovCherry/virtual-display-rs/releases/tag/v0.3.1). Its [corresponding source](https://github.com/MolotovCherry/virtual-display-rs/tree/561fd024b3d00271f7d793e9d7f7390becc97352) and [license](https://github.com/MolotovCherry/virtual-display-rs/blob/561fd024b3d00271f7d793e9d7f7390becc97352/LICENSE) are distributed by the upstream project under GNU AGPLv3. The official ZIP, MSI and certificate are checked against pinned SHA-256 values.
+   - The bundled Windows IddCx driver is built from the [Snug-maintained source](vendor/virtual-display-rs), derived from upstream commit [22fcd2e](https://github.com/MolotovCherry/virtual-display-rs/tree/22fcd2e065aac13745cb27dc869848091b9e3a23). The driver ZIP includes the [MIT license](vendor/virtual-display-rs/LICENSE) and the [driver logger license](vendor/virtual-display-rs/driver-logger/LICENSE).
 
 3. **.NET Runtime / WPF / xUnit**
    - License: MIT License / Apache-2.0

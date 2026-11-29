@@ -17,7 +17,7 @@ Snug 是配合网易 UU 远程使用的 Windows 工具。它在电脑上创建�
 从 [GitHub Releases](https://github.com/mirakyux/snug-win-rust/releases/latest) 下载 `snug.exe`。
 把文件放在当前用户可写的目录，双击即可启动。程序内嵌虚拟显示器驱动安装包和安装脚本。
 
-Snug 默认以普通权限运行，启动后会在后台准备驱动连接。已用管理员身份启动时，Snug 直接连接驱动。普通权限启动时，如果驱动限制访问，Snug 会在启动阶段通过 UAC 请求授权。首次安装虚拟显示器驱动也需要管理员权限。
+从资源管理器手动打开 Snug 时，Windows 会在主界面启动前通过 UAC 请求管理员权限。已用管理员身份启动时，Snug 直接打开，并在后台准备驱动连接。
 
 也可以在仓库目录运行 `pwsh -File scripts/install-windows.ps1`。脚本从 GitHub Releases 下载 `snug.exe`，核对 SHA-256 后放到 `%LOCALAPPDATA%\Programs\Snug`。覆盖同一路径的旧版本前，请先从托盘退出 Snug。
 
@@ -31,16 +31,18 @@ Snug 默认以普通权限运行，启动后会在后台准备驱动连接。已
 
 Snug 用 virtual-display-rs 创建和撤销手机屏，由 Windows 设置实际显示模式，UU 负责采集和传输画面。Snug 为手机屏配置固定分辨率和 60 Hz，应用切换时保持当前分辨率。
 
-在「通用 → 驱动与日志」可查看系统安装的驱动版本、设备问题代码和管道访问状态。如果驱动连接中断或取消了管理员授权，可在实体屏上点「重试连接」重新授权。分辨率应用失败时，屏幕详情页允许重新应用同一尺寸。
+在「通用 → 驱动与日志」可查看虚拟显示组件的状态。连接中断时，可在实体屏上点「重试连接」，也可在同一页修复组件或展开日志。分辨率应用失败时，屏幕详情页允许重新应用同一尺寸。
 
-如需登录 Windows 后无人值守，在「桌面设置 → 通用 → 偏好」勾选「登录后后台启动」。如果驱动需要管理员权限，首次设置时用当前登录账户完成一次 UAC 确认。此后登录同一账户，Snug 会在后台启动并连接驱动，登录过程无需确认。升级前已开启登录自启的用户，退出托盘中的 Snug 再手动打开，即可完成首次授权。取消勾选会停止登录自启，已授权的驱动仍可在手动打开 Snug 时使用。
+如需登录 Windows 后无人值守，用当前 Windows 管理员账户打开 Snug 并完成 UAC 确认，然后在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。此后登录同一账户，任务计划程序会以管理员权限在后台启动 Snug，无需再次确认 UAC。升级前已开启登录自启的用户，退出旧版后手动打开新版即可迁移已有任务。取消勾选会停止登录自启。
 
-Snug 内嵌上游 `v0.3.1` 安装包。修复了两处画面资源释放问题的 `0.4.0.1` 驱动在独立分支开发，接入发行版前需完成发行签名和真机验收。见 [驱动开发分支](https://github.com/mirakyux/snug-win-rust/tree/feature/driver-0.4.0.1)。
+Snug 在同一仓库维护虚拟显示驱动。正式构建将已通过签名和完整性校验的驱动包内嵌到 Snug EXE。见 [驱动构建与验收](driver/README.md)。
+
+手动启动时，Snug 会安装缺失的驱动或升级旧版驱动。登录自启只连接已安装的驱动，避免登录期间切换显示设备。
 
 ## 更新
 
 在设置的「通用 → 更新与关于」中点击「检查更新」，或开启「启动时自动检查新版本」。程序默认查询本仓库的 GitHub Releases。
-找到更高版本后，可以从程序内下载并重启更新。自动安装需要普通权限且 EXE 所在目录可写。
+找到更高版本后，可从程序内切换到普通权限安装更新。安装需要 EXE 所在目录可写。从登录自启启动时，打开日常使用的 Snug EXE 安装更新，再手动打开新版以同步启动副本。受保护安装目录中的 EXE 需由管理员手动替换。
 
 ## 目录
 
@@ -90,12 +92,7 @@ snug.exe --preview --preview-output=preview.png
 
 屏幕直接按分辨率配置，不必选择机型。新屏默认 1080×1920，提供常见竖屏、横屏、平板预设和自定义宽高；点击“应用分辨率”才生效，应用切换不会改变分辨率。旧配置保留原有像素尺寸。
 
-**开机自启**在设置的「通用」页开启（「登录后后台启动」）。它注册一条计划任务
-（`SnugWinAutoStart`，登录后延迟 20 秒、普通权限、参数 `--minimized`）：启动后后台常驻托盘，
-**不弹窗、不抢焦点**，手机屏就绪了才把界面摆上虚拟屏。换 exe 目录后会自动把任务里的
-路径改过去。
-
-自动更新仅在普通权限下执行，使用 EXE 同级的独占暂存目录。受保护安装目录请手动替换 EXE。需要管理提升权限的应用窗口时，可在设置里显式选择“以管理员重启”，更新前应退出并以普通权限启动。
+登录自启任务 `SnugWinAutoStart-<SID>` 在该账户登录 20 秒后，以最高可用权限运行 `System32` 下受保护的启动副本，并传入 `--minimized`。Snug 后台常驻托盘，手机屏就绪时再显示界面。
 
 与原版的差别与取舍理由集中在 [`docs/upstream-watch.md`](docs/upstream-watch.md)；
 多屏形态（单窗口 + 屏幕菜单切换）见 [`docs/multi-screen.md`](docs/multi-screen.md)；
@@ -107,16 +104,16 @@ snug.exe --preview --preview-output=preview.png
 需要 Rust（stable 1.89+，edition 2024）+ MSVC 工具链 + Windows SDK。
 
 ```powershell
-pwsh -File scripts/fetch-driver.ps1    # 编译前准备内嵌驱动，核对 SHA-256
+pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
 cargo test --workspace
-cargo build --release -p snug-app
+cargo build --release -p snug-app --features bundled-driver
 pwsh -File scripts/build-release.ps1    # dist/snug.exe；另保留自动更新 zip 与校验和
 ```
 
 `target\release\snug.exe` 正在运行时无法被覆盖，验证构建可用独立目录：
 
 ```powershell
-cargo build --release -p snug-app --offline --target-dir target\release-check
+cargo build --release -p snug-app --offline --features bundled-driver --target-dir target\release-check
 ```
 
 ## 发版
@@ -139,4 +136,4 @@ cargo build --release -p snug-app --offline --target-dir target\release-check
 
 ## 许可
 
-Snug 应用使用 MIT 许可证。内嵌的上游 `v0.3.1` 驱动安装包使用 AGPLv3，附有对应版本的源码和许可证链接。详见 [应用许可证](LICENSE) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。
+Snug 应用与仓库内维护的虚拟显示驱动使用 MIT 许可证。详见 [应用许可证](LICENSE) 与 [第三方声明](THIRD_PARTY_NOTICES.md)。

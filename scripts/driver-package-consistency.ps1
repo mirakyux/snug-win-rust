@@ -9,161 +9,229 @@ function Get-DriverPackageConsistencyIssues {
     )
 
     $issues = [System.Collections.Generic.List[string]]::new()
+    try {
+        $lock = Read-DriverSourceLock -RepositoryRoot $RepositoryRoot
+    } catch {
+        return @($_.Exception.Message)
+    }
+
+    if ($CheckProtocolSource -or -not $SourceOnly) {
+        try {
+            $sourceRoot = Join-Path $RepositoryRoot 'vendor/virtual-display-rs'
+            $actualSourceHash = Get-DriverSourceTreeSha256 -SourceRoot $sourceRoot
+            if ($actualSourceHash -ine $lock.sourceTreeSha256) {
+                $issues.Add("驱动源码树 SHA-256 与 source.lock.json 不一致：$actualSourceHash")
+            }
+            foreach ($issue in @(Get-DriverProtocolSourceIssues -SourceRoot $sourceRoot -Lock $lock)) {
+                $issues.Add([string]$issue)
+            }
+        } catch {
+            $issues.Add("读取驱动源码失败：$($_.Exception.Message)")
+        }
+    }
+
+    if (-not $SourceOnly -and $issues.Count -eq 0) {
+        try {
+            if (-not $ArchivePath) {
+                $ArchivePath = Join-Path $RepositoryRoot 'driver/virtual-desktop-driver-installer-x64.zip'
+            }
+            $expected = Read-VerifiedDriverPackage -Lock $lock -ArchivePath $ArchivePath
+            $manifestPath = Join-Path (Split-Path -Parent ([IO.Path]::GetFullPath($ArchivePath))) 'driver-package.json'
+            if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+                throw "缺少已准备的驱动清单：$manifestPath"
+            }
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json -AsHashtable
+            Assert-DriverPackageManifest -Manifest $manifest -Expected $expected
+        } catch {
+            $issues.Add($_.Exception.Message)
+        }
+    }
+    return @($issues)
+}
+
+function Read-DriverSourceLock {
+    param([Parameter(Mandatory)][string]$RepositoryRoot)
+
     $lockPath = Join-Path $RepositoryRoot 'driver/source.lock.json'
     try {
-        $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json
+        $lock = Get-Content -LiteralPath $lockPath -Raw | ConvertFrom-Json -AsHashtable
     } catch {
-        return @("读取 driver/source.lock.json 失败：$($_.Exception.Message)")
+        throw "读取 driver/source.lock.json 失败：$($_.Exception.Message)"
     }
 
     if ($lock.driverVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-        $issues.Add('source.lock.json 缺少有效的四段 driverVersion')
+        throw 'source.lock.json 缺少有效的四段 driverVersion'
     }
-    if ($lock.sourceArchiveSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
-        $issues.Add('source.lock.json 缺少有效的 sourceArchiveSha256')
+    $parsedDate = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact([string]$lock.driverDate, 'MM/dd/yyyy',
+            [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None,
+            [ref]$parsedDate)) {
+        throw 'source.lock.json 缺少有效的 driverDate (MM/dd/yyyy)'
     }
-    if (-not $lock.releasePackage) {
-        $issues.Add('source.lock.json 缺少 releasePackage 清单')
-        return @($issues)
+    if ($lock.sourceArchiveSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+        $lock.sourceTreeSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw 'source.lock.json 缺少有效的上游归档或 Snug 驱动源码树 SHA-256'
+    }
+    if ($lock.requiredProtocolCapabilities -isnot [array] -or $lock.requiredProtocolCapabilities.Count -eq 0) {
+        throw 'source.lock.json 没有声明最低协议能力'
+    }
+    $minimumVersion = $null
+    $driverVersion = $null
+    if (-not [version]::TryParse([string]$lock.minimumDriverVersion, [ref]$minimumVersion) -or
+        -not [version]::TryParse([string]$lock.driverVersion, [ref]$driverVersion) -or
+        $driverVersion -lt $minimumVersion) {
+        throw 'source.lock.json 的驱动版本无效或低于最低协议版本'
+    }
+    return $lock
+}
+
+function Assert-DriverPackageReleasePin {
+    param([Parameter(Mandatory)]$Lock)
+
+    if ($Lock.releaseArchiveSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
+        $Lock.releaseSourceTreeSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
+        throw '未登记 Snug 自有的正式签名驱动包及其构建源码 SHA-256'
+    }
+    if ($Lock.releaseSourceTreeSha256 -ine $Lock.sourceTreeSha256) {
+        throw '签名驱动包对应的源码树与当前 Snug 驱动源码树不一致'
+    }
+}
+
+function Read-VerifiedDriverPackage {
+    param(
+        [Parameter(Mandatory)]$Lock,
+        [Parameter(Mandatory)][string]$ArchivePath
+    )
+
+    Assert-DriverPackageReleasePin -Lock $Lock
+    if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
+        throw "缺少 Snug 签名驱动包：$ArchivePath"
     }
 
-    $package = $lock.releasePackage
-    $required = @($lock.requiredProtocolCapabilities)
-    if ($required.Count -eq 0) {
-        $issues.Add('source.lock.json 没有声明最低协议能力')
-    }
-
+    # 核验 SHA-256 与解压使用同一只读句柄。
+    $inputStream = [IO.File]::Open($ArchivePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    $scratch = $null
+    $entries = @('VirtualDisplayDriver.dll', 'VirtualDisplayDriver.inf', 'VirtualDisplayDriver.cat',
+        'LICENSE.txt', 'DRIVER-LOGGER-LICENSE.txt')
     try {
-        $minimumVersion = [version]$lock.minimumDriverVersion
-        $sourceVersion = [version]$lock.driverVersion
-        if ($sourceVersion -lt $minimumVersion) {
-            $issues.Add("源码驱动版本 $sourceVersion 低于要求的最小协议版本 $minimumVersion")
+        $archiveHash = (Get-FileHash -InputStream $inputStream -Algorithm SHA256).Hash
+        if ($archiveHash -ine $Lock.releaseArchiveSha256) {
+            throw "Snug 驱动 ZIP 的 SHA-256 与 source.lock.json 不一致：$archiveHash"
         }
-    } catch {
-        $issues.Add('source.lock.json 的 minimumDriverVersion 或 driverVersion 无效')
-    }
-
-    if ($CheckProtocolSource) {
-        $sourceRoot = Join-Path $RepositoryRoot 'vendor/virtual-display-rs'
-        $actualSourceHash = Get-DriverSourceTreeSha256 -SourceRoot $sourceRoot
-        if (-not $lock.PSObject.Properties['sourceTreeSha256'] -or
-            [string]::IsNullOrWhiteSpace([string]$lock.sourceTreeSha256) -or
-            $actualSourceHash -ine $lock.sourceTreeSha256) {
-            $issues.Add("驱动源码树哈希与 source.lock.json 不一致：$actualSourceHash")
-        }
-        foreach ($sourceIssue in @(Get-DriverProtocolSourceIssues -SourceRoot $sourceRoot -Lock $lock)) {
-            $issues.Add([string]$sourceIssue)
-        }
-    }
-
-    if (-not $SourceOnly) {
-        if ($package.driverVersion -cne $lock.driverVersion) {
-            $issues.Add("发行包版本 $($package.driverVersion) 与源码锁定版本 $($lock.driverVersion) 不一致")
-        }
-        if ($package.archiveSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
-            $package.msiSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
-            $package.certificateSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
-            $package.certificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$' -or
-            [string]::IsNullOrWhiteSpace([string]$package.archiveName)) {
-            $issues.Add('releasePackage 的归档、MSI、证书哈希或证书指纹格式无效')
-        }
-        if ($package.archiveName -cne 'virtual-desktop-driver-installer-x64.zip') {
-            $issues.Add("releasePackage.archiveName 与 Snug 安装入口约定不一致：$($package.archiveName)")
-        }
+        $inputStream.Position = 0
+        $scratch = [IO.Directory]::CreateTempSubdirectory('snug-driver-verify-').FullName
+        $archive = [IO.Compression.ZipArchive]::new($inputStream, [IO.Compression.ZipArchiveMode]::Read, $true)
         try {
-            if ([version]$package.driverVersion -lt [version]$lock.minimumDriverVersion) {
-                $issues.Add("发行驱动包版本 $($package.driverVersion) 低于所需协议版本 $($lock.minimumDriverVersion)")
+            if ($archive.Entries.Count -ne $entries.Count) {
+                throw 'Snug 驱动 ZIP 必须只包含约定的五个根目录文件'
             }
-        } catch {
-            $issues.Add('releasePackage.driverVersion 或 minimumDriverVersion 无效')
-        }
-
-        $provided = @($package.protocolCapabilities)
-        foreach ($capability in $required) {
-            if ($capability -notin $provided) {
-                $issues.Add("发行包缺少源码要求的协议能力：$capability")
-            }
-        }
-
-        $installerPath = Join-Path $RepositoryRoot 'driver/Install-SnugDriver.ps1'
-        if (Test-Path -LiteralPath $installerPath -PathType Leaf) {
-            $installer = Get-Content -LiteralPath $installerPath -Raw
-            $constants = @{
-                ExpectedVersion = [string]$package.driverVersion
-                ExpectedZipSha256 = [string]$package.archiveSha256
-                ExpectedMsiSha256 = [string]$package.msiSha256
-                ExpectedCertSha256 = [string]$package.certificateSha256
-                ExpectedThumbprint = [string]$package.certificateThumbprint
-            }
-            foreach ($name in $constants.Keys) {
-                $pattern = '(?m)^\$' + [regex]::Escape($name) + '\s*=\s*["'']([^"'']+)["'']'
-                $match = [regex]::Match($installer, $pattern)
-                if (-not $match.Success -or $match.Groups[1].Value -cne $constants[$name]) {
-                    $issues.Add("Install-SnugDriver.ps1 的 $name 与 releasePackage 清单不一致")
+            $files = [ordered]@{}
+            foreach ($name in $entries) {
+                $matchingEntries = @($archive.Entries | Where-Object { $_.FullName -ceq $name })
+                if ($matchingEntries.Count -ne 1 -or $matchingEntries[0].Length -le 0 -or $matchingEntries[0].Length -gt 64MB) {
+                    throw "Snug 驱动 ZIP 的根目录文件缺失、重复或大小无效：$name"
                 }
+                $destination = Join-Path $scratch $name
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($matchingEntries[0], $destination)
+                $files[$name] = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash
             }
-        } else {
-            $issues.Add('缺少 driver/Install-SnugDriver.ps1')
+        } finally {
+            $archive.Dispose()
+        }
+
+        $inf = Join-Path $scratch 'VirtualDisplayDriver.inf'
+        $dll = Join-Path $scratch 'VirtualDisplayDriver.dll'
+        $cat = Join-Path $scratch 'VirtualDisplayDriver.cat'
+        $infText = Get-Content -LiteralPath $inf -Raw
+        $infVersions = [regex]::Matches($infText, '(?im)^[ \t]*DriverVer[ \t]*=[ \t]*([^,\r\n;]+),([^\r\n;]+)')
+        if ($infVersions.Count -ne 1 -or $infVersions[0].Groups[1].Value.Trim() -cne $Lock.driverDate -or
+            $infVersions[0].Groups[2].Value.Trim() -cne $Lock.driverVersion) {
+            throw '驱动 INF DriverVer 日期或版本与 source.lock.json 不一致'
+        }
+
+        $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($dll)
+        if ($version.FileVersion -cne $Lock.driverVersion -or $version.ProductVersion -cne $Lock.driverVersion) {
+            throw "驱动 DLL 文件版本或产品版本与 source.lock.json 不一致：$($version.FileVersion) / $($version.ProductVersion)"
+        }
+        Assert-DriverCatalog -CatalogPath $cat -InfPath $inf -DllPath $dll
+        return [ordered]@{
+            driverVersion = $Lock.driverVersion
+            driverDate = $Lock.driverDate
+            archiveSha256 = $archiveHash
+            files = $files
+            sourceTreeSha256 = $Lock.sourceTreeSha256
+            protocolCapabilities = @($Lock.requiredProtocolCapabilities)
+        }
+    } finally {
+        $inputStream.Dispose()
+        if ($scratch) {
+            foreach ($name in $entries) {
+                [IO.File]::Delete((Join-Path $scratch $name))
+            }
+            [IO.Directory]::Delete($scratch)
         }
     }
+}
 
-    if (-not $SourceOnly -and $ArchivePath) {
-        if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
-            $issues.Add("缺少发行驱动包：$ArchivePath")
-        } else {
-            if ([IO.Path]::GetFileName($ArchivePath) -cne $package.archiveName) {
-                $issues.Add("驱动归档文件名与 releasePackage 不一致：$([IO.Path]::GetFileName($ArchivePath))")
-            }
-            $actualArchiveHash = (Get-FileHash -LiteralPath $ArchivePath -Algorithm SHA256).Hash
-            if ($actualArchiveHash -ine $package.archiveSha256) {
-                $issues.Add("驱动归档 SHA-256 与 releasePackage 清单不一致：$actualArchiveHash")
-            }
-            try {
-                Add-Type -AssemblyName System.IO.Compression.FileSystem
-                $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $ArchivePath).Path)
-                try {
-                    $msiEntries = @($archive.Entries | Where-Object { [IO.Path]::GetExtension($_.FullName) -ieq '.msi' })
-                    $certEntries = @($archive.Entries | Where-Object { [IO.Path]::GetFileName($_.FullName) -ieq 'DriverCertificate.cer' })
-                    if ($msiEntries.Count -ne 1) {
-                        $issues.Add("驱动归档应恰含一个 MSI，实际为 $($msiEntries.Count) 个")
-                    } else {
-                        $msiName = [IO.Path]::GetFileName($msiEntries[0].FullName)
-                        $versionMatch = [regex]::Match($msiName, '^virtual-display-driver-(\d+\.\d+\.\d+(?:\.\d+)?)-x86_64\.msi$')
-                        if (-not $versionMatch.Success -or $versionMatch.Groups[1].Value -cne $package.driverVersion) {
-                            $issues.Add("MSI 文件名版本与 releasePackage 不一致：$msiName")
-                        }
-                        $msiHash = Get-ArchiveEntrySha256 $msiEntries[0]
-                        if ($msiHash -ine $package.msiSha256) {
-                            $issues.Add("归档内 MSI SHA-256 与 releasePackage 清单不一致：$msiHash")
-                        }
-                    }
-                    if ($certEntries.Count -ne 1) {
-                        $issues.Add("驱动归档应恰含一个 DriverCertificate.cer，实际为 $($certEntries.Count) 个")
-                    } else {
-                        $certBytes = Get-ArchiveEntryBytes $certEntries[0]
-                        $certHash = Get-BytesSha256 $certBytes
-                        if ($certHash -ine $package.certificateSha256) {
-                            $issues.Add("归档内证书 SHA-256 与 releasePackage 清单不一致：$certHash")
-                        }
-                        try {
-                            $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($certBytes)
-                            if ($cert.Thumbprint -ine $package.certificateThumbprint) {
-                                $issues.Add("归档内证书指纹与 releasePackage 清单不一致：$($cert.Thumbprint)")
-                            }
-                        } catch {
-                            $issues.Add("归档内证书无法解析：$($_.Exception.Message)")
-                        }
-                    }
-                } finally {
-                    $archive.Dispose()
-                }
-            } catch {
-                $issues.Add("读取驱动 ZIP 失败：$($_.Exception.Message)")
-            }
+function Assert-DriverCatalog {
+    param(
+        [Parameter(Mandatory)][string]$CatalogPath,
+        [Parameter(Mandatory)][string]$InfPath,
+        [Parameter(Mandatory)][string]$DllPath
+    )
+
+    $kitsKey = 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots'
+    $kits = Get-ItemPropertyValue -LiteralPath $kitsKey -Name KitsRoot10 -ErrorAction Stop
+    $tools = @(Get-ChildItem -LiteralPath (Join-Path $kits 'bin') -Directory |
+        Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Name } -Descending |
+        ForEach-Object { Join-Path $_.FullName 'x64/signtool.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if ($tools.Count -eq 0) { throw '未找到 Windows SDK 的 x64 signtool.exe' }
+
+    # 使用 Windows 驱动签名策略及显式目录成员校验。DLL 可以只通过 CAT 签名。
+    $signTool = $tools[0]
+    foreach ($file in @($CatalogPath, $InfPath, $DllPath)) {
+        $arguments = @('verify', '/kp')
+        if ($file -ne $CatalogPath) { $arguments += @('/c', $CatalogPath) }
+        $result = & $signTool @arguments $file 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw "Windows 驱动签名校验失败 ($([IO.Path]::GetFileName($file)))：$($result -join ' ')"
         }
     }
+}
 
-    return @($issues)
+function Assert-DriverPackageManifest {
+    param(
+        [Parameter(Mandatory)]$Manifest,
+        [Parameter(Mandatory)]$Expected
+    )
+
+    if ($Manifest -isnot [System.Collections.IDictionary] -or $Manifest.Count -ne $Expected.Count) {
+        throw '驱动清单的结构无效'
+    }
+    foreach ($key in 'driverVersion', 'driverDate', 'archiveSha256', 'sourceTreeSha256') {
+        if ($Manifest[$key] -cne $Expected[$key]) {
+            throw "驱动清单的 $key 与已校验的归档或源码不一致"
+        }
+    }
+    if ($Manifest.files -isnot [System.Collections.IDictionary] -or $Manifest.files.Count -ne $Expected.files.Count) {
+        throw '驱动清单的文件 SHA-256 项不完整'
+    }
+    foreach ($name in $Expected.files.Keys) {
+        if ($Manifest.files[$name] -cne $Expected.files[$name]) {
+            throw "驱动清单的 $name SHA-256 与已校验的归档不一致"
+        }
+    }
+    if ($Manifest.protocolCapabilities -isnot [array] -or
+        $Manifest.protocolCapabilities.Count -ne $Expected.protocolCapabilities.Count) {
+        throw '驱动清单的协议能力与当前源码不一致'
+    }
+    for ($index = 0; $index -lt $Expected.protocolCapabilities.Count; $index++) {
+        if ($Manifest.protocolCapabilities[$index] -cne $Expected.protocolCapabilities[$index]) {
+            throw '驱动清单的协议能力与当前源码不一致'
+        }
+    }
 }
 
 function Get-DriverSourceTreeSha256 {
@@ -250,27 +318,6 @@ function Get-DriverProtocolSourceIssues {
         }
     }
     return @($issues)
-}
-
-function Get-ArchiveEntryBytes {
-    param([Parameter(Mandatory)]$Entry)
-    $stream = $Entry.Open()
-    try {
-        $memory = [IO.MemoryStream]::new()
-        try {
-            $stream.CopyTo($memory)
-            return ,$memory.ToArray()
-        } finally {
-            $memory.Dispose()
-        }
-    } finally {
-        $stream.Dispose()
-    }
-}
-
-function Get-ArchiveEntrySha256 {
-    param([Parameter(Mandatory)]$Entry)
-    Get-BytesSha256 (Get-ArchiveEntryBytes $Entry)
 }
 
 function Get-BytesSha256 {

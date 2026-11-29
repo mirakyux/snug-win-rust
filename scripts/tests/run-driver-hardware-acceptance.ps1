@@ -3,12 +3,14 @@ param(
     [string]$Mode = 'Prepare',
     [string]$OutputDirectory = 'target/driver-hardware-acceptance',
     [string]$RunDirectory,
-    [string]$ExpectedDriverVersion = '0.4.0.12',
+    [string]$ExpectedDriverVersion = '0.4.0.13',
     [string]$ExpectedDriverSha256,
+    [switch]$PortraitLandscape,
     [switch]$Execute
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PortraitLandscape -and $Mode -ne 'Smoke') { throw '-PortraitLandscape requires -Mode Smoke' }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $output = [IO.Path]::GetFullPath((Join-Path $repo $OutputDirectory))
 $crate = Join-Path $output 'harness'
@@ -125,6 +127,9 @@ function Assert-CandidateDriver($Inventory, [string]$Version, [string]$Sha256) {
         $_.fileSha256 -ine $Sha256 -or $_.fileVersion -ne $Version
     }).Count -gt 0) {
         throw 'Observed driver module files do not all match the expected candidate version and SHA256'
+    }
+    if (@($modules | Where-Object { $_.signatureStatus -cne 'Valid' }).Count -gt 0) {
+        throw 'Observed driver module signatures are not all Authenticode Valid'
     }
     $serverModules = @($modules | Where-Object {
         $_.processId -eq $server.processId -and $_.processName -ieq 'WUDFHost' -and
@@ -343,7 +348,10 @@ $owner = [Guid]::NewGuid().ToString('N')
 $wrong = [Guid]::NewGuid().ToString('N')
 try {
     $tokens = @($owner)
-    if ($Mode -eq 'Smoke') { $tokens += $wrong }
+    if ($Mode -eq 'Smoke') {
+        $tokens += $wrong
+        if ($PortraitLandscape) { $tokens += '--portrait-landscape' }
+    }
     Invoke-Harness $Mode $run $tokens 180
 } catch {
     $originalError = $_

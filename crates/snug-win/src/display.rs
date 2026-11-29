@@ -22,6 +22,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE,
     DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
     DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO,
+    DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
@@ -56,6 +57,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 
+use crate::ccd_plan::{
+    CcdModeDescriptor, CcdModeRecord, CcdPathRecord, CcdSnapshot, CcdSourceIdentity,
+    CcdTargetIdentity, CcdTargetKind,
+};
 use crate::vdd::{is_driver_pipe_available, RemoveDisposition, VddClient, VddError, VddMode, VddMonitor};
 use crate::wide::{contains_ignore_case, from_wide, to_wide};
 
@@ -73,7 +78,7 @@ pub const TARGET_DPI_PERCENT: i32 = 200;
 pub const DPI_SCALE_TABLE: [i32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 /// 显卡适配器 + 输出编号（C# `AdapterLuid`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct AdapterLuid {
     pub low_part: u32,
     pub high_part: i32,
@@ -1440,10 +1445,23 @@ fn phone_layout_of_display<A: DisplayApi>(
     maps: &Mutex<ScreenMaps>,
     display_id: u32,
 ) -> Option<(Rect, Rect)> {
+    let (bounds, bottom_bar, _) = phone_layout_and_scale_of_display(api, maps, display_id)?;
+    Some((bounds, bottom_bar))
+}
+
+fn phone_layout_and_scale_of_display<A: DisplayApi>(
+    api: &A,
+    maps: &Mutex<ScreenMaps>,
+    display_id: u32,
+) -> Option<(Rect, Rect, i32)> {
     let monitor = find_monitor_of(api, maps, display_id)?;
     let fit = lock_maps(maps).fits.get(&display_id).cloned();
     let area = window_area(&monitor, width_for_mode(monitor.mode.width, fit.as_ref()));
-    Some((monitor.bounds, home_bar_area(&monitor, area)))
+    Some((
+        monitor.bounds,
+        home_bar_area(&monitor, area),
+        monitor.mode.dpi_scale_percent,
+    ))
 }
 
 fn main_area_of<A: DisplayApi>(api: &A, maps: &Mutex<ScreenMaps>) -> Option<Rect> {
@@ -1491,52 +1509,177 @@ struct DpiScaleSet {
 const DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
 const DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
 
-/// 查当前激活的 CCD 路径；拓扑在两次调用之间变化时重试（C# 不重试，见
-/// `docs/display-parity.md` 的 C1）。
-fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    // QueryDisplayConfig：183 = ERROR_INSUFFICIENT_BUFFER，87 = ERROR_INVALID_PARAMETER。
-    const RETRYABLE: [u32; 2] = [183, 87];
+fn ccd_mode_descriptor(mode: &DISPLAYCONFIG_MODE_INFO) -> CcdModeDescriptor {
+    if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        let source_mode = unsafe { mode.Anonymous.sourceMode };
+        CcdModeDescriptor::Source {
+            source: CcdSourceIdentity {
+                adapter: AdapterLuid::new(mode.adapterId.LowPart, mode.adapterId.HighPart),
+                source_id: mode.id,
+            },
+            width: source_mode.width,
+            height: source_mode.height,
+        }
+    } else if mode.infoType == windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+    {
+        let target_mode = unsafe { mode.Anonymous.targetMode };
+        let signal = target_mode.targetVideoSignalInfo;
+        CcdModeDescriptor::Target {
+            adapter: AdapterLuid::new(mode.adapterId.LowPart, mode.adapterId.HighPart),
+            target_id: mode.id,
+            active_width: signal.activeSize.cx,
+            active_height: signal.activeSize.cy,
+            total_width: signal.totalSize.cx,
+            total_height: signal.totalSize.cy,
+            vertical_refresh_numerator: signal.vSyncFreq.Numerator,
+            vertical_refresh_denominator: signal.vSyncFreq.Denominator,
+        }
+    } else {
+        CcdModeDescriptor::Other
+    }
+}
+
+fn native_record_bytes<T: Copy>(record: &T) -> Vec<u8> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts((record as *const T).cast::<u8>(), std::mem::size_of::<T>())
+    };
+    bytes.to_vec()
+}
+
+/// Retry a CCD read only when topology growth invalidates the sized buffers.
+/// Windows documents ERROR_INSUFFICIENT_BUFFER for the race between
+/// GetDisplayConfigBufferSizes and QueryDisplayConfig.
+fn query_with_topology_retry<T>(
+    mut sizes: impl FnMut() -> Result<(usize, usize), u32>,
+    mut query: impl FnMut(usize, usize) -> Result<T, u32>,
+) -> Result<T, u32> {
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const RETRIES: u32 = 2;
 
     for attempt in 0..=RETRIES {
-        let mut path_count = 0u32;
-        let mut mode_count = 0u32;
-        if unsafe {
-            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        let (path_count, mode_count) = sizes()?;
+        match query(path_count, mode_count) {
+            Ok(value) => return Ok(value),
+            Err(code) if code == ERROR_INSUFFICIENT_BUFFER && attempt < RETRIES => {
+                crate::warn(&format!(
+                    "QueryDisplayConfig 返回 ERROR_INSUFFICIENT_BUFFER（拓扑可能刚变化），重取缓冲区重试 {}/{}",
+                    attempt + 1,
+                    RETRIES
+                ));
+            }
+            Err(code) => return Err(code),
         }
-        .0
-            != 0
-        {
-            return None;
-        }
-
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-        let status = unsafe {
-            QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
-                &mut path_count,
-                paths.as_mut_ptr(),
-                &mut mode_count,
-                modes.as_mut_ptr(),
-                None,
-            )
-        };
-        if status.0 == 0 {
-            paths.truncate(path_count as usize);
-            return Some(paths);
-        }
-        if !RETRYABLE.contains(&status.0) || attempt == RETRIES {
-            return None;
-        }
-        crate::warn(&format!(
-            "QueryDisplayConfig 返回 {}（拓扑可能刚变化），重取缓冲区重试 {}/{}",
-            status.0,
-            attempt + 1,
-            RETRIES
-        ));
     }
-    None
+    unreachable!("the retry loop always returns or propagates an error")
+}
+
+/// Query the complete active-path and mode records in one CCD read, retrying
+/// the documented buffer-sizing race. Mode records distinguish target timing
+/// from the desktop source mode.
+fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), u32> {
+    query_with_topology_retry(
+        || {
+            let mut path_count = 0u32;
+            let mut mode_count = 0u32;
+            let status = unsafe {
+                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+            };
+            if status.0 == 0 {
+                Ok((path_count as usize, mode_count as usize))
+            } else {
+                Err(status.0 as u32)
+            }
+        },
+        |path_capacity, mode_capacity| {
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_capacity];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_capacity];
+            let mut path_count = path_capacity as u32;
+            let mut mode_count = mode_capacity as u32;
+            let status = unsafe {
+                QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &mut path_count,
+                    paths.as_mut_ptr(),
+                    &mut mode_count,
+                    modes.as_mut_ptr(),
+                    None,
+                )
+            };
+            if status.0 != 0 {
+                return Err(status.0 as u32);
+            }
+            paths.truncate(path_count as usize);
+            modes.truncate(mode_count as usize);
+            Ok((paths, modes))
+        },
+    )
+}
+
+fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    query_active_config().ok().map(|(paths, _)| paths)
+}
+
+fn ccd_snapshot_from_native_records(
+    native_paths: &[DISPLAYCONFIG_PATH_INFO],
+    native_modes: &[DISPLAYCONFIG_MODE_INFO],
+    target_identities: &[CcdTargetIdentity],
+) -> CcdSnapshot {
+    let paths = native_paths
+        .iter()
+        .map(|path| {
+            let source = CcdSourceIdentity {
+                adapter: AdapterLuid::new(
+                    path.sourceInfo.adapterId.LowPart,
+                    path.sourceInfo.adapterId.HighPart,
+                ),
+                source_id: path.sourceInfo.id,
+            };
+            let target_adapter = AdapterLuid::new(
+                path.targetInfo.adapterId.LowPart,
+                path.targetInfo.adapterId.HighPart,
+            );
+            let target = target_identities
+                .iter()
+                .find(|target| {
+                    target.adapter == target_adapter && target.target_id == path.targetInfo.id
+                })
+                .cloned()
+                .unwrap_or(CcdTargetIdentity {
+                    adapter: target_adapter,
+                    target_id: path.targetInfo.id,
+                    device_path: String::new(),
+                    device_info_status: None,
+                    virtual_display_id: None,
+                    kind: CcdTargetKind::Unknown,
+                });
+            let mode_index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+            let target_mode_index = unsafe { path.targetInfo.Anonymous.modeInfoIdx };
+            CcdPathRecord {
+                raw: native_record_bytes(path),
+                source,
+                target,
+                // Preserve malformed indices for the planner to reject; only the
+                // documented 0xffffffff sentinel means there is no source mode.
+                source_mode_index: (mode_index != u32::MAX).then_some(mode_index as usize),
+                target_mode_index: (target_mode_index != u32::MAX)
+                    .then_some(target_mode_index as usize),
+                rotation: path.targetInfo.rotation.0,
+                scaling: path.targetInfo.scaling.0,
+                flags: path.flags,
+                source_status_flags: path.sourceInfo.statusFlags,
+                target_status_flags: path.targetInfo.statusFlags,
+                target_available: path.targetInfo.targetAvailable.as_bool(),
+            }
+        })
+        .collect();
+    let modes = native_modes
+        .iter()
+        .map(|mode| CcdModeRecord {
+            raw: native_record_bytes(mode),
+            descriptor: ccd_mode_descriptor(mode),
+        })
+        .collect();
+    CcdSnapshot { paths, modes }
 }
 
 const CHERRY_MONITOR_INTERFACE_PREFIX: &str = r"\\?\DISPLAY#CHY0000#";
@@ -1550,8 +1693,13 @@ fn cherry_monitor_registry_instance(path: &str) -> Option<String> {
         return None;
     }
     let path = path.get(CHERRY_MONITOR_INTERFACE_PREFIX.len()..)?;
-    let suffix_start = path.len().checked_sub(CHERRY_MONITOR_INTERFACE_SUFFIX.len())?;
-    if !path.get(suffix_start..)?.eq_ignore_ascii_case(CHERRY_MONITOR_INTERFACE_SUFFIX) {
+    let suffix_start = path
+        .len()
+        .checked_sub(CHERRY_MONITOR_INTERFACE_SUFFIX.len())?;
+    if !path
+        .get(suffix_start..)?
+        .eq_ignore_ascii_case(CHERRY_MONITOR_INTERFACE_SUFFIX)
+    {
         return None;
     }
     let instance = &path[..suffix_start];
@@ -1567,20 +1715,31 @@ fn virtual_display_id_from_edid(edid: &[u8]) -> Option<u32> {
     if edid.len() < 128
         || !edid.starts_with(&EDID_HEADER)
         || edid[8..12] != [0x0d, 0x19, 0, 0]
-        || edid[..128].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte)) != 0
+        || edid[..128]
+            .iter()
+            .fold(0u8, |sum, byte| sum.wrapping_add(*byte))
+            != 0
     {
         return None;
     }
     Some(u32::from_le_bytes(edid[12..16].try_into().ok()?))
 }
 
-fn registry_value(path: &str, value_name: windows::core::PCWSTR) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+fn registry_value(
+    path: &str,
+    value_name: windows::core::PCWSTR,
+) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
     unsafe {
         let mut key = HKEY(std::ptr::null_mut());
         let wide_path = to_wide(path);
-        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(wide_path.as_ptr()), None, KEY_READ, &mut key)
-            .0
-            != 0
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_path.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+        .0 != 0
         {
             return None;
         }
@@ -1613,10 +1772,13 @@ fn virtual_display_id_from_instance_id(instance: &str) -> Option<u32> {
     let wide_instance = to_wide(instance);
     let mut node = 0u32;
     if unsafe {
-        CM_Locate_DevNodeW(&mut node, PCWSTR(wide_instance.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+        CM_Locate_DevNodeW(
+            &mut node,
+            PCWSTR(wide_instance.as_ptr()),
+            CM_LOCATE_DEVNODE_NORMAL,
+        )
     }
-    .0
-        != 0
+    .0 != 0
     {
         return None;
     }
@@ -1728,6 +1890,63 @@ fn physical_target(path: &DISPLAYCONFIG_PATH_INFO, monitor_path: &str) -> bool {
 impl WinDisplay {
     pub const fn new() -> Self {
         Self
+    }
+
+    /// Read a complete active CCD snapshot for diagnostics and read-only planning.
+    /// Target lookup failures remain in the snapshot as unknown metadata.
+    /// This method never changes display configuration.
+    pub fn query_ccd_snapshot(&self) -> Option<CcdSnapshot> {
+        self.query_ccd_snapshot_result().ok()
+    }
+
+    /// As above, retaining the native Win32 error for diagnostic evidence.
+    /// Target names are resolved after the CCD read and may already be stale.
+    /// Neither metadata nor a successful query authorizes a later display write.
+    pub fn query_ccd_snapshot_result(&self) -> Result<CcdSnapshot, u32> {
+        let (native_paths, native_modes) = query_active_config()?;
+        let mut target_identities = Vec::with_capacity(native_paths.len());
+        for path in &native_paths {
+            let mut target_info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            target_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+            target_info.header.size =
+                std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+            target_info.header.adapterId = path.targetInfo.adapterId;
+            target_info.header.id = path.targetInfo.id;
+            let target_info_status =
+                unsafe { DisplayConfigGetDeviceInfo(&mut target_info.header) } as u32;
+            let target_info_ok = target_info_status == 0;
+            let device_path = if target_info_ok {
+                from_wide(&target_info.monitorDevicePath)
+            } else {
+                String::new()
+            };
+            let virtual_display_id = target_info_ok
+                .then(|| virtual_display_id_from_device_path(&device_path))
+                .flatten();
+            let kind = if virtual_display_id.is_some() {
+                CcdTargetKind::Virtual
+            } else if target_info_ok && physical_target(path, &device_path) {
+                CcdTargetKind::Physical
+            } else {
+                CcdTargetKind::Unknown
+            };
+            target_identities.push(CcdTargetIdentity {
+                adapter: AdapterLuid::new(
+                    path.targetInfo.adapterId.LowPart,
+                    path.targetInfo.adapterId.HighPart,
+                ),
+                target_id: path.targetInfo.id,
+                device_path,
+                device_info_status: Some(target_info_status),
+                virtual_display_id,
+                kind,
+            });
+        }
+        Ok(ccd_snapshot_from_native_records(
+            &native_paths,
+            &native_modes,
+            &target_identities,
+        ))
     }
 
     /// 优先使用指定位置所在的实体屏，其次是实体主屏或第一块已确认的实体屏。
@@ -2368,19 +2587,21 @@ fn find_virtual_display_instance_id() -> Option<String> {
                 Some(buffer.as_mut_ptr()),
                 Some(&mut size),
             );
-            if queried.0 == 0 {
+            if queried.0 == 0 && value_type == REG_MULTI_SZ && size as usize <= buffer.len() {
                 let hardware_ids = multi_sz(&buffer[..size as usize]);
                 if hardware_ids
                     .iter()
-                    .any(|id| contains_ignore_case(id, "VirtualDisplayDriver"))
+                    .any(|id| id.eq_ignore_ascii_case(r"Root\VirtualDisplayDriver"))
                 {
+                    if found.is_some() {
+                        let _ = RegCloseKey(device);
+                        let _ = RegCloseKey(root);
+                        return None;
+                    }
                     found = Some(format!(r"ROOT\DISPLAY\{subkey}"));
                 }
             }
             let _ = RegCloseKey(device);
-            if found.is_some() {
-                break;
-            }
         }
 
         let _ = RegCloseKey(root);
@@ -2496,6 +2717,11 @@ impl WinPhoneDisplays {
         phone_layout_of_display(&self.api, &self.maps, display_id)
     }
 
+    /// Read the scale used by Windows apps from the same verified display snapshot.
+    pub fn phone_layout_and_scale_of(&self, display_id: u32) -> Option<(Rect, Rect, i32)> {
+        phone_layout_and_scale_of_display(&self.api, &self.maps, display_id)
+    }
+
     pub fn projection_monitor(&self, display_id: u32) -> Option<MonitorSnapshot> {
         bound_monitor_of(&self.api, &self.maps, display_id)
     }
@@ -2583,6 +2809,392 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn ccd_query_retries_insufficient_buffer_with_fresh_sizes() {
+        let mut size_calls = 0;
+        let mut query_calls = 0;
+        let result = query_with_topology_retry(
+            || {
+                size_calls += 1;
+                Ok((size_calls, size_calls + 10))
+            },
+            |paths, modes| {
+                query_calls += 1;
+                match query_calls {
+                    1 => {
+                        assert_eq!((paths, modes), (1, 11));
+                        Err(122)
+                    }
+                    2 => {
+                        assert_eq!((paths, modes), (2, 12));
+                        Ok(paths + modes)
+                    }
+                    _ => panic!("query must stop after success"),
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(result, 14);
+        assert_eq!(size_calls, 2);
+        assert_eq!(query_calls, 2);
+    }
+
+    #[test]
+    fn ccd_query_does_not_retry_undocumented_errors() {
+        let mut size_calls = 0;
+        let mut query_calls = 0;
+        let result: Result<(), u32> = query_with_topology_retry(
+            || {
+                size_calls += 1;
+                Ok((1, 1))
+            },
+            |_, _| {
+                query_calls += 1;
+                Err(87)
+            },
+        );
+
+        assert_eq!(result, Err(87));
+        assert_eq!(size_calls, 1);
+        assert_eq!(query_calls, 1);
+    }
+
+    #[test]
+    fn ccd_query_retry_limit_is_bounded() {
+        let mut size_calls = 0;
+        let mut query_calls = 0;
+        let result: Result<(), u32> = query_with_topology_retry(
+            || {
+                size_calls += 1;
+                Ok((1, 1))
+            },
+            |_, _| {
+                query_calls += 1;
+                Err(122)
+            },
+        );
+
+        assert_eq!(result, Err(122));
+        assert_eq!(size_calls, 3);
+        assert_eq!(query_calls, 3);
+    }
+
+    #[test]
+    fn snapshot_conversion_preserves_unrelated_records_and_invalid_indices() {
+        fn path(
+            source_adapter: LUID,
+            source_id: u32,
+            target_adapter: LUID,
+            target_id: u32,
+            source_mode_index: u32,
+            target_mode_index: u32,
+            rotation: i32,
+            scaling: i32,
+            flags: u32,
+        ) -> DISPLAYCONFIG_PATH_INFO {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.sourceInfo.adapterId = source_adapter;
+            path.sourceInfo.id = source_id;
+            path.sourceInfo.Anonymous.modeInfoIdx = source_mode_index;
+            path.targetInfo.adapterId = target_adapter;
+            path.targetInfo.id = target_id;
+            path.targetInfo.Anonymous.modeInfoIdx = target_mode_index;
+            path.targetInfo.rotation =
+                windows::Win32::Devices::Display::DISPLAYCONFIG_ROTATION(rotation);
+            path.targetInfo.scaling =
+                windows::Win32::Devices::Display::DISPLAYCONFIG_SCALING(scaling);
+            path.flags = flags;
+            path
+        }
+
+        let virtual_path = path(
+            LUID {
+                LowPart: 10,
+                HighPart: 3,
+            },
+            7,
+            LUID {
+                LowPart: 20,
+                HighPart: 4,
+            },
+            5,
+            0,
+            1,
+            1,
+            1,
+            0x11,
+        );
+        let unrelated_physical_path = path(
+            LUID {
+                LowPart: 11,
+                HighPart: 3,
+            },
+            9,
+            LUID {
+                LowPart: 30,
+                HighPart: 4,
+            },
+            6,
+            u32::MAX,
+            u32::MAX,
+            3,
+            2,
+            0x22,
+        );
+        let malformed_index_path = path(
+            LUID {
+                LowPart: 12,
+                HighPart: 3,
+            },
+            10,
+            LUID {
+                LowPart: 31,
+                HighPart: 4,
+            },
+            7,
+            99,
+            99,
+            1,
+            1,
+            0x33,
+        );
+
+        let mut source_mode =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_SOURCE_MODE::default();
+        source_mode.width = 1080;
+        source_mode.height = 1920;
+        let mut source_record = DISPLAYCONFIG_MODE_INFO::default();
+        source_record.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        source_record.id = 7;
+        source_record.adapterId = LUID {
+            LowPart: 10,
+            HighPart: 3,
+        };
+        source_record.Anonymous.sourceMode = source_mode;
+
+        fn target_record(
+            adapter_id: LUID,
+            target_id: u32,
+            active_size: (u32, u32),
+            total_size: (u32, u32),
+            refresh: (u32, u32),
+        ) -> DISPLAYCONFIG_MODE_INFO {
+            let mut signal =
+                windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_SIGNAL_INFO::default();
+            signal.activeSize = windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION {
+                cx: active_size.0,
+                cy: active_size.1,
+            };
+            signal.totalSize = windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION {
+                cx: total_size.0,
+                cy: total_size.1,
+            };
+            signal.vSyncFreq = windows::Win32::Devices::Display::DISPLAYCONFIG_RATIONAL {
+                Numerator: refresh.0,
+                Denominator: refresh.1,
+            };
+            let mut target_mode =
+                windows::Win32::Devices::Display::DISPLAYCONFIG_TARGET_MODE::default();
+            target_mode.targetVideoSignalInfo = signal;
+            let mut record = DISPLAYCONFIG_MODE_INFO::default();
+            record.infoType = windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+            record.id = target_id;
+            record.adapterId = adapter_id;
+            record.Anonymous.targetMode = target_mode;
+            record
+        }
+
+        let virtual_target_record = target_record(
+            LUID {
+                LowPart: 20,
+                HighPart: 4,
+            },
+            5,
+            (1920, 1080),
+            (2200, 1125),
+            (60, 1),
+        );
+        let physical_target_record = target_record(
+            LUID {
+                LowPart: 30,
+                HighPart: 4,
+            },
+            6,
+            (2560, 1440),
+            (2720, 1481),
+            (60, 1),
+        );
+
+        let targets = vec![
+            CcdTargetIdentity {
+                adapter: AdapterLuid::new(20, 4),
+                target_id: 5,
+                device_path: r"\\?\DISPLAY#VIRTUAL-15".to_owned(),
+                device_info_status: Some(0),
+                virtual_display_id: Some(15),
+                kind: CcdTargetKind::Virtual,
+            },
+            CcdTargetIdentity {
+                adapter: AdapterLuid::new(30, 4),
+                target_id: 6,
+                device_path: r"\\?\DISPLAY#PHYSICAL-1".to_owned(),
+                device_info_status: Some(0),
+                virtual_display_id: None,
+                kind: CcdTargetKind::Physical,
+            },
+        ];
+        let native_paths = [virtual_path, unrelated_physical_path, malformed_index_path];
+        let native_modes = [source_record, virtual_target_record, physical_target_record];
+        let snapshot = ccd_snapshot_from_native_records(&native_paths, &native_modes, &targets);
+
+        assert_eq!(snapshot.paths.len(), native_paths.len());
+        assert_eq!(snapshot.modes.len(), native_modes.len());
+        assert_eq!(snapshot.paths[0].source_mode_index, Some(0));
+        assert_eq!(snapshot.paths[1].source_mode_index, None);
+        assert_eq!(snapshot.paths[2].source_mode_index, Some(99));
+        assert_eq!(snapshot.paths[0].target_mode_index, Some(1));
+        assert_eq!(snapshot.paths[1].target_mode_index, None);
+        assert_eq!(snapshot.paths[2].target_mode_index, Some(99));
+        assert_eq!(snapshot.paths[0].target.kind, CcdTargetKind::Virtual);
+        assert_eq!(snapshot.paths[1].target.kind, CcdTargetKind::Physical);
+        assert_eq!(snapshot.paths[2].target.kind, CcdTargetKind::Unknown);
+        assert_eq!(
+            (snapshot.paths[0].rotation, snapshot.paths[0].scaling),
+            (1, 1)
+        );
+        assert_eq!(
+            (snapshot.paths[1].rotation, snapshot.paths[1].scaling),
+            (3, 2)
+        );
+        for (converted, native) in snapshot.paths.iter().zip(native_paths.iter()) {
+            assert_eq!(converted.raw, native_record_bytes(native));
+        }
+        assert_eq!(
+            snapshot.modes[0].descriptor,
+            CcdModeDescriptor::Source {
+                source: CcdSourceIdentity {
+                    adapter: AdapterLuid::new(10, 3),
+                    source_id: 7,
+                },
+                width: 1080,
+                height: 1920,
+            }
+        );
+        assert_eq!(
+            snapshot.modes[1].descriptor,
+            CcdModeDescriptor::Target {
+                adapter: AdapterLuid::new(20, 4),
+                target_id: 5,
+                active_width: 1920,
+                active_height: 1080,
+                total_width: 2200,
+                total_height: 1125,
+                vertical_refresh_numerator: 60,
+                vertical_refresh_denominator: 1,
+            }
+        );
+        assert_eq!(
+            snapshot.modes[2].descriptor,
+            CcdModeDescriptor::Target {
+                adapter: AdapterLuid::new(30, 4),
+                target_id: 6,
+                active_width: 2560,
+                active_height: 1440,
+                total_width: 2720,
+                total_height: 1481,
+                vertical_refresh_numerator: 60,
+                vertical_refresh_denominator: 1,
+            }
+        );
+        for (converted, native) in snapshot.modes.iter().zip(native_modes.iter()) {
+            assert_eq!(converted.raw, native_record_bytes(native));
+        }
+    }
+
+    #[test]
+    fn ccd_source_and_target_mode_decoding_and_native_record_copy_are_exact() {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.flags = 0x1234_5678;
+        let path_bytes = native_record_bytes(&path);
+        assert_eq!(
+            path_bytes.len(),
+            std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>()
+        );
+        let expected_path = unsafe {
+            std::slice::from_raw_parts(
+                (&path as *const DISPLAYCONFIG_PATH_INFO).cast::<u8>(),
+                std::mem::size_of::<DISPLAYCONFIG_PATH_INFO>(),
+            )
+        };
+        assert_eq!(path_bytes, expected_path);
+
+        let mut source_mode =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_SOURCE_MODE::default();
+        source_mode.width = 1080;
+        source_mode.height = 1920;
+        let mut mode = DISPLAYCONFIG_MODE_INFO::default();
+        mode.infoType = DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE;
+        mode.id = 7;
+        mode.adapterId = LUID {
+            LowPart: 10,
+            HighPart: 3,
+        };
+        mode.Anonymous.sourceMode = source_mode;
+        assert_eq!(
+            ccd_mode_descriptor(&mode),
+            CcdModeDescriptor::Source {
+                source: CcdSourceIdentity {
+                    adapter: AdapterLuid::new(10, 3),
+                    source_id: 7,
+                },
+                width: 1080,
+                height: 1920,
+            }
+        );
+        let mode_bytes = native_record_bytes(&mode);
+        assert_eq!(
+            mode_bytes.len(),
+            std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>()
+        );
+        let expected_mode = unsafe {
+            std::slice::from_raw_parts(
+                (&mode as *const DISPLAYCONFIG_MODE_INFO).cast::<u8>(),
+                std::mem::size_of::<DISPLAYCONFIG_MODE_INFO>(),
+            )
+        };
+        assert_eq!(mode_bytes, expected_mode);
+
+        let mut signal =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_SIGNAL_INFO::default();
+        signal.activeSize =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION { cx: 1920, cy: 1080 };
+        signal.totalSize =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_2DREGION { cx: 2200, cy: 1125 };
+        signal.vSyncFreq = windows::Win32::Devices::Display::DISPLAYCONFIG_RATIONAL {
+            Numerator: 60000,
+            Denominator: 1000,
+        };
+        let mut target_mode =
+            windows::Win32::Devices::Display::DISPLAYCONFIG_TARGET_MODE::default();
+        target_mode.targetVideoSignalInfo = signal;
+        mode.infoType = windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO_TYPE_TARGET;
+        mode.Anonymous.targetMode = target_mode;
+        assert_eq!(
+            ccd_mode_descriptor(&mode),
+            CcdModeDescriptor::Target {
+                adapter: AdapterLuid::new(10, 3),
+                target_id: 7,
+                active_width: 1920,
+                active_height: 1080,
+                total_width: 2200,
+                total_height: 1125,
+                vertical_refresh_numerator: 60000,
+                vertical_refresh_denominator: 1000,
+            }
+        );
+    }
 
     // ----- 纯函数 -----
 

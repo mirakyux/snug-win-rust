@@ -17,7 +17,7 @@ struct Request {
 struct Sample {
     request: Request,
     desktop: Option<Arc<PhysicalMonitors>>,
-    phone: Option<(Rect, Rect)>,
+    phone: Option<(Rect, Rect, i32)>,
 }
 
 pub(crate) struct DisplayLayout {
@@ -26,7 +26,7 @@ pub(crate) struct DisplayLayout {
     pending: bool,
     desktop: Option<Arc<PhysicalMonitors>>,
     phone_id: Option<u32>,
-    phone: Option<(Rect, Rect)>,
+    phone: Option<(Rect, Rect, i32)>,
     next_desktop: Instant,
     next_phone: Instant,
 }
@@ -48,7 +48,7 @@ impl DisplayLayout {
                         .then(|| display.verified_physical_monitors())
                         .flatten()
                         .map(Arc::new);
-                    let phone = request.phone.and_then(|id| displays.phone_layout_of(id));
+                    let phone = request.phone.and_then(|id| displays.phone_layout_and_scale_of(id));
                     if sample_tx
                         .send(Sample {
                             request,
@@ -100,7 +100,7 @@ impl DisplayLayout {
             }
         }
         if self.pending {
-            return self.phone;
+            return self.phone.map(|(bounds, bar, _)| (bounds, bar));
         }
         let request = Request {
             desktop: desktop_open && now >= self.next_desktop,
@@ -115,7 +115,14 @@ impl DisplayLayout {
                 self.next_phone = now + PHONE_REFRESH;
             }
         }
-        self.phone
+        self.phone.map(|(bounds, bar, _)| (bounds, bar))
+    }
+
+    pub(crate) fn phone_scale_percent(&self, display_id: u32) -> Option<i32> {
+        if self.phone_id != Some(display_id) {
+            return None;
+        }
+        self.phone.map(|(_, _, scale)| scale)
     }
 
     pub(crate) fn desktop_monitors(&mut self) -> Option<Arc<PhysicalMonitors>> {
@@ -158,19 +165,23 @@ fn phone_layout_ignores_an_in_flight_result_for_the_previous_screen() {
         .send(Sample {
             request: first,
             desktop: None,
-            phone: Some(bounds),
+            phone: Some((bounds.0, bounds.1, 100)),
         })
         .unwrap();
     assert_eq!(layout.refresh(false, Some(2)), None);
+    assert_eq!(layout.phone_scale_percent(1), None);
+    assert_eq!(layout.phone_scale_percent(2), None);
     let second = request_rx.try_recv().unwrap();
     assert_eq!(second.phone, Some(2));
     sample_tx
         .send(Sample {
             request: second,
             desktop: None,
-            phone: Some(bounds),
+            phone: Some((bounds.0, bounds.1, 175)),
         })
         .unwrap();
     assert_eq!(layout.refresh(false, Some(2)), Some(bounds));
+    assert_eq!(layout.phone_scale_percent(2), Some(175));
     assert_eq!(layout.refresh(false, None), None);
+    assert_eq!(layout.phone_scale_percent(2), None);
 }

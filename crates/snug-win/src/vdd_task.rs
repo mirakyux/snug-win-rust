@@ -46,18 +46,18 @@ const DIRECTORY_ACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW)
 const HELPER_ACL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)";
 const TASK_ACL_BASE: &str = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;RC;;;OW)";
 
-fn denied(message: &str) -> io::Error {
+pub(crate) fn denied(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
-fn windows_error(error: windows::core::Error) -> io::Error {
+pub(crate) fn windows_error(error: windows::core::Error) -> io::Error {
     io::Error::other(error)
 }
 
-struct Com(bool);
+pub(crate) struct Com(bool);
 
 impl Com {
-    fn enter() -> io::Result<Self> {
+    pub(crate) fn enter() -> io::Result<Self> {
         let status = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if status == RPC_E_CHANGED_MODE {
             return Ok(Self(false));
@@ -75,7 +75,7 @@ impl Drop for Com {
     }
 }
 
-fn connect() -> io::Result<(ITaskService, ITaskFolder)> {
+pub(crate) fn connect() -> io::Result<(ITaskService, ITaskFolder)> {
     unsafe {
         let service: ITaskService =
             CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER).map_err(windows_error)?;
@@ -90,7 +90,7 @@ fn connect() -> io::Result<(ITaskService, ITaskFolder)> {
     }
 }
 
-fn current_identity() -> io::Result<ProcessIdentity> {
+pub(crate) fn current_identity() -> io::Result<ProcessIdentity> {
     ProcessIdentity::open(std::process::id())
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn executable() -> io::Result<PathBuf> {
     helper_path(current_identity()?.sid())
 }
 
-fn task_acl(sid: &str) -> String {
+pub(crate) fn task_acl(sid: &str) -> String {
     // FILE_GENERIC_READ | FILE_GENERIC_EXECUTE. The protected ACL also removes implicit owner writes.
     format!("{TASK_ACL_BASE}(A;;0x1200a9;;;{sid})")
 }
@@ -257,7 +257,7 @@ fn existing_regular_file(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn install_helper(path: &Path) -> io::Result<()> {
+pub(crate) fn install_protected_copy(path: &Path) -> io::Result<bool> {
     let mut source = mapped_executable()?;
     let directory = path
         .parent()
@@ -276,7 +276,7 @@ fn install_helper(path: &Path) -> io::Result<()> {
         if require_acl(&file_descriptor(&installed)?, HELPER_ACL).is_ok()
             && same_contents(&mut source, &mut installed)?
         {
-            return Ok(());
+            return Ok(false);
         }
         source.seek(SeekFrom::Start(0))?;
     }
@@ -295,7 +295,22 @@ fn install_helper(path: &Path) -> io::Result<()> {
     if result.is_err() {
         let _ = fs::remove_file(staged);
     }
-    result
+    result.map(|()| true)
+}
+
+pub(crate) fn verify_protected_copy(path: &Path) -> io::Result<()> {
+    let directory = path.parent().ok_or_else(|| denied("受保护程序目录无效"))?;
+    let _directory = open_protected_directory(directory)?;
+    let file = fs::OpenOptions::new()
+        .access_mode((READ_CONTROL | FILE_READ_ATTRIBUTES).0)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let info = file.metadata()?;
+    if !info.is_file() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(denied("受保护程序必须是普通文件"));
+    }
+    require_acl(&file_descriptor(&file)?, HELPER_ACL)
 }
 
 fn protect_helper(file: &fs::File) -> io::Result<()> {
@@ -342,7 +357,7 @@ fn missing(error: &windows::core::Error) -> bool {
     matches!(error.code().0 as u32, 0x8007_0002 | 0x8007_0003)
 }
 
-fn scheduled_task(folder: &ITaskFolder, name: &BSTR) -> io::Result<Option<IRegisteredTask>> {
+pub(crate) fn scheduled_task(folder: &ITaskFolder, name: &BSTR) -> io::Result<Option<IRegisteredTask>> {
     match unsafe { folder.GetTask(name) } {
         Ok(task) => Ok(Some(task)),
         Err(error) if missing(&error) => Ok(None),
@@ -350,12 +365,12 @@ fn scheduled_task(folder: &ITaskFolder, name: &BSTR) -> io::Result<Option<IRegis
     }
 }
 
-fn path_text(path: &Path) -> io::Result<&str> {
+pub(crate) fn path_text(path: &Path) -> io::Result<&str> {
     path.to_str()
         .ok_or_else(|| io::Error::other("驱动权限代理路径无法表示为 Unicode"))
 }
 
-fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Result<()> {
+pub(crate) fn verify_task_acl(task: &IRegisteredTask, sid: &str) -> io::Result<()> {
     unsafe {
         let descriptor = SecurityDescriptor::parse(
             &task
@@ -377,6 +392,13 @@ fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Resu
             return Err(denied("驱动权限代理任务不属于管理员"));
         }
 
+    }
+    Ok(())
+}
+
+fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Result<()> {
+    verify_task_acl(task, sid)?;
+    unsafe {
         let definition = task.Definition().map_err(windows_error)?;
         let principal = definition.Principal().map_err(windows_error)?;
         let mut user = BSTR::new();
@@ -531,7 +553,7 @@ fn set_for_account(enabled: bool, caller: &ProcessIdentity) -> io::Result<()> {
         verify_task(task, sid, &helper)?;
     }
     if enabled {
-        install_helper(&helper)?;
+        install_protected_copy(&helper)?;
         if let Some(task) = task {
             unsafe { task.SetEnabled(VARIANT_TRUE) }.map_err(windows_error)?;
         } else {

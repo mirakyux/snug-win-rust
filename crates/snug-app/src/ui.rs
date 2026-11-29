@@ -350,6 +350,9 @@ pub struct PhoneHomeApp {
     autostart_job: Option<AutostartJob>,
     autostart_requested: Option<bool>,
     autostart_error: Option<String>,
+    update_only: bool,
+    install_after_update_check: bool,
+    protected_login_copy: bool,
     pub controller: Controller,
     /// Hidden-window repaint worker; joined during app shutdown.
     ui_heartbeat: UiHeartbeat,
@@ -368,6 +371,9 @@ pub struct PhoneHomeApp {
     pub tray: Option<Tray>,
     /// 自己那个窗口的句柄（找到后缓存）。
     pub phone_window: Option<u64>,
+    root_zoom: f32,
+    applied_root_zoom: f32,
+    viewport_scaling_initialized: bool,
     /// 上次把窗口摆到的手机屏矩形，用来避免每帧重复 `SetWindowPos`。
     pub last_phone_rect: Option<snug_core::Rect>,
     /// 日志框已经显示到文件的第几个字节（增量追加用；日志轮换时归零重来）。
@@ -384,12 +390,6 @@ pub struct PhoneHomeApp {
     pub shots: crate::shots::Shots,
     /// "选后复制"的气泡（选区结束才弹）。
     pub bubble: crate::bubble::CopyBubble,
-    /// 启动时带了 `--minimized`（开机自启，C# `StartupTaskDefinition.MinimizedArg`）。
-    ///
-    /// 我们只有一个窗口，没有 C# 那种"启动就弹设置窗"的行为，所以这个标记的全部作用就是
-    /// **不闪窗、不抢焦点**：窗口先建在屏幕外，等手机屏就绪再摆上去；升级后重启也沿用
-    /// 这个形态。
-    pub start_minimized: bool,
     /// 界面窗口当前是不是被挪到屏幕外待命（避免反复 SetWindowPos）。
     pub last_offscreen: Option<bool>,
     /// 收尾是否已经做过（`on_exit` 与 `Drop` 都会调，必须幂等）。
@@ -509,25 +509,33 @@ impl PhoneHomeApp {
         config: AppConfig,
         paths: Paths,
         pipe_ready: bool,
-        start_minimized: bool,
         controller: Controller,
         ui_heartbeat: UiHeartbeat,
         display_layout: crate::display_layout::DisplayLayout,
+        update_only: bool,
     ) -> Self {
         let settings = SettingsWindow::new();
         let desktop_settings = DesktopSettings::new(&config, controller.display_service());
         // 托盘必须在主线程建（它建的那个隐藏窗口靠 eframe 的消息泵分发），
         // 而 `new` 就是在 `run_native` 的创建回调里跑的。
-        let tray = match Tray::new(false, config.phone_screen_mode()) {
-            Some(tray) => {
-                crate::info!("托盘已就绪");
-                Some(tray)
-            }
-            None => {
-                crate::warn!("托盘创建失败（可能没有 shell 会话），本次没有托盘图标");
-                None
+        let tray = if update_only {
+            None
+        } else {
+            match Tray::new(false, config.phone_screen_mode()) {
+                Some(tray) => {
+                    crate::info!("托盘已就绪");
+                    Some(tray)
+                }
+                None => {
+                    crate::warn!("托盘创建失败（可能没有 shell 会话），本次没有托盘图标");
+                    None
+                }
             }
         };
+        let elevated = snug_win::is_elevated();
+        let protected_login_copy = elevated && snug_win::startup::is_elevated_login_executable()
+            .inspect_err(|error| crate::warn!("读取登录副本状态失败：{error}"))
+            .unwrap_or(false);
         Self {
             config,
             paths,
@@ -543,6 +551,9 @@ impl PhoneHomeApp {
             autostart_job: None,
             autostart_requested: None,
             autostart_error: None,
+            update_only,
+            install_after_update_check: false,
+            protected_login_copy,
             controller,
             ui_heartbeat,
             library_ui: MobileLibraryUi::default(),
@@ -550,10 +561,13 @@ impl PhoneHomeApp {
             settings,
             desktop_settings,
             display_layout,
-            elevated: snug_win::is_elevated(),
+            elevated,
             request_exit: false,
             tray,
             phone_window: None,
+            root_zoom: 1.0,
+            applied_root_zoom: 1.0,
+            viewport_scaling_initialized: false,
             last_phone_rect: None,
             log_seen_len: 0,
             update_rx: None,
@@ -563,7 +577,6 @@ impl PhoneHomeApp {
             shots: crate::shots::Shots::new(std::sync::Arc::new(|| {})),
             bubble: crate::bubble::CopyBubble::new(),
             finished: false,
-            start_minimized,
             last_offscreen: None,
             preview: None,
             // 真正的应用发生在 `update()` 第一帧（那里才拿得到 `Context`）。
@@ -595,7 +608,7 @@ impl PhoneHomeApp {
         const HEIGHT_POINTS: f64 = 52.0;
         const MARGIN_POINTS: f64 = 18.0;
         let area = self.controller.main_area()?;
-        let native = (ctx.pixels_per_point() / ctx.zoom_factor()) as f64;
+        let native = f64::from(ctx.pixels_per_point() / self.applied_root_zoom);
         let width = WIDTH_POINTS * native;
         let height = HEIGHT_POINTS * native;
         let margin = MARGIN_POINTS * native;
@@ -697,6 +710,7 @@ impl PhoneHomeApp {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.update_rx = None;
+                self.install_after_update_check = false;
                 crate::warn!("设置：更新检查线程异常结束");
                 self.settings.set_update_state(UpdateUiState::CheckFailed(
                     "检查线程异常结束".to_string(),
@@ -705,9 +719,11 @@ impl PhoneHomeApp {
             }
         };
         self.update_rx = None;
+        let install_after_check = std::mem::take(&mut self.install_after_update_check);
 
         match outcome {
             Ok(result) if result.has_update => {
+                let downloadable = result.is_downloadable();
                 crate::info!(
                     "设置：发现新版本 v{}（当前 v{}）",
                     result.latest_version,
@@ -715,9 +731,12 @@ impl PhoneHomeApp {
                 );
                 self.settings.set_update_state(UpdateUiState::Available {
                     version: result.latest_version.clone(),
-                    downloadable: result.is_downloadable(),
+                    downloadable,
                 });
                 self.last_update = Some(result);
+                if install_after_check && downloadable {
+                    self.start_install_update();
+                }
             }
             Ok(result) => {
                 crate::info!("设置：已是最新版本 v{}", result.current_version);
@@ -743,10 +762,17 @@ impl PhoneHomeApp {
         };
         let version = check.latest_version.clone();
         if self.elevated {
-            self.settings.set_update_state(UpdateUiState::InstallFailed {
-                version,
-                message: "自动更新只在普通权限下执行，请退出并普通启动 Snug；受保护安装目录请手动替换 EXE。".into(),
-            });
+            let result = match snug_win::startup::is_elevated_login_executable() {
+                Ok(true) => snug_win::apps::open_web_url(&check.release_url),
+                Ok(false) => snug_win::apps::open_update_mode().inspect(|_| self.request_exit = true),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.settings.set_update_state(UpdateUiState::InstallFailed {
+                    version,
+                    message: format!("无法打开更新入口：{error}"),
+                });
+            }
             return;
         }
         crate::info!("设置：开始下载 v{version}");
@@ -834,11 +860,8 @@ impl PhoneHomeApp {
                                 prepared.version
                             );
                             self.settings.set_update_state(UpdateUiState::Ready);
-                            // 换完再起来的那个实例要沿用这次的启动形态（C#
-                            // `ApplyPreparedUpdateAndRestartAsync` 也是读自己的命令行）：
-                            // 开机自启起来的就该还是静默的，不该因为一次升级变成弹窗。
-                            let relaunch_minimized = self.start_minimized;
-                            match snug_win::update::launch_apply_script(&prepared, relaunch_minimized) {
+                            // 用户已点击安装，替换完成后按普通应用入口重新打开并请求 UAC。
+                            match snug_win::update::launch_apply_script(&prepared, false) {
                                 Ok(script) => {
                                     crate::info!("设置：替换脚本已启动 {}，本进程退出", script.display());
                                     self.request_exit = true;
@@ -912,6 +935,11 @@ impl PhoneHomeApp {
             return;
         }
         self.finished = true;
+        if self.update_only {
+            self.ui_heartbeat.stop();
+            self.controller.shutdown();
+            return;
+        }
         let (desktop_config, _) = self.desktop_settings.take_changes();
         if let Some(config) = desktop_config {
             self.config = config;
@@ -978,7 +1006,7 @@ impl PhoneHomeApp {
             crate::info!("预览：手机屏已就绪，预览窗口让位");
         }
         if ready && let Some((full_screen, _)) = phone_layout {
-            let native = (ctx.pixels_per_point() / ctx.zoom_factor()).max(0.5);
+            let native = (ctx.pixels_per_point() / self.applied_root_zoom).max(0.5);
             let zoom = touch_zoom(full_screen.width as f32, full_screen.height as f32, native);
             self.apply_ui_scale(ctx, if computer_screen { 1.0 } else { zoom }, "屏幕界面");
         }
@@ -1122,8 +1150,7 @@ impl PhoneHomeApp {
             snug_core::Size::new(area.width, area.height),
             &fit,
         );
-        // 原生 DPI = 当前有效 ppp ÷ 我们设过的 zoom（zoom 会改 ppp，除回去才稳定）。
-        let native = (ctx.pixels_per_point() / ctx.zoom_factor()) as f64;
+        let native = f64::from(ctx.pixels_per_point() / self.applied_root_zoom);
         let width = design_width * scale * native;
         let height = design_height * scale * native;
         let rect = snug_core::Rect::new(
@@ -1135,16 +1162,17 @@ impl PhoneHomeApp {
         Some((rect, touch_zoom(width as f32, height as f32, native as f32)))
     }
 
-    /// 把缩放应用到 egui（窗口尺寸另算）。
-    fn apply_ui_scale(&self, ctx: &egui::Context, scale: f32, why: &str) {
-        if (ctx.zoom_factor() - scale).abs() > 0.01 {
-            ctx.set_zoom_factor(scale);
+    /// 在下一帧更新触控界面的缩放。桌面设置继续按所在显示器的 DPI 绘制。
+    fn apply_ui_scale(&mut self, ctx: &egui::Context, scale: f32, why: &str) {
+        if (self.root_zoom - scale).abs() > 0.01 {
+            self.root_zoom = scale;
+            ctx.request_repaint();
             crate::info!("{why}：界面缩放 {scale:.2}");
         }
     }
 
     /// 预览模式的窗口矩形；保留预览临时选中的屏幕。
-    fn preview_rect(&self, ctx: &egui::Context) -> Option<snug_core::Rect> {
+    fn preview_rect(&mut self, ctx: &egui::Context) -> Option<snug_core::Rect> {
         let (rect, scale) = self.desktop_layout(ctx)?;
         self.apply_ui_scale(ctx, scale, "预览");
         Some(rect)
@@ -1250,7 +1278,7 @@ impl PhoneHomeApp {
         if self.preview.take().is_some() {
             self.mobile_sheet = None;
             crate::info!("预览：关闭");
-            ctx.set_zoom_factor(1.0);
+            self.apply_ui_scale(ctx, 1.0, "屏幕界面");
             self.last_phone_rect = None;
             self.last_offscreen = None;
             ctx.request_repaint();
@@ -1270,11 +1298,9 @@ impl PhoneHomeApp {
     fn poll_autostart(&mut self, ctx: &egui::Context, settings_open: bool) {
         const QUERY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
         if let Some(job) = &self.autostart_job {
-            let mut connect_driver = false;
             match job.receiver.try_recv() {
                 Ok(sample) => {
                     self.autostart = Some(sample.enabled);
-                    connect_driver = job.changing && sample.enabled && sample.error.is_none();
                     if job.changing || sample.error.is_some() {
                         self.autostart_error = sample.error;
                     }
@@ -1286,15 +1312,9 @@ impl PhoneHomeApp {
             }
             self.autostart_job = None;
             self.autostart_checked = settings_open.then(std::time::Instant::now);
-            if connect_driver {
-                self.start_driver_task(ctx, snug_win::driver_health::retry_connection_without_prompt);
-            }
         }
         if !settings_open {
             self.autostart_checked = None;
-        }
-        if self.autostart_requested == Some(true) && self.driver_retry.is_some() {
-            return;
         }
         let requested = self.autostart_requested.take();
         if requested.is_none()
@@ -1304,12 +1324,7 @@ impl PhoneHomeApp {
         }
         match start_settings_probe(ctx, "snug-autostart", move || {
             let service = Self::startup_service();
-            let change = requested.map(|enabled| {
-                if enabled {
-                    crate::driver::prepare_for_login()?;
-                }
-                service.set_enabled(enabled).map_err(|error| error.to_string())
-            });
+            let change = requested.map(|enabled| service.set_enabled(enabled).map_err(|error| error.to_string()));
             let enabled = service.is_enabled();
             let error = match change {
                 Some(Err(error)) => Some(error),
@@ -1344,11 +1359,8 @@ impl PhoneHomeApp {
         let broker_status = snug_win::driver_health::broker_status();
         let driver_broker_connected = matches!(broker_status, snug_win::vdd_broker::BrokerStatus::Connected);
         let driver_connection_result = match broker_status {
-            snug_win::vdd_broker::BrokerStatus::Failed(failure) if self.driver_retry.is_none() => {
-                Some(failure.to_string())
-            }
-            snug_win::vdd_broker::BrokerStatus::Connected => self.driver_connection_result
-                .clone().or_else(|| Some("驱动权限代理已连接".into())),
+            snug_win::vdd_broker::BrokerStatus::Failed(snug_win::vdd_broker::BrokerFailure::Cancelled)
+                if self.driver_retry.is_none() => Some("已取消管理员授权，可重试连接。".into()),
             _ => self.driver_connection_result.clone(),
         };
         let status = StatusInfo {
@@ -1362,7 +1374,11 @@ impl PhoneHomeApp {
             driver_connection_result,
             failed_resolution_screen,
             elevated: self.elevated,
+            protected_login_copy: self.protected_login_copy,
             phone_screen_ready: state.screen_phase == PhoneScreenPhase::Ready,
+            phone_scale_percent: state
+                .display_id
+                .and_then(|id| self.display_layout.phone_scale_percent(id)),
             can_reenter: self.controller.can_reenter(),
             status_summary: Self::phase_text(state.screen_phase).to_string(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1381,6 +1397,11 @@ impl PhoneHomeApp {
     pub fn open_desktop_settings(&mut self, tab: SettingsTab) {
         crate::info!("桌面设置：收到打开请求");
         self.desktop_settings.open(tab);
+    }
+
+    pub fn open_update_settings(&mut self) {
+        self.start_update_check();
+        self.install_after_update_check = self.update_rx.is_some();
     }
 
     fn apply_desktop_settings(&mut self, ctx: &egui::Context) {
@@ -1442,24 +1463,27 @@ impl PhoneHomeApp {
                     self.controller
                         .retry_failed_screen(self.active_screen.as_deref());
                 }
-                match protocol {
-                    snug_win::VddProtocol::V2 => "连接成功 · 双向协议".into(),
-                    snug_win::VddProtocol::Legacy => "连接成功 · 旧版协议".into(),
-                }
+                crate::info!("驱动：连接成功（{protocol:?}）");
+                "上次连接成功"
             }
-            Ok(Err(error)) => error,
+            Ok(Err(error)) => {
+                crate::warn!("驱动：{error}");
+                "虚拟屏准备失败。可重试连接或修复组件，详情见运行日志。"
+            }
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => "驱动连接任务意外停止".into(),
+            Err(TryRecvError::Disconnected) => {
+                crate::warn!("驱动：连接任务意外停止");
+                "连接任务已停止，可重试连接。"
+            }
         };
-        crate::info!("驱动：{message}");
         self.driver_retry = None;
         self.driver_health_checked = None;
-        self.driver_connection_result = Some(message);
+        self.driver_connection_result = Some(message.into());
         self.controller.complete_driver_startup();
     }
 
-    pub(crate) fn prepare_driver_at_startup(&mut self, ctx: &egui::Context, started_at_login: bool) {
-        self.start_driver_task(ctx, move || crate::driver::prepare_at_startup(started_at_login));
+    pub(crate) fn prepare_driver_at_startup(&mut self, ctx: &egui::Context, allow_install: bool) {
+        self.start_driver_task(ctx, move || crate::driver::prepare_at_startup(allow_install));
         if self.driver_retry.is_none() {
             self.controller.complete_driver_startup();
         }
@@ -1498,6 +1522,9 @@ impl PhoneHomeApp {
                         self.pipe_ready = probe.pipe_ready;
                     }
                     if let Some(health) = probe.health {
+                        if self.driver_health.as_ref() != Some(&health) {
+                            crate::info!("驱动诊断：{health:?}");
+                        }
                         self.driver_health = Some(health);
                     }
                 }
@@ -1552,9 +1579,13 @@ impl PhoneHomeApp {
             SettingsAction::OpenLogDirectory => {
                 let dir = self.paths.log_directory();
                 crate::info!("设置：打开日志目录 {}", dir.display());
-                let explorer = snug_win::system_paths::explorer();
-                if let Err(err) = explorer.and_then(|path| std::process::Command::new(path).arg(&dir).spawn()) {
+                if let Err(err) = snug_win::apps::open_directory(&dir) {
                     crate::warn!("打开日志目录失败：{err}");
+                }
+            }
+            SettingsAction::OpenWindowsDisplaySettings => {
+                if let Err(error) = snug_win::apps::open_display_settings() {
+                    crate::warn!("打开 Windows 显示设置失败：{error}");
                 }
             }
             SettingsAction::OpenRepository => {
@@ -1588,14 +1619,10 @@ impl PhoneHomeApp {
             SettingsAction::CheckUpdate => self.start_update_check(),
             SettingsAction::InstallUpdate => self.start_install_update(),
             SettingsAction::InstallDriver => {
-                if !self.autostart_change_pending() {
-                    self.start_driver_task(ctx, crate::driver::install_and_connect);
-                }
+                self.start_driver_task(ctx, crate::driver::install_and_connect);
             }
             SettingsAction::RetryDriverConnection => {
-                if !self.autostart_change_pending() {
-                    self.start_driver_task(ctx, crate::driver::retry_connection);
-                }
+                self.start_driver_task(ctx, crate::driver::retry_connection);
             }
             SettingsAction::RetryResolution(id) => self.controller.retry_resolution(id),
             SettingsAction::RetrySaveConfig => {
@@ -1629,6 +1656,21 @@ impl PhoneHomeApp {
 }
 
 impl eframe::App for PhoneHomeApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !self.viewport_scaling_initialized {
+            // Keyboard zoom in egui is global, so it would also resize the other windows.
+            ctx.options_mut(|options| options.zoom_with_keyboard = false);
+            ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(scale_viewport_ime));
+            self.viewport_scaling_initialized = true;
+        }
+
+        if raw.viewport_id == egui::ViewportId::ROOT {
+            self.applied_root_zoom = self.root_zoom;
+        }
+        let zoom = apply_touch_viewport_zoom(raw, self.applied_root_zoom);
+        ctx.data_mut(|data| data.insert_temp(egui::Id::new(VIEWPORT_ZOOM), zoom));
+    }
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.finish();
     }
@@ -1652,6 +1694,28 @@ impl eframe::App for PhoneHomeApp {
         if ctx.input(|i| i.viewport().close_requested()) {
             crate::info!("界面收到关闭请求");
             self.finish();
+        }
+        if self.update_only {
+            if self.finished {
+                return;
+            }
+            self.poll_update_check();
+            self.poll_install_update();
+            self.settings.show_update_only(ctx);
+            for action in self.settings.take_actions() {
+                match action {
+                    SettingsAction::CheckUpdate => self.start_update_check(),
+                    SettingsAction::InstallUpdate => self.start_install_update(),
+                    _ => {}
+                }
+            }
+            if self.request_exit {
+                self.finish();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else if self.update_rx.is_some() || self.install_rx.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            return;
         }
         // 数据目录里的 `quit.request`：给脚本/外部程序一个"体面退出"的入口。
         // 真机上 `CloseMainWindow` 会让进程直接消失、不走任何 Rust 收尾，这条才是
@@ -1692,7 +1756,7 @@ impl eframe::App for PhoneHomeApp {
                 TouchEvent::SelectionDismissed => self.bubble.hide(),
             }
         }
-        if let Some(at) = self.bubble.poll(ctx) {
+        if let Some(at) = self.bubble.poll(ctx, self.applied_root_zoom) {
             let copied = self.controller.copy_selection_at(at);
             crate::info!(
                 "复制气泡：{}",
@@ -2022,6 +2086,49 @@ impl PhoneHomeApp {
     }
 }
 
+/// egui-winit supplies coordinates in the window's native logical points.
+/// Keep input, layout and rendering in the same coordinate system for this viewport.
+fn apply_touch_viewport_zoom(input: &mut egui::RawInput, zoom: f32) -> f32 {
+    if zoom == 1.0 || (input.viewport_id != egui::ViewportId::ROOT
+        && input.viewport_id != crate::bubble::CopyBubble::viewport_id())
+    {
+        return 1.0;
+    }
+    let to_ui = egui::emath::TSTransform::from_scaling(zoom.recip());
+    input.screen_rect = input.screen_rect.map(|rect| to_ui * rect);
+    if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+        viewport.native_pixels_per_point = Some(viewport.native_pixels_per_point.unwrap_or(1.0) * zoom);
+        viewport.inner_rect = viewport.inner_rect.map(|rect| to_ui * rect);
+        viewport.outer_rect = viewport.outer_rect.map(|rect| to_ui * rect);
+        viewport.monitor_size = viewport.monitor_size.map(|size| size / zoom);
+    }
+    for event in &mut input.events {
+        match event {
+            egui::Event::PointerMoved(position)
+            | egui::Event::PointerButton { pos: position, .. }
+            | egui::Event::Touch { pos: position, .. } => *position = to_ui * *position,
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => *delta /= zoom,
+            _ => {}
+        }
+    }
+    zoom
+}
+
+const VIEWPORT_ZOOM: &str = "snug-viewport-zoom";
+
+fn scale_viewport_ime(ctx: &egui::Context) {
+    let zoom = ctx.data(|data| data.get_temp::<f32>(egui::Id::new(VIEWPORT_ZOOM))).unwrap_or(1.0);
+    if zoom != 1.0 {
+        let to_native = egui::emath::TSTransform::from_scaling(zoom);
+        ctx.output_mut(|output| {
+            if let Some(ime) = &mut output.ime {
+                ime.rect = to_native * ime.rect;
+                ime.cursor_rect = to_native * ime.cursor_rect;
+            }
+        });
+    }
+}
+
 fn touch_zoom(width: f32, height: f32, native_dpi: f32) -> f32 {
     (width.min(height) / (native_dpi.max(0.5) * snug_core::screen_fit::TOUCH_DESIGN_WIDTH as f32))
         .clamp(0.35, 8.0)
@@ -2329,6 +2436,48 @@ mod mobile_layout_tests {
             let bar =
                 snug_core::ScreenFit::home_bar_height_of(snug_core::Size::new(1080.0, 1900.0));
             assert!(bar as f32 / (dpi * portrait) >= 60.0 - 0.01);
+        }
+    }
+
+    #[test]
+    fn touch_zoom_preserves_desktop_dpi_pointer_and_ime_coordinates() {
+        let ctx = egui::Context::default();
+        ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(scale_viewport_ime));
+        let desktop = egui::ViewportId::from_hash_of("snug-desktop-settings");
+
+        for (viewport, native_dpi, requested_zoom, expected_zoom) in [
+            (egui::ViewportId::ROOT, 1.0, 2.7, 2.7),
+            (desktop, 1.5, 2.7, 1.0),
+            (crate::bubble::CopyBubble::viewport_id(), 1.0, 2.7, 2.7),
+            (egui::ViewportId::ROOT, 1.75, 2.7 / 1.75, 2.7 / 1.75),
+            (desktop, 1.5, 2.7 / 1.75, 1.0),
+        ] {
+            let window_size = egui::vec2(1080.0, 930.0);
+            let pointer_px = egui::vec2(432.0, 216.0);
+            let mut raw = egui::RawInput {
+                viewport_id: viewport,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window_size / native_dpi)),
+                events: vec![egui::Event::PointerMoved((pointer_px / native_dpi).to_pos2())],
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport).or_default().native_pixels_per_point = Some(native_dpi);
+            let zoom = apply_touch_viewport_zoom(&mut raw, requested_zoom);
+            assert_eq!(zoom, expected_zoom);
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new(VIEWPORT_ZOOM), zoom));
+            let output = ctx.run(raw, |ctx| {
+                let effective_dpi = ctx.pixels_per_point();
+                let pointer = ctx.input(|input| input.pointer.hover_pos()).unwrap();
+                assert!((effective_dpi - native_dpi * expected_zoom).abs() < 0.001);
+                let screen_rect = ctx.input(|input| input.screen_rect());
+                assert!((screen_rect.size() * effective_dpi - window_size).length() < 0.001);
+                assert!((pointer.to_vec2() * effective_dpi - pointer_px).length() < 0.001);
+                ctx.output_mut(|output| {
+                    let caret = egui::Rect::from_min_size(pointer, egui::vec2(1.0, 20.0));
+                    output.ime = Some(egui::output::IMEOutput { rect: caret, cursor_rect: caret });
+                });
+            });
+            let ime_px = output.platform_output.ime.unwrap().rect.min.to_vec2() * native_dpi;
+            assert!((ime_px - pointer_px).length() < 0.001);
         }
     }
 }

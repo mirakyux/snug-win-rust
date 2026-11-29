@@ -1,4 +1,7 @@
-param([string]$OutputDirectory = ('target/hardware-script-regressions-' + [Guid]::NewGuid().ToString('N')))
+param(
+    [string]$OutputDirectory = ('target/hardware-script-regressions-' + [Guid]::NewGuid().ToString('N')),
+    [switch]$SkipNativeProcessChecks
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -22,6 +25,50 @@ function Assert-Refused([scriptblock]$Action, [string]$Message) {
     try { & $Action } catch { $refused = $true }
     Assert-True $refused $Message
 }
+# Execute the actual early profile guard and argument-forwarding statements in isolation.
+$profileGate = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text.StartsWith('if ($PortraitLandscape -and $Mode') })
+Assert-True ($profileGate.Count -eq 1) 'Landscape profile must have a unique early mode guard'
+$guard = [scriptblock]::Create($profileGate[0].Extent.Text)
+$PortraitLandscape = $true
+foreach ($Mode in @('Prepare', 'Preflight', 'Cleanup')) {
+    Assert-Refused { & $guard } "Landscape profile must reject $Mode before any work"
+}
+$Mode = 'Smoke'
+& $guard
+Assert-True $true 'Landscape profile must permit Smoke'
+$PortraitLandscape = $false
+$Mode = 'Prepare'
+& $guard
+Assert-True $true 'Default Prepare must remain valid'
+$forward = @($ast.FindAll({ param($node)
+    $node -is [Management.Automation.Language.TryStatementAst] -and
+    $node.Body.Statements.Count -eq 3 -and
+    $node.Body.Statements[0].Extent.Text -eq '$tokens = @($owner)' -and
+    $node.Body.Statements[2].Extent.Text -eq 'Invoke-Harness $Mode $run $tokens 180'
+}, $false))
+Assert-True ($forward.Count -eq 1) 'Harness forwarding must be uniquely identified without executing the entry point'
+$forwardBlock = [scriptblock]::Create($forward[0].Body.Statements.Extent.Text -join [Environment]::NewLine)
+$originalInvokeHarness = (Get-Item Function:\Invoke-Harness).ScriptBlock
+function Invoke-Harness {
+    param($Operation, $Directory, $Arguments, $TimeoutSeconds)
+    $script:forwarded = @($Arguments)
+}
+try {
+    $owner = 'fixture-owner'
+    $wrong = 'fixture-wrong-owner'
+    $run = 'never-executed'
+    foreach ($profile in @($false, $true)) {
+        $Mode = 'Smoke'
+        $PortraitLandscape = $profile
+        & $forwardBlock
+        $expected = if ($profile) { 'fixture-owner,fixture-wrong-owner,--portrait-landscape' } else { 'fixture-owner,fixture-wrong-owner' }
+        Assert-True (($script:forwarded -join ',') -ceq $expected) 'Smoke must preserve owner order and forward only the selected profile'
+    }
+    $Mode = 'Preflight'
+    $PortraitLandscape = $false
+    & $forwardBlock
+    Assert-True (($script:forwarded -join ',') -ceq 'fixture-owner') 'Preflight must preserve its single-owner argument'
+} finally { Set-Item Function:\Invoke-Harness $originalInvokeHarness }
 $nativeType = @($ast.FindAll({ param($node)
     $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
     $node.Value.Contains('public static class SnugHardwarePipeNative')
@@ -32,7 +79,7 @@ Assert-True ($null -ne ('SnugHardwarePipeNative' -as [type])) 'Pipe identity P/I
 function New-Inventory {
     [ordered]@{
         devices = @([ordered]@{ status = 'OK'; version = '0.4.0.9' })
-        loadedModuleFiles = @([ordered]@{ processId = 41; processName = 'WUDFHost'; processStartTimeUtc = '2026-11-26T01:00:00.0000000Z'; fileVersion = '0.4.0.9'; fileSha256 = ('A' * 64) })
+        loadedModuleFiles = @([ordered]@{ processId = 41; processName = 'WUDFHost'; processStartTimeUtc = '2026-11-26T01:00:00.0000000Z'; fileVersion = '0.4.0.9'; fileSha256 = ('A' * 64); signatureStatus = 'Valid' })
         moduleEnumerationErrors = @()
         pipeServer = [ordered]@{ processId = 41; processName = 'WUDFHost'; processStartTimeUtc = '2026-11-26T01:00:00.0000000Z'; error = $null }
     }
@@ -40,7 +87,7 @@ function New-Inventory {
 $good = New-Inventory
 Assert-CandidateDriver $good '0.4.0.9' ('A' * 64)
 Assert-True $true 'Matching pipe server and candidate must be accepted'
-foreach ($defect in @('enumeration', 'server-pid', 'server-name', 'server-start', 'pipe-error', 'module-version', 'module-hash', 'empty-modules', 'extra-module', 'unhealthy-device')) {
+foreach ($defect in @('enumeration', 'server-pid', 'server-name', 'server-start', 'pipe-error', 'module-version', 'module-hash', 'invalid-signature', 'missing-signature', 'empty-modules', 'extra-module', 'unhealthy-device')) {
     $inventory = New-Inventory
     switch ($defect) {
         'enumeration' { $inventory.moduleEnumerationErrors = @('access denied') }
@@ -50,6 +97,8 @@ foreach ($defect in @('enumeration', 'server-pid', 'server-name', 'server-start'
         'pipe-error' { $inventory.pipeServer.error = 'could not connect' }
         'module-version' { $inventory.loadedModuleFiles[0].fileVersion = '0.4.0.8' }
         'module-hash' { $inventory.loadedModuleFiles[0].fileSha256 = ('B' * 64) }
+        'invalid-signature' { $inventory.loadedModuleFiles[0].signatureStatus = 'NotSigned' }
+        'missing-signature' { $inventory.loadedModuleFiles[0].Remove('signatureStatus') }
         'empty-modules' { $inventory.loadedModuleFiles = @() }
         'extra-module' { $inventory.loadedModuleFiles += [ordered]@{ processId = 42; fileVersion = '0.4.0.9'; fileSha256 = ('B' * 64) } }
         'unhealthy-device' { $inventory.devices[0].status = 'ERROR' }
@@ -135,6 +184,10 @@ Assert-Refused { Assert-HarnessIdle $run } 'Unknown launch state must retain jou
 Assert-Refused { Assert-HarnessIdle $run } 'Unreadable process evidence must fail closed'
 Set-Item Function:\Get-HarnessProcessIdentity $script:OriginalProcessIdentity
 
+if ($SkipNativeProcessChecks) {
+    Write-Host "PASS: $script:checks in-process wrapper checks; native process checks skipped; no driver connection or topology write"
+    exit 0
+}
 $shell = Join-Path $env:windir 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $native = Join-Path $output 'native.ps1'
 $log = Join-Path $output 'native.log'

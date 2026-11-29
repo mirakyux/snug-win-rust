@@ -83,8 +83,8 @@ app 不再直接依赖 `image`，但 eframe 的 PNG 剪贴板路径仍会经传�
 ## 怎么量
 
 ```powershell
-pwsh -File scripts\fetch-driver.ps1
-cargo build --release -p snug-app --offline
+pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
+cargo build --release -p snug-app --offline --features bundled-driver
 (Get-Item target\release\snug.exe).Length
 ```
 

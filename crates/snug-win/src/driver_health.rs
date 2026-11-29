@@ -30,7 +30,7 @@ impl PipeAccess {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverHealth {
     pub installed: bool,
     pub version: Option<String>,
@@ -42,14 +42,20 @@ pub struct DriverHealth {
 impl DriverHealth {
     /// Queries PnP metadata and opens then closes the pipe without sending commands.
     pub fn probe() -> Self {
+        let mut health = Self::device_metadata();
+        health.access = vdd::probe_access(vdd::DEFAULT_PIPE_NAME)
+            .for_process(crate::elevation::try_is_elevated().ok());
+        health
+    }
+
+    fn device_metadata() -> Self {
         let instance_id = crate::display::virtual_display_instance_id();
         let mut health = Self {
             installed: instance_id.is_some(),
             version: None,
             started: None,
             problem_code: None,
-            access: vdd::probe_access(vdd::DEFAULT_PIPE_NAME)
-                .for_process(crate::elevation::try_is_elevated().ok()),
+            access: PipeAccess::Unavailable,
         };
         let Some(instance_id) = instance_id else {
             return health;
@@ -90,6 +96,54 @@ impl DriverHealth {
     }
 }
 
+pub fn driver_version_parts(version: &str) -> Option<[u16; 4]> {
+    let mut components = version.split('.');
+    let mut result = [0; 4];
+    for part in &mut result {
+        let component = components.next()?;
+        if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        *part = component.parse().ok()?;
+    }
+    (components.next().is_none() && result != [0; 4] && !result.contains(&u16::MAX))
+        .then_some(result)
+}
+
+pub fn package_driver_version(manifest: &[u8]) -> std::io::Result<(String, [u16; 4])> {
+    let metadata: serde_json::Value = serde_json::from_slice(manifest)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    metadata
+        .get("driverVersion")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|version| Some((version.to_owned(), driver_version_parts(version)?)))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "驱动清单版本无效"))
+}
+
+/// The older V2 driver could understand owner requests while still accepting
+/// legacy mutations of another client's display. Both the version and owner
+/// protocol must be checked before treating the system driver as ready.
+pub(crate) fn require_owner_safe_device() -> std::io::Result<()> {
+    static MINIMUM: std::sync::OnceLock<Option<[u16; 4]>> = std::sync::OnceLock::new();
+    let minimum = MINIMUM.get_or_init(|| {
+        let lock: serde_json::Value =
+            serde_json::from_str(include_str!("../../../driver/source.lock.json")).ok()?;
+        driver_version_parts(lock.get("minimumDriverVersion")?.as_str()?)
+    });
+    let health = DriverHealth::device_metadata();
+    if let (Some(current), Some(minimum)) = (health.version.as_deref(), minimum)
+        && driver_version_parts(current).is_some_and(|version| version >= *minimum)
+        && health.started == Some(true)
+        && health.problem_code.is_none()
+    {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前虚拟显示驱动未就绪或版本过旧。请在设置中使用 Snug 的驱动安装/修复。",
+    ))
+}
+
 /// Connect directly or request driver authorization during interactive use.
 pub fn retry_connection() -> Result<VddProtocol, String> {
     retry_connection_with_broker(vdd_broker::retry_connection)
@@ -105,7 +159,8 @@ fn retry_connection_with_broker(
 ) -> Result<VddProtocol, String> {
     let elevated = crate::elevation::try_is_elevated()
         .map_err(|error| format!("无法确认当前进程权限：{error}"))?;
-    match vdd::probe_access(vdd::DEFAULT_PIPE_NAME).for_process(Some(elevated)) {
+    require_owner_safe_device().map_err(|error| error.to_string())?;
+    let protocol = match vdd::probe_access(vdd::DEFAULT_PIPE_NAME).for_process(Some(elevated)) {
         PipeAccess::Direct(_) => vdd::VddClient::direct(vdd::DEFAULT_PIPE_NAME)
             .probe_connection()
             .map_err(|error| describe_direct_error(elevated, error)),
@@ -116,7 +171,14 @@ fn retry_connection_with_broker(
         PipeAccess::Missing => Err("驱动控制管道尚未出现".into()),
         PipeAccess::Busy => Err("驱动控制管道忙，请稍后再试".into()),
         PipeAccess::Unavailable => Err("当前账户无法打开驱动控制管道".into()),
+    }?;
+    if protocol != VddProtocol::V2 {
+        return Err("当前驱动不支持屏幕归属协议。请在设置中安装或修复 Snug 驱动。".into());
     }
+    vdd::VddClient::default()
+        .probe_owner_protocol()
+        .map_err(|error| error.to_string())?;
+    Ok(protocol)
 }
 
 const ELEVATED_ACCESS_DENIED: &str =
@@ -143,6 +205,14 @@ pub fn broker_status() -> BrokerStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_version_comparison_uses_four_numeric_components() {
+        assert!(driver_version_parts("0.4.0.12") > driver_version_parts("0.4.0.9"));
+        for invalid in ["0.4.0", "0.4.0.12.1", "0.4.0.+12", "0.4.0.65535", "0.0.0.0"] {
+            assert_eq!(driver_version_parts(invalid), None);
+        }
+    }
 
     #[test]
     fn access_denial_only_requests_authorization_for_a_standard_process() {

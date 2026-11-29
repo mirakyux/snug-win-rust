@@ -58,6 +58,9 @@ fn main() -> eframe::Result<()> {
         || preview_output.is_some()
         || arguments.iter().any(|argument| argument == "--preview");
     let preview_requested = phone_preview_requested || preview_desktop_settings;
+    let start_minimized = has_minimized_flag(arguments.iter().cloned());
+    let update_mode = arguments.as_slice() == [snug_win::apps::UPDATE_MODE_ARG];
+    let isolated = std::env::var_os("SNUGWIN_HOME").is_some();
     match privileged::dispatch(&arguments) {
         Ok(true) => return Ok(()),
         Ok(false) => {}
@@ -76,6 +79,26 @@ fn main() -> eframe::Result<()> {
             snug_win::elevation::show_error_dialog(&error.to_string());
             return Err(eframe::Error::AppCreation(Box::new(error)));
         }
+    }
+    let elevated = snug_win::elevation::try_is_elevated()
+        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    match startup_permission(elevated, start_minimized, preview_requested || isolated, update_mode) {
+        StartupPermission::Elevate => {
+            match snug_win::restart_elevated(&arguments) {
+                Ok(()) => return Ok(()),
+                Err(error) if (error.code().0 as u32 & 0xffff) == 5 => return Ok(()),
+                Err(error) => {
+                    snug_win::elevation::show_error_dialog(&format!("无法以管理员身份启动 Snug：{error}"));
+                    return Err(eframe::Error::AppCreation(Box::new(error)));
+                }
+            }
+        }
+        StartupPermission::RejectElevatedUpdate => {
+            snug_win::elevation::show_error_dialog("请从普通权限的桌面打开更新模式。");
+            return Ok(());
+        }
+        StartupPermission::SkipOrdinaryBackground => return Ok(()),
+        StartupPermission::Continue => {}
     }
     let paths = Paths::default();
     if let Err(err) = paths.ensure_dirs() {
@@ -101,8 +124,9 @@ fn main() -> eframe::Result<()> {
         crate::info!("主线程 COM 已由别处初始化，跳过 STA 初始化");
     }
     crate::info!("SnugWin (Rust) 启动 v{}", env!("CARGO_PKG_VERSION"));
+    crate::info!("进程权限：{}", if elevated { "管理员" } else { "普通用户" });
 
-    let _instance_guard = match acquire_single_instance(&paths) {
+    let _instance_guard = match acquire_single_instance(&paths, update_mode) {
         Some(guard) => guard,
         None => {
             crate::warn!("已有实例在运行，本次退出");
@@ -112,12 +136,12 @@ fn main() -> eframe::Result<()> {
     };
 
     // Global startup tasks must not be rewritten by an isolated test instance.
-    if std::env::var_os("SNUGWIN_HOME").is_none()
+    if elevated && !isolated && !start_minimized && !preview_requested && !update_mode
         && let Err(error) = std::thread::Builder::new()
             .name("snug-startup-refresh".into())
             .spawn(|| {
                 if snug_win::StartupService::for_current_exe().refresh_path_if_enabled() {
-                    crate::info!("开机任务已迁移到当前路径和普通权限，下次启动生效");
+                    crate::info!("已同步登录自启的管理员副本");
                 }
             })
     {
@@ -126,7 +150,6 @@ fn main() -> eframe::Result<()> {
 
     // `--minimized` 是开机自启那条计划任务的参数（C# `StartupTaskDefinition.MinimizedArg`）。
     // 以前这个参数没人解析，等于自启和手动启动长得一样；现在它决定"要不要闪一次窗"。
-    let start_minimized = has_minimized_flag(arguments);
     crate::info!(
         "启动形态：{}",
         if start_minimized {
@@ -193,7 +216,7 @@ fn main() -> eframe::Result<()> {
             let controller = controller::Controller::start(
                 &config,
                 &paths,
-                !preview_requested,
+                !preview_requested || update_mode,
                 move || repaint_ctx.request_repaint(),
                 |line: &str| crate::info!("desk: {line}"),
             )?;
@@ -205,13 +228,16 @@ fn main() -> eframe::Result<()> {
                 config,
                 paths.clone(),
                 pipe_ready,
-                start_minimized,
                 controller,
                 ui_heartbeat,
                 display_layout,
+                update_mode,
             );
-            if !preview_requested {
-                app.prepare_driver_at_startup(&cc.egui_ctx, start_minimized);
+            if !preview_requested && !update_mode {
+                app.prepare_driver_at_startup(&cc.egui_ctx, elevated && !start_minimized && !isolated);
+            }
+            if update_mode {
+                app.open_update_settings();
             }
             if phone_preview_requested {
                 app.open_preview(&cc.egui_ctx);
@@ -316,7 +342,7 @@ fn install_fonts(ctx: &egui::Context) -> std::io::Result<()> {
 }
 
 /// 单实例：持有数据目录下的锁文件句柄。
-fn acquire_single_instance(paths: &Paths) -> Option<File> {
+fn acquire_single_instance(paths: &Paths, wait_for_update_handoff: bool) -> Option<File> {
     let lock_path = paths.data_dir().join("snug.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -324,12 +350,46 @@ fn acquire_single_instance(paths: &Paths) -> Option<File> {
         .write(true)
         .open(&lock_path)
         .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => None,
+    let started = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(file),
+            Err(std::fs::TryLockError::WouldBlock)
+                if wait_for_update_handoff
+                    && started.elapsed() < std::time::Duration::from_secs(20) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum StartupPermission {
+    Continue,
+    Elevate,
+    SkipOrdinaryBackground,
+    RejectElevatedUpdate,
+}
+
+fn startup_permission(
+    elevated: bool,
+    minimized: bool,
+    preview_or_isolated: bool,
+    update: bool,
+) -> StartupPermission {
+    if elevated && update {
+        StartupPermission::RejectElevatedUpdate
+    } else if elevated || preview_or_isolated || update {
+        StartupPermission::Continue
+    } else if minimized {
+        // A legacy standard-permission logon task must neither prompt nor occupy the GUI lock.
+        StartupPermission::SkipOrdinaryBackground
+    } else {
+        StartupPermission::Elevate
+    }
+}
 /// 命令行里有没有 `--minimized`。
 ///
 /// C# 用 `StringComparison.OrdinalIgnoreCase` 比，这里也一样：计划任务里写的是小写，
@@ -341,6 +401,18 @@ fn has_minimized_flag(args: impl IntoIterator<Item = String>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{has_minimized_flag, load_catalog_from};
+
+    #[test]
+    fn manual_launch_requests_elevation_but_login_preview_and_update_do_not() {
+        use super::{StartupPermission::*, startup_permission};
+        assert_eq!(startup_permission(false, false, false, false), Elevate);
+        assert_eq!(startup_permission(true, false, false, false), Continue);
+        assert_eq!(startup_permission(false, true, false, false), SkipOrdinaryBackground);
+        assert_eq!(startup_permission(true, true, false, false), Continue);
+        assert_eq!(startup_permission(false, false, true, false), Continue);
+        assert_eq!(startup_permission(false, false, false, true), Continue);
+        assert_eq!(startup_permission(true, false, false, true), RejectElevatedUpdate);
+    }
 
     struct CatalogDirectory(std::path::PathBuf);
 

@@ -12,12 +12,13 @@ use wdf_umdf_sys::{
     IDARG_IN_COMMITMODES, IDARG_IN_GETDEFAULTDESCRIPTIONMODES, IDARG_IN_PARSEMONITORDESCRIPTION,
     IDARG_IN_QUERYTARGETMODES, IDARG_IN_SETSWAPCHAIN, IDARG_OUT_GETDEFAULTDESCRIPTIONMODES,
     IDARG_OUT_PARSEMONITORDESCRIPTION, IDARG_OUT_QUERYTARGETMODES, IDDCX_ADAPTER__,
-    IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_MONITOR__, IDDCX_TARGET_MODE, NTSTATUS,
-    WDFDEVICE, WDF_POWER_DEVICE_STATE,
+    IDDCX_MONITOR_MODE, IDDCX_MONITOR_MODE_ORIGIN, IDDCX_MONITOR__, IDDCX_PATH, IDDCX_PATH_FLAGS,
+    IDDCX_TARGET_MODE, NTSTATUS, WDFDEVICE, WDF_POWER_DEVICE_STATE,
 };
 
 use crate::{
     context::{ContextError, DeviceContext, MonitorContext},
+    diagnostics::{self, OptionalIdentity},
     edid::Edid,
     ipc::{AdapterObject, FlattenModes, ADAPTER, MONITOR_MODES},
 };
@@ -309,9 +310,76 @@ pub extern "C-unwind" fn monitor_query_modes(
 }
 
 pub extern "C-unwind" fn adapter_commit_modes(
-    _adapter_object: *mut IDDCX_ADAPTER__,
-    _p_in_args: *const IDARG_IN_COMMITMODES,
+    adapter_object: *mut IDDCX_ADAPTER__,
+    p_in_args: *const IDARG_IN_COMMITMODES,
 ) -> NTSTATUS {
+    // Diagnostic failures must not change the existing commit result or any display state.
+    let Some(args) = (unsafe { p_in_args.as_ref() }) else {
+        diagnostics::record(
+            "commit_invalid",
+            format_args!("adapter={adapter_object:p} reason=null_args"),
+        );
+        return NTSTATUS::STATUS_SUCCESS;
+    };
+    let Some(count) = diagnostics::path_log_count(
+        args.PathCount,
+        args.pPaths.is_null(),
+        mem::size_of::<IDDCX_PATH>(),
+    ) else {
+        diagnostics::record(
+            "commit_invalid",
+            format_args!(
+                "adapter={adapter_object:p} paths={} reason=invalid_array",
+                args.PathCount
+            ),
+        );
+        return NTSTATUS::STATUS_SUCCESS;
+    };
+    let commit = diagnostics::record("commit_begin", format_args!(
+        "adapter={adapter_object:p} paths={} logged_paths={count} source=unavailable rotation=unavailable scaling=unavailable", args.PathCount));
+    // Even a zero-length slice requires a non-null pointer in Rust.
+    if count == 0 {
+        return NTSTATUS::STATUS_SUCCESS;
+    }
+    // SAFETY: IddCx owns this input for the callback duration. Read only the bounded prefix.
+    let paths = unsafe { std::slice::from_raw_parts(args.pPaths, count) };
+    for (index, path) in paths.iter().enumerate() {
+        if (path.Size as usize) < mem::size_of::<IDDCX_PATH>() {
+            diagnostics::record(
+                "commit_path_invalid",
+                format_args!(
+                    "commit_seq={commit} index={index} size={} reason=short_path",
+                    path.Size
+                ),
+            );
+            continue;
+        }
+        let active = path.Flags.0 & IDDCX_PATH_FLAGS::IDDCX_PATH_FLAGS_ACTIVE.0 != 0;
+        let changed = path.Flags.0 & IDDCX_PATH_FLAGS::IDDCX_PATH_FLAGS_CHANGED.0 != 0;
+        let identity = if path.MonitorObject.is_null() {
+            None
+        } else {
+            // SAFETY: The live monitor handle belongs to this IddCx callback. This only copies
+            // context data with try_read; it never takes MONITOR_MODES or MONITOR_MUTATIONS.
+            unsafe { MonitorContext::diagnostic_identity(path.MonitorObject.cast()) }
+        };
+        diagnostics::record("commit_path", format_args!(
+            "commit_seq={commit} index={index} size={} monitor={:p} {} flags={} active={active} changed={changed}",
+            path.Size, path.MonitorObject, OptionalIdentity(identity), path.Flags.0));
+        if !active {
+            continue;
+        }
+        let signal = &path.TargetVideoSignalInfo;
+        // SAFETY: Both native union views have the same 32-bit representation. Preserve raw bits.
+        let signal_word = unsafe { signal.__bindgen_anon_1.videoStandard };
+        let (standard, divider, reserved) = diagnostics::signal_word_fields(signal_word);
+        diagnostics::record("commit_target_signal", format_args!(
+            "commit_seq={commit} index={index} monitor={:p} active={}x{} total={}x{} pixel_rate={} h_sync={}/{} v_sync={}/{} signal_word={signal_word:#010x} video_standard={standard} v_sync_divider={divider} reserved={reserved} scan_line={}",
+            path.MonitorObject, signal.activeSize.cx, signal.activeSize.cy, signal.totalSize.cx,
+            signal.totalSize.cy, signal.pixelRate, signal.hSyncFreq.Numerator,
+            signal.hSyncFreq.Denominator, signal.vSyncFreq.Numerator,
+            signal.vSyncFreq.Denominator, signal.scanLineOrdering.0));
+    }
     NTSTATUS::STATUS_SUCCESS
 }
 

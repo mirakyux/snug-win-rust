@@ -1,24 +1,369 @@
-//! 开机自启动（计划任务），移植自 C# 版 `SnugWin.Windows.Support.StartupTaskService`。
-//!
-//! 用 `schtasks.exe` 而不是 COM 的 Task Scheduler：少一整套 COM 接口，
-//! 任务定义还是走 C# 原来那份 XML（`snug_core::update::build_task_xml`），
-//! 登录触发 + `--minimized` 参数不变，GUI 使用最低权限，不再随登录自动提升。
-//!
-//! 四件事：查（`/Query`）、装（`/Create /XML`）、删（`/Delete /F`）、
-//! 以及"程序被挪了位置就把任务里的路径改过来"（`RefreshPathIfEnabled`）。
-//!
-//! 所有外部命令都经 [`CommandRunner`]，单测用假实现，**不会真的在本机建任务**。
-//!
-//! 手动验证（需要时在真机上手动跑）：
-//! 1. 打开"任务计划程序"，应能看到名为 `SnugWinAutoStart` 的任务，触发器为"登录时"，
-//!    "使用最高权限运行"未勾选，操作为 `snug.exe --minimized`；
-//! 2. 关掉自启后再打开，任务应被删掉；
-//! 3. 把 exe 换个目录启动，任务里的路径应自动跟着变。
+//! 经管理员同意后，为当前 Windows 账户注册高权限登录启动。
+//! 任务使用受系统 ACL 保护的 Snug 副本，手动打开新版本时同步副本。
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use snug_core::update::{build_task_xml, STARTUP_DELAY, TASK_NAME};
+use snug_core::update::{MINIMIZED_ARG, STARTUP_DELAY, TASK_NAME, build_task_xml};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HLOCAL, LocalFree, VARIANT_FALSE, VARIANT_TRUE};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
+use windows::Win32::System::TaskScheduler::*;
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{BSTR, HSTRING, Interface, PWSTR};
+
+use crate::vdd_task::{
+    Com, connect, current_identity, denied, install_protected_copy, path_text, scheduled_task,
+    task_acl, verify_protected_copy, verify_task_acl, windows_error,
+};
+
+const LOGIN_EXE: &str = "snug.exe";
+static STARTUP_CHANGE: Mutex<()> = Mutex::new(());
+
+fn login_task_name(sid: &str) -> String {
+    format!("{TASK_NAME}-{sid}")
+}
+
+fn login_executable(sid: &str) -> io::Result<PathBuf> {
+    Ok(crate::system_paths::system_directory()?
+        .join(login_task_name(sid))
+        .join(LOGIN_EXE))
+}
+
+fn same_path(actual: &Path, expected: &Path) -> bool {
+    actual
+        .as_os_str()
+        .eq_ignore_ascii_case(expected.as_os_str())
+}
+
+fn account_matches(account: &str, sid: &str) -> bool {
+    if account.eq_ignore_ascii_case(sid) {
+        return true;
+    }
+    if account.is_empty() || account.as_bytes().contains(&0) || account.starts_with("S-1-") {
+        return false;
+    }
+    let name = HSTRING::from(account);
+    let mut sid_storage = [0_usize; 68_usize.div_ceil(size_of::<usize>())];
+    let mut sid_bytes = size_of_val(&sid_storage) as u32;
+    let binary_sid = PSID(sid_storage.as_mut_ptr().cast());
+    let mut domain = [0_u16; 256];
+    let mut domain_len = domain.len() as u32;
+    let mut account_type = SID_NAME_USE::default();
+    let mut text = PWSTR::null();
+    unsafe {
+        if LookupAccountNameW(
+            None,
+            &name,
+            Some(binary_sid),
+            &mut sid_bytes,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut account_type,
+        )
+        .is_err()
+            || ConvertSidToStringSidW(binary_sid, &mut text).is_err()
+        {
+            return false;
+        }
+        let actual = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        actual.is_ok_and(|actual| actual.eq_ignore_ascii_case(sid))
+    }
+}
+
+fn check_definition(
+    definition: &ITaskDefinition,
+    sid: &str,
+    executable: Option<&Path>,
+) -> io::Result<bool> {
+    unsafe {
+        let principal = definition.Principal().map_err(windows_error)?;
+        let mut user = BSTR::new();
+        let mut logon = TASK_LOGON_TYPE::default();
+        let mut level = TASK_RUNLEVEL_TYPE::default();
+        principal.UserId(&mut user).map_err(windows_error)?;
+        principal.LogonType(&mut logon).map_err(windows_error)?;
+        principal.RunLevel(&mut level).map_err(windows_error)?;
+        if logon != TASK_LOGON_INTERACTIVE_TOKEN || !account_matches(&user.to_string(), sid) {
+            return Ok(false);
+        }
+
+        let triggers = definition.Triggers().map_err(windows_error)?;
+        let mut trigger_count = 0;
+        triggers.Count(&mut trigger_count).map_err(windows_error)?;
+        let actions = definition.Actions().map_err(windows_error)?;
+        let mut action_count = 0;
+        actions.Count(&mut action_count).map_err(windows_error)?;
+        if trigger_count != 1 || action_count != 1 {
+            return Ok(false);
+        }
+        let trigger = triggers.get_Item(1).map_err(windows_error)?;
+        let mut trigger_type = TASK_TRIGGER_TYPE2::default();
+        trigger.Type(&mut trigger_type).map_err(windows_error)?;
+        if trigger_type != TASK_TRIGGER_LOGON {
+            return Ok(false);
+        }
+        let trigger: ILogonTrigger = trigger.cast().map_err(windows_error)?;
+        let mut trigger_user = BSTR::new();
+        let mut delay = BSTR::new();
+        trigger.UserId(&mut trigger_user).map_err(windows_error)?;
+        trigger.Delay(&mut delay).map_err(windows_error)?;
+
+        let action = actions.get_Item(1).map_err(windows_error)?;
+        let mut action_type = TASK_ACTION_TYPE::default();
+        action.Type(&mut action_type).map_err(windows_error)?;
+        if action_type != TASK_ACTION_EXEC {
+            return Ok(false);
+        }
+        let action: IExecAction = action.cast().map_err(windows_error)?;
+        let mut path = BSTR::new();
+        let mut arguments = BSTR::new();
+        let mut working = BSTR::new();
+        action.Path(&mut path).map_err(windows_error)?;
+        action.Arguments(&mut arguments).map_err(windows_error)?;
+        action
+            .WorkingDirectory(&mut working)
+            .map_err(windows_error)?;
+        if arguments != MINIMIZED_ARG {
+            return Ok(false);
+        }
+
+        if let Some(executable) = executable {
+            return Ok(level == TASK_RUNLEVEL_HIGHEST
+                && account_matches(&trigger_user.to_string(), sid)
+                && delay == STARTUP_DELAY
+                && path
+                    .to_string()
+                    .eq_ignore_ascii_case(path_text(executable)?)
+                && working
+                    .to_string()
+                    .eq_ignore_ascii_case(path_text(executable.parent().unwrap())?));
+        }
+        // Legacy C# and Rust tasks both used an unrestricted logon trigger. The
+        // principal still has to match the account that is performing migration.
+        Ok(trigger_user.is_empty() || account_matches(&trigger_user.to_string(), sid))
+    }
+}
+
+fn login_definition(
+    service: &ITaskService,
+    sid: &str,
+    executable: &Path,
+) -> io::Result<ITaskDefinition> {
+    unsafe {
+        let definition = service.NewTask(0).map_err(windows_error)?;
+        let user = BSTR::from(sid);
+        let principal = definition.Principal().map_err(windows_error)?;
+        principal.SetUserId(&user).map_err(windows_error)?;
+        principal
+            .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
+            .map_err(windows_error)?;
+        principal
+            .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
+            .map_err(windows_error)?;
+        let trigger: ILogonTrigger = definition
+            .Triggers()
+            .map_err(windows_error)?
+            .Create(TASK_TRIGGER_LOGON)
+            .map_err(windows_error)?
+            .cast()
+            .map_err(windows_error)?;
+        trigger.SetUserId(&user).map_err(windows_error)?;
+        trigger
+            .SetDelay(&BSTR::from(STARTUP_DELAY))
+            .map_err(windows_error)?;
+        let settings = definition.Settings().map_err(windows_error)?;
+        settings.SetEnabled(VARIANT_FALSE).map_err(windows_error)?;
+        settings
+            .SetStartWhenAvailable(VARIANT_TRUE)
+            .map_err(windows_error)?;
+        settings
+            .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
+            .map_err(windows_error)?;
+        settings
+            .SetStopIfGoingOnBatteries(VARIANT_FALSE)
+            .map_err(windows_error)?;
+        settings
+            .SetExecutionTimeLimit(&BSTR::from("PT0S"))
+            .map_err(windows_error)?;
+        settings
+            .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
+            .map_err(windows_error)?;
+        let action: IExecAction = definition
+            .Actions()
+            .map_err(windows_error)?
+            .Create(TASK_ACTION_EXEC)
+            .map_err(windows_error)?
+            .cast()
+            .map_err(windows_error)?;
+        action
+            .SetPath(&BSTR::from(path_text(executable)?))
+            .map_err(windows_error)?;
+        action
+            .SetArguments(&BSTR::from(MINIMIZED_ARG))
+            .map_err(windows_error)?;
+        action
+            .SetWorkingDirectory(&BSTR::from(path_text(executable.parent().unwrap())?))
+            .map_err(windows_error)?;
+        Ok(definition)
+    }
+}
+
+fn current_task(
+    folder: &ITaskFolder,
+    sid: &str,
+    executable: &Path,
+) -> io::Result<Option<IRegisteredTask>> {
+    let task = scheduled_task(folder, &BSTR::from(login_task_name(sid)))?;
+    if let Some(task) = &task {
+        verify_task_acl(task, sid)?;
+        let definition = unsafe { task.Definition() }.map_err(windows_error)?;
+        if !check_definition(&definition, sid, Some(executable))? {
+            return Err(denied("登录启动任务的账户、触发器或启动命令不符"));
+        }
+    }
+    Ok(task)
+}
+
+fn legacy_task(folder: &ITaskFolder, sid: &str) -> io::Result<Option<IRegisteredTask>> {
+    let task = match scheduled_task(folder, &BSTR::from(TASK_NAME)) {
+        Ok(Some(task)) => task,
+        Ok(None) => return Ok(None),
+        Err(error)
+            if error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<windows::core::Error>())
+                .is_some_and(|source| source.code() == E_ACCESSDENIED) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let definition = unsafe { task.Definition() }.map_err(windows_error)?;
+    Ok(check_definition(&definition, sid, None)?.then_some(task))
+}
+
+fn task_enabled(task: Option<&IRegisteredTask>) -> io::Result<bool> {
+    task.map(|task| {
+        unsafe { task.Enabled() }
+            .map(|value| value.as_bool())
+            .map_err(windows_error)
+    })
+    .unwrap_or(Ok(false))
+}
+
+fn managed_is_enabled() -> io::Result<bool> {
+    let caller = current_identity()?;
+    let sid = caller.sid();
+    let _com = Com::enter()?;
+    let (_, folder) = connect()?;
+    let executable = login_executable(sid)?;
+    let task = current_task(&folder, sid, &executable)?;
+    if task_enabled(task.as_ref())? {
+        if caller.elevated() {
+            verify_protected_copy(&executable)?;
+        }
+        return Ok(true);
+    }
+    task_enabled(legacy_task(&folder, sid)?.as_ref())
+}
+
+fn change_managed(enabled: bool, refresh: bool) -> io::Result<bool> {
+    let _guard = STARTUP_CHANGE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let caller = current_identity()?;
+    if !caller.elevated() || caller.session_id() == 0 {
+        return Err(denied("请用当前登录账户的管理员权限修改登录启动设置"));
+    }
+    let sid = caller.sid();
+    let _com = Com::enter()?;
+    let (service, folder) = connect()?;
+    let name = BSTR::from(login_task_name(sid));
+    let executable = login_executable(sid)?;
+    let task = current_task(&folder, sid, &executable)?;
+    let legacy = legacy_task(&folder, sid)?;
+    let legacy_name = BSTR::from(TASK_NAME);
+
+    if !enabled {
+        unsafe {
+            if legacy.is_some() {
+                folder.DeleteTask(&legacy_name, 0).map_err(windows_error)?;
+            }
+            if task.is_some() {
+                folder.DeleteTask(&name, 0).map_err(windows_error)?;
+            }
+        }
+        // An instance started from the protected copy can remain running.
+        return Ok(task.is_some() || legacy.is_some());
+    }
+
+    let already_enabled = task_enabled(task.as_ref())?;
+    if refresh && !already_enabled && !task_enabled(legacy.as_ref())? {
+        return Ok(false);
+    }
+    let copied = if same_path(&std::env::current_exe()?, &executable) {
+        false
+    } else {
+        install_protected_copy(&executable)?
+    };
+    verify_protected_copy(&executable)?;
+    let created = task.is_none();
+    let task = match task {
+        Some(task) => task,
+        None => {
+            let definition = login_definition(&service, sid, &executable)?;
+            unsafe {
+                folder.RegisterTaskDefinition(
+                    &name,
+                    &definition,
+                    TASK_CREATE.0
+                        | TASK_DONT_ADD_PRINCIPAL_ACE.0
+                        | TASK_IGNORE_REGISTRATION_TRIGGERS.0,
+                    &VARIANT::from(BSTR::from(sid)),
+                    &VARIANT::default(),
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &VARIANT::from(BSTR::from(task_acl(sid))),
+                )
+            }
+            .map_err(windows_error)?
+        }
+    };
+    let result = (|| {
+        if created && current_task(&folder, sid, &executable)?.is_none() {
+            return Err(io::Error::other("未能确认登录启动任务已注册"));
+        }
+        if !already_enabled {
+            unsafe { task.SetEnabled(VARIANT_TRUE) }.map_err(windows_error)?;
+        }
+        if legacy.is_some() {
+            unsafe { folder.DeleteTask(&legacy_name, 0) }.map_err(windows_error)?;
+        }
+        Ok(copied || !already_enabled || legacy.is_some())
+    })();
+    if result.is_err() {
+        if created {
+            let _ = unsafe { folder.DeleteTask(&name, 0) };
+        } else if !already_enabled {
+            let _ = unsafe { task.SetEnabled(VARIANT_FALSE) };
+        }
+    }
+    result
+}
+
+/// Detect the fixed protected image used for this account's elevated login startup.
+pub fn is_elevated_login_executable() -> io::Result<bool> {
+    let caller = current_identity()?;
+    let executable = login_executable(caller.sid())?;
+    if !caller.elevated() || !same_path(&std::env::current_exe()?, &executable) {
+        return Ok(false);
+    }
+    verify_protected_copy(&executable)?;
+    Ok(true)
+}
 
 /// 计划任务命令。
 pub const SCHTASKS: &str = "schtasks.exe";
@@ -87,6 +432,8 @@ pub enum StartupError {
     Spawn(String),
     /// 写临时 XML 失败。
     Io(String),
+    /// 受保护的登录任务查询或修改失败。
+    Managed(String),
 }
 
 impl fmt::Display for StartupError {
@@ -103,6 +450,7 @@ impl fmt::Display for StartupError {
             }
             Self::Spawn(message) => write!(f, "无法启动 schtasks.exe：{message}"),
             Self::Io(message) => write!(f, "读写自启动任务文件失败：{message}"),
+            Self::Managed(message) => write!(f, "更新受保护的登录启动任务失败：{message}"),
         }
     }
 }
@@ -215,20 +563,16 @@ pub struct StartupService<R: CommandRunner> {
     exe_path: PathBuf,
     /// 放临时 XML 的目录。
     temp_dir: PathBuf,
-    protected_staging: bool,
+    managed: bool,
 }
 
 struct TaskXml {
     path: PathBuf,
-    protected_directory: Option<PathBuf>,
 }
 
 impl Drop for TaskXml {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
-        if let Some(directory) = &self.protected_directory {
-            let _ = std::fs::remove_dir(directory);
-        }
     }
 }
 
@@ -237,7 +581,10 @@ impl StartupService<SystemRunner> {
     pub fn for_current_exe() -> Self {
         let exe = std::env::current_exe().unwrap_or_default();
         let mut service = Self::new(SystemRunner, TASK_NAME, exe, std::env::temp_dir());
-        service.protected_staging = crate::elevation::is_elevated();
+        service.managed = true;
+        if let Ok(caller) = current_identity() {
+            service.task = login_task_name(caller.sid());
+        }
         service
     }
 }
@@ -249,7 +596,7 @@ impl<R: CommandRunner> StartupService<R> {
             task: task.to_string(),
             exe_path: exe_path.into(),
             temp_dir: temp_dir.into(),
-            protected_staging: false,
+            managed: false,
         }
     }
 
@@ -259,11 +606,22 @@ impl<R: CommandRunner> StartupService<R> {
 
     /// 任务在不在（C# `IsEnabled`）。
     pub fn is_enabled(&self) -> bool {
+        if self.managed {
+            return managed_is_enabled().unwrap_or_else(|error| {
+                crate::warn(&format!("无法读取登录启动任务：{error}"));
+                false
+            });
+        }
         self.run(query_args(&self.task)).map(|out| out.code == 0).unwrap_or(false)
     }
 
     /// 开/关自启（C# `SetEnabled`）。
     pub fn set_enabled(&self, enabled: bool) -> Result<(), StartupError> {
+        if self.managed {
+            return change_managed(enabled, false)
+                .map(|_| ())
+                .map_err(|error| StartupError::Managed(error.to_string()));
+        }
         if !enabled {
             let output = self.run(delete_args(&self.task))?;
             if output.code != 0 && self.is_enabled() {
@@ -282,15 +640,7 @@ impl<R: CommandRunner> StartupService<R> {
             .map(|dir| dir.to_string_lossy().to_string());
         let xml = build_task_xml(&exe, working_directory.as_deref());
 
-        let temporary = if self.protected_staging {
-            let file_name = self.temp_xml_path().file_stem().unwrap_or_default().to_os_string();
-            let directory = crate::system_paths::system_directory().map_err(|error| StartupError::Io(error.to_string()))?
-                .join(file_name);
-            crate::system_paths::create_protected_directory(&directory).map_err(|error| StartupError::Io(error.to_string()))?;
-            TaskXml { path: directory.join("task.xml"), protected_directory: Some(directory) }
-        } else {
-            TaskXml { path: self.temp_xml_path(), protected_directory: None }
-        };
+        let temporary = TaskXml { path: self.temp_xml_path() };
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary.path)
             .map_err(|error| StartupError::Io(error.to_string()))?;
@@ -311,6 +661,12 @@ impl<R: CommandRunner> StartupService<R> {
     ///
     /// 返回 `true` 表示确实重新注册了。
     pub fn refresh_path_if_enabled(&self) -> bool {
+        if self.managed {
+            return crate::elevation::is_elevated() && change_managed(true, true).unwrap_or_else(|error| {
+                crate::warn(&format!("无法更新已有的登录启动任务：{error}"));
+                false
+            });
+        }
         let Ok(output) = self.run(query_xml_args(&self.task)) else {
             return false;
         };
@@ -365,6 +721,30 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn elevated_login_definition_binds_account_and_protected_image() {
+        let _com = Com::enter().unwrap();
+        let (scheduler, _) = connect().unwrap();
+        let identity = current_identity().unwrap();
+        let sid = identity.sid();
+        let executable = login_executable(sid).unwrap();
+        let definition = login_definition(&scheduler, sid, &executable).unwrap();
+        assert!(check_definition(&definition, sid, Some(&executable)).unwrap());
+        assert!(!check_definition(&definition, "S-1-5-18", Some(&executable)).unwrap());
+        assert!(
+            !check_definition(&definition, sid, Some(Path::new(r"D:\Downloads\snug.exe"))).unwrap()
+        );
+        unsafe {
+            definition
+                .Principal()
+                .unwrap()
+                .SetRunLevel(TASK_RUNLEVEL_LUA)
+                .unwrap();
+        }
+        assert!(!check_definition(&definition, sid, Some(&executable)).unwrap());
+        assert!(check_definition(&definition, sid, None).unwrap());
+    }
 
     #[derive(Default)]
     struct FakeRunner {

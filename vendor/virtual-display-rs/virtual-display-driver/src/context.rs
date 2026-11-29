@@ -32,6 +32,7 @@ use windows::{
 };
 
 use crate::{
+    diagnostics::{self, MonitorIdentity},
     direct_3d_device::Direct3DDevice,
     edid::Edid,
     ipc::{startup, MONITOR_MODES},
@@ -54,6 +55,7 @@ unsafe impl Sync for DeviceContext {}
 #[allow(unused)]
 pub struct MonitorContext {
     device: IDDCX_MONITOR,
+    diagnostic_identity: Option<MonitorIdentity>,
     swap_chain_processor: Option<SwapChainProcessor>,
     cursor_event: Option<OwnedHandle>,
 }
@@ -118,6 +120,22 @@ impl MonitorContextStorage {
         Ok(unsafe { context.assume_init_ref() }.clone())
     }
 
+    // Diagnostics may run reentrantly from commit/departure callbacks. Never wait
+    // for publication/removal, and do not read the cells without the storage lock.
+    fn try_get(&self) -> Option<Arc<RwLock<MonitorContext>>> {
+        self.locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        let _guard = MonitorContextStorageGuard(&self.locked);
+        // SAFETY: This successful single attempt excludes publication and cleanup.
+        if !unsafe { *self.initialized.get() } {
+            return None;
+        }
+        // SAFETY: The flag is set only after initialization; cleanup is excluded.
+        let context = unsafe { &*self.context.get() };
+        Some(unsafe { context.assume_init_ref() }.clone())
+    }
+
     fn clear(&self) {
         let context = {
             let _guard = self.lock();
@@ -132,6 +150,33 @@ impl MonitorContextStorage {
         };
         // Context destruction can join a thread or reenter WDF. Do it unlocked.
         drop(context);
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_storage_tests {
+    use super::*;
+
+    fn uninitialized(locked: bool) -> MonitorContextStorage {
+        MonitorContextStorage {
+            locked: AtomicBool::new(locked),
+            initialized: UnsafeCell::new(false),
+            context: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    #[test]
+    fn diagnostic_storage_contention_returns_unavailable_without_unlocking_owner() {
+        let storage = uninitialized(true);
+        assert!(storage.try_get().is_none());
+        assert!(storage.locked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn diagnostic_uninitialized_storage_releases_its_try_lock() {
+        let storage = uninitialized(false);
+        assert!(storage.try_get().is_none());
+        assert!(!storage.locked.load(Ordering::Relaxed));
     }
 }
 
@@ -298,20 +343,40 @@ impl DeviceContext {
             pMonitorInfo: &mut monitor_info,
         };
 
+        let identity = MonitorIdentity::new(index);
+        diagnostics::record(
+            "monitor_create_begin",
+            format_args!(
+                "{identity} edid_serial={index} container={:08x}-{:04x}-{:04x}-{:02x?}",
+                monitor_info.MonitorContainerId.Data1,
+                monitor_info.MonitorContainerId.Data2,
+                monitor_info.MonitorContainerId.Data3,
+                monitor_info.MonitorContainerId.Data4
+            ),
+        );
         let mut monitor_create_out = IDARG_OUT_MONITORCREATE::default();
-        unsafe {
+        let create_result = unsafe {
             IddCxMonitorCreate(
                 self.adapter.ok_or(anyhow!("Failed to get adapter"))?,
                 &monitor_create,
                 &mut monitor_create_out,
-            )?
+            )
         };
+        diagnostics::record(
+            "monitor_create_end",
+            format_args!(
+                "{identity} monitor={:p} result={create_result:?}",
+                monitor_create_out.MonitorObject
+            ),
+        );
+        create_result?;
 
         let object = NonNull::new(monitor_create_out.MonitorObject)
             .ok_or(anyhow!("MonitorObject was null"))?;
         let result = (|| {
             unsafe {
-                let context = MonitorContext::new(object.as_ptr());
+                let mut context = MonitorContext::new(object.as_ptr());
+                context.diagnostic_identity = Some(identity);
                 context.init(object.as_ptr() as WDFOBJECT)?;
             }
 
@@ -330,10 +395,34 @@ impl DeviceContext {
             drop(lock);
 
             let mut arrival_out = IDARG_OUT_MONITORARRIVAL::default();
-            unsafe { IddCxMonitorArrival(object.as_ptr(), &mut arrival_out)? };
+            diagnostics::record(
+                "monitor_arrival_begin",
+                format_args!("{identity} monitor={:p}", object.as_ptr()),
+            );
+            let arrival_result = unsafe { IddCxMonitorArrival(object.as_ptr(), &mut arrival_out) };
+            if arrival_result.is_ok() {
+                // These are the OS CCD identities; ConnectorIndex is not an OS target ID.
+                diagnostics::record("monitor_arrival_end", format_args!(
+                    "{identity} monitor={:p} success=true os_adapter_luid_high={} os_adapter_luid_low={} os_target_id={}",
+                    object.as_ptr(), arrival_out.OsAdapterLuid.HighPart,
+                    arrival_out.OsAdapterLuid.LowPart, arrival_out.OsTargetId));
+            } else {
+                diagnostics::record(
+                    "monitor_arrival_end",
+                    format_args!(
+                        "{identity} monitor={:p} success=false result={arrival_result:?}",
+                        object.as_ptr()
+                    ),
+                );
+            }
+            arrival_result?;
             Ok(())
         })();
         if result.is_err() {
+            diagnostics::record(
+                "monitor_create_cleanup",
+                format_args!("{identity} monitor={:p}", object.as_ptr()),
+            );
             // Keep accepted monitor data retryable, but never cache an unarrived object.
             if let Ok(mut lock) = MONITOR_MODES.lock() {
                 for monitor in &mut *lock {
@@ -354,6 +443,7 @@ impl MonitorContext {
     pub fn new(device: IDDCX_MONITOR) -> Self {
         Self {
             device,
+            diagnostic_identity: None,
             swap_chain_processor: None,
             cursor_event: None,
         }
@@ -381,6 +471,15 @@ impl MonitorContext {
         // SAFETY: WDF allocated and zero-initialized this typed context storage.
         let storage = unsafe { Self::storage(object)? };
         unsafe { &*storage }.initialize(self)
+    }
+
+    /// Copy immutable diagnostic identity without waiting for the swapchain context lock.
+    /// The caller must hold a live WDF monitor handle. Failure only makes the log less complete.
+    pub unsafe fn diagnostic_identity(object: WDFOBJECT) -> Option<MonitorIdentity> {
+        let storage = unsafe { Self::storage(object).ok()? };
+        let context = unsafe { &*storage }.try_get()?;
+        let identity = context.try_read().ok()?.diagnostic_identity;
+        identity
     }
 
     pub unsafe fn get_mut<F>(object: WDFOBJECT, callback: F) -> Result<(), WdfError>

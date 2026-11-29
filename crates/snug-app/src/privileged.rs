@@ -72,9 +72,7 @@ pub fn dispatch(args: &[String]) -> io::Result<bool> {
         Operation::VddBroker { parent, pipe, scheduled: false } => snug_win::vdd_broker::serve(parent, &pipe)?,
         Operation::SetUnattended { parent, enabled } => snug_win::vdd_task::set_enabled(enabled, parent)?,
         Operation::InstallDriver { login_parent } => {
-            if !crate::driver::install_privileged() {
-                return Err(io::Error::other("驱动安装未成功，请重试或检查设备状态"));
-            }
+            crate::driver::install_privileged()?;
             if let Some(parent) = login_parent {
                 snug_win::vdd_task::set_enabled(true, parent)?;
             }
@@ -85,24 +83,6 @@ pub fn dispatch(args: &[String]) -> io::Result<bool> {
 
 pub fn install_driver() -> io::Result<()> {
     snug_win::elevation::run_elevated_current_exe(&[INSTALL_DRIVER.into()])
-}
-
-pub fn install_driver_for_login() -> io::Result<()> {
-    run_login_operation(INSTALL_DRIVER_FOR_LOGIN)
-}
-
-pub fn set_unattended_driver(enabled: bool) -> io::Result<()> {
-    if snug_win::elevation::try_is_elevated()? {
-        return snug_win::vdd_task::set_enabled_from_elevated_app(enabled);
-    }
-    run_login_operation(if enabled { ENABLE_UNATTENDED } else { DISABLE_UNATTENDED })
-}
-
-fn run_login_operation(operation: &str) -> io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-    // Keep the enrollment image pinned during elevation and until the protected copy is registered.
-    let _image = std::fs::OpenOptions::new().read(true).share_mode(1).open(std::env::current_exe()?)?;
-    snug_win::elevation::run_elevated_current_exe(&[operation.into(), std::process::id().to_string()])
 }
 
 #[cfg(test)]

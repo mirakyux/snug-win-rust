@@ -2,6 +2,7 @@ mod helpers;
 
 mod callbacks;
 mod context;
+mod diagnostics;
 mod direct_3d_device;
 mod edid;
 mod entry;

@@ -28,7 +28,10 @@ use windows::Win32::{
     System::SystemServices::SECURITY_DESCRIPTOR_REVISION1,
 };
 
-use crate::context::DeviceContext;
+use crate::{
+    context::{DeviceContext, MonitorContext},
+    diagnostics::{self, OptionalIdentity},
+};
 
 pub static ADAPTER: OnceLock<AdapterObject> = OnceLock::new();
 pub static MONITOR_MODES: LazyLock<Mutex<Vec<MonitorObject>>> =
@@ -105,20 +108,33 @@ async fn process_message(
         let Ok(command) = serde_json::from_str::<ServerCommand>(msg) else {
             continue;
         };
+        let request_seq = diagnostics::record(
+            "ipc_received",
+            format_args!(
+                "connection={id} command={} payload_bytes={}",
+                command_name(&command),
+                msg.len()
+            ),
+        );
+        log_request_summary(request_seq, &command);
 
         match command {
             // driver commands
             ServerCommand::Driver(cmd) => match cmd {
                 DriverCommand::Notify(monitors) => {
-                    mutate_monitors(id, tx, || notify(monitors));
+                    diagnostics::with_request(request_seq, || {
+                        mutate_monitors(id, tx, || notify(monitors))
+                    });
                 }
 
                 DriverCommand::Remove(ids) => {
-                    mutate_monitors(id, tx, || remove(&ids));
+                    diagnostics::with_request(request_seq, || {
+                        mutate_monitors(id, tx, || remove(&ids))
+                    });
                 }
 
                 DriverCommand::RemoveAll => {
-                    mutate_monitors(id, tx, remove_all);
+                    diagnostics::with_request(request_seq, || mutate_monitors(id, tx, remove_all));
                 }
 
                 _ => (),
@@ -129,14 +145,25 @@ async fn process_message(
                 monitors,
                 replacing,
             }) => {
-                let outcome = mutate_monitors(id, tx, || snug_update(monitors, replacing))
+                let outcome = diagnostics::with_request(request_seq, || {
+                    mutate_monitors(id, tx, || snug_update(monitors, replacing))
+                })
                 .map_or_else(|outcome| outcome, |_| SnugUpdateResult::Applied);
+                diagnostics::record(
+                    "ipc_result",
+                    format_args!("request_seq={request_seq} result={outcome:?}"),
+                );
                 let Ok(mut data) = serde_json::to_string(&ReplyCommand::SnugUpdate(outcome)) else {
                     error!("SnugUpdate - failed to serialize reply");
                     break;
                 };
                 data.push(EOF);
-                if server.write_all(data.as_bytes()).await.is_err() {
+                let write_result = server.write_all(data.as_bytes()).await;
+                diagnostics::record(
+                    "ipc_reply",
+                    format_args!("request_seq={request_seq} success={}", write_result.is_ok()),
+                );
+                if write_result.is_err() {
                     return Err(());
                 }
             }
@@ -145,9 +172,13 @@ async fn process_message(
                 owner,
                 id: display_id,
             }) => {
-                let result = snug_check(&owner, display_id);
+                let result =
+                    diagnostics::with_request(request_seq, || snug_check(&owner, display_id));
                 let reply = ReplyCommand::SnugCheck { owner, result };
-                if write_owned_reply(server, &reply).await.is_err() {
+                if write_owned_reply(server, &reply, request_seq)
+                    .await
+                    .is_err()
+                {
                     return Err(());
                 }
             }
@@ -155,30 +186,50 @@ async fn process_message(
                 owner,
                 id: display_id,
             }) => {
-                let result = mutate_monitors(id, tx, || snug_reserve(&owner, display_id));
+                let result = diagnostics::with_request(request_seq, || {
+                    mutate_monitors(id, tx, || snug_reserve(&owner, display_id))
+                });
                 let reply = ReplyCommand::SnugReserve { owner, result };
-                if write_owned_reply(server, &reply).await.is_err() {
+                if write_owned_reply(server, &reply, request_seq)
+                    .await
+                    .is_err()
+                {
                     return Err(());
                 }
             }
             ServerCommand::Request(RequestCommand::SnugCreate { owner, monitors }) => {
-                let result = mutate_monitors(id, tx, || snug_create(&owner, monitors));
+                let result = diagnostics::with_request(request_seq, || {
+                    mutate_monitors(id, tx, || snug_create(&owner, monitors))
+                });
                 let reply = ReplyCommand::SnugCreate { owner, result };
-                if write_owned_reply(server, &reply).await.is_err() {
+                if write_owned_reply(server, &reply, request_seq)
+                    .await
+                    .is_err()
+                {
                     return Err(());
                 }
             }
             ServerCommand::Request(RequestCommand::SnugReplace { owner, monitors }) => {
-                let result = mutate_monitors(id, tx, || snug_replace(&owner, monitors));
+                let result = diagnostics::with_request(request_seq, || {
+                    mutate_monitors(id, tx, || snug_replace(&owner, monitors))
+                });
                 let reply = ReplyCommand::SnugReplace { owner, result };
-                if write_owned_reply(server, &reply).await.is_err() {
+                if write_owned_reply(server, &reply, request_seq)
+                    .await
+                    .is_err()
+                {
                     return Err(());
                 }
             }
             ServerCommand::Request(RequestCommand::SnugRelease { owner, ids }) => {
-                let result = mutate_monitors(id, tx, || snug_release(&owner, &ids));
+                let result = diagnostics::with_request(request_seq, || {
+                    mutate_monitors(id, tx, || snug_release(&owner, &ids))
+                });
                 let reply = ReplyCommand::SnugRelease { owner, result };
-                if write_owned_reply(server, &reply).await.is_err() {
+                if write_owned_reply(server, &reply, request_seq)
+                    .await
+                    .is_err()
+                {
                     return Err(());
                 }
             }
@@ -199,7 +250,12 @@ async fn process_message(
 
                 data.push(EOF);
 
-                if server.write_all(data.as_bytes()).await.is_err() {
+                let write_result = server.write_all(data.as_bytes()).await;
+                diagnostics::record(
+                    "ipc_reply",
+                    format_args!("request_seq={request_seq} success={}", write_result.is_ok()),
+                );
+                if write_result.is_err() {
                     // a server error means we should completely stop trying
                     return Err(());
                 }
@@ -213,10 +269,87 @@ async fn process_message(
     Ok(())
 }
 
-async fn write_owned_reply(server: &mut NamedPipeServer, reply: &ReplyCommand) -> Result<(), ()> {
+async fn write_owned_reply(
+    server: &mut NamedPipeServer,
+    reply: &ReplyCommand,
+    request_seq: u64,
+) -> Result<(), ()> {
+    // Select only the result: the reply also contains the owner capability, which must not be logged.
+    match reply {
+        ReplyCommand::SnugCheck { result, .. }
+        | ReplyCommand::SnugReserve { result, .. }
+        | ReplyCommand::SnugCreate { result, .. }
+        | ReplyCommand::SnugReplace { result, .. }
+        | ReplyCommand::SnugRelease { result, .. } => {
+            diagnostics::record(
+                "ipc_result",
+                format_args!("request_seq={request_seq} result={result:?}"),
+            );
+        }
+        _ => (),
+    }
     let mut data = serde_json::to_vec(reply).map_err(|_| ())?;
     data.push(EOF as u8);
-    server.write_all(&data).await.map_err(|_| ())
+    let result = server.write_all(&data).await;
+    diagnostics::record(
+        "ipc_reply",
+        format_args!("request_seq={request_seq} success={}", result.is_ok()),
+    );
+    result.map_err(|_| ())
+}
+
+fn command_name(command: &ServerCommand) -> &'static str {
+    match command {
+        ServerCommand::Driver(DriverCommand::Notify(_)) => "Notify",
+        ServerCommand::Driver(DriverCommand::Remove(_)) => "Remove",
+        ServerCommand::Driver(DriverCommand::RemoveAll) => "RemoveAll",
+        ServerCommand::Request(RequestCommand::State) => "State",
+        ServerCommand::Request(RequestCommand::SnugUpdate { .. }) => "SnugUpdate",
+        ServerCommand::Request(RequestCommand::SnugCheck { .. }) => "SnugCheck",
+        ServerCommand::Request(RequestCommand::SnugReserve { .. }) => "SnugReserve",
+        ServerCommand::Request(RequestCommand::SnugCreate { .. }) => "SnugCreate",
+        ServerCommand::Request(RequestCommand::SnugReplace { .. }) => "SnugReplace",
+        ServerCommand::Request(RequestCommand::SnugRelease { .. }) => "SnugRelease",
+        _ => "Unsupported",
+    }
+}
+
+fn log_request_summary(request_seq: u64, command: &ServerCommand) {
+    match command {
+        ServerCommand::Driver(DriverCommand::Notify(monitors))
+        | ServerCommand::Request(RequestCommand::SnugUpdate { monitors, .. })
+        | ServerCommand::Request(RequestCommand::SnugCreate { monitors, .. })
+        | ServerCommand::Request(RequestCommand::SnugReplace { monitors, .. }) => {
+            for monitor in monitors.iter().take(16) {
+                // Preferred tuple only; no names, owner tokens or unbounded invalid input arrays.
+                let preferred = monitor
+                    .modes
+                    .first()
+                    .map(|mode| (mode.width, mode.height, mode.refresh_rates.first().copied()));
+                diagnostics::record("ipc_monitor", format_args!(
+                    "request_seq={request_seq} connector={} enabled={} modes={} preferred={preferred:?}",
+                    monitor.id, monitor.enabled, monitor.modes.len()));
+            }
+        }
+        ServerCommand::Request(RequestCommand::SnugCheck { id, .. })
+        | ServerCommand::Request(RequestCommand::SnugReserve { id, .. }) => {
+            diagnostics::record(
+                "ipc_monitor",
+                format_args!("request_seq={request_seq} connector={id}"),
+            );
+        }
+        ServerCommand::Driver(DriverCommand::Remove(ids))
+        | ServerCommand::Request(RequestCommand::SnugRelease { ids, .. }) => {
+            diagnostics::record(
+                "ipc_monitors",
+                format_args!(
+                    "request_seq={request_seq} connectors={:?}",
+                    &ids[..ids.len().min(16)]
+                ),
+            );
+        }
+        _ => (),
+    }
 }
 
 fn valid_owner(owner: &str) -> bool {
@@ -598,7 +731,28 @@ fn apply_snug_update(
 
 fn depart_monitor(monitor: &mut MonitorObject) -> bool {
     if let Some(mut object) = monitor.object {
-        if let Err(error) = unsafe { IddCxMonitorDeparture(object.as_mut()) } {
+        // The existing mutation owns this live handle. Copy identity before departure can clean it up.
+        let identity = unsafe { MonitorContext::diagnostic_identity(object.as_ptr().cast()) };
+        diagnostics::record(
+            "monitor_departure_begin",
+            format_args!(
+                "monitor={:p} requested_connector={} {}",
+                object.as_ptr(),
+                monitor.data.id,
+                OptionalIdentity(identity)
+            ),
+        );
+        let result = unsafe { IddCxMonitorDeparture(object.as_mut()) };
+        diagnostics::record(
+            "monitor_departure_end",
+            format_args!(
+                "monitor={:p} requested_connector={} {} result={result:?}",
+                object.as_ptr(),
+                monitor.data.id,
+                OptionalIdentity(identity)
+            ),
+        );
+        if let Err(error) = result {
             error!("Failed to remove monitor {}: {error:?}", monitor.data.id);
             return false;
         }

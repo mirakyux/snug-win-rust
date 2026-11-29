@@ -118,6 +118,7 @@ impl SettingsWindow {
         if mode != current_mode {
             cfg.set_phone_screen_mode(mode);
         }
+        self.show_windows_display_scale(ui);
     }
 
     fn desktop_edit_screen(

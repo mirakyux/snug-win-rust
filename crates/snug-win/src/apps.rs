@@ -12,6 +12,10 @@
 //!   [`AppSystem`] trait，单测只用假实现。
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::io;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -21,16 +25,18 @@ use snug_core::apps::sorted as sorted_apps;
 use snug_core::desk::{AppControl, WindowControl};
 use snug_core::windows::{AppInfo, RunningApp, WindowInfo};
 use snug_core::WindowKey;
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, BSTR, Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, HWND, LPARAM, SIZE, WAIT_TIMEOUT, WPARAM,
+    CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HWND, LPARAM, SIZE, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
     BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, IDispatch,
+    IServiceProvider, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -41,23 +47,26 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    GetProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
     WaitForSingleObject, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
     VIRTUAL_KEY, VK_CONTROL, VK_N, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{
     ExtractIconExW, SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath,
-    ShellExecuteExW, ShellExecuteW, BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_CommonPrograms,
-    FOLDERID_Programs, IEnumShellItems, IShellItem, IShellItemImageFactory, SEE_MASK_NOASYNC,
-    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SIIGBF, SIIGBF_BIGGERSIZEOK,
-    SIIGBF_ICONONLY, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
+    ShellExecuteExW, ShellWindows, BHID_EnumItems, CSIDL_DESKTOP, FOLDERID_AppsFolder,
+    FOLDERID_CommonPrograms, FOLDERID_Programs, IEnumShellItems, IShellBrowser, IShellDispatch2,
+    IShellFolderViewDual, IShellItem, IShellItemImageFactory, IShellWindows, SEE_MASK_NOASYNC,
+    SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, SID_STopLevelBrowser, SIIGBF, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SVGIO_BACKGROUND,
+    SWC_DESKTOP, SWFO_NEEDDISPATCH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, EnumWindows, GetIconInfo, GetWindowTextLengthW, GetWindowThreadProcessId,
+    DestroyIcon, EnumWindows, GetIconInfo, GetShellWindow, GetWindowTextLengthW, GetWindowThreadProcessId,
     IsWindowVisible, PostMessageW, ICONINFO, SW_SHOWNORMAL, WM_CLOSE,
 };
 
@@ -76,6 +85,9 @@ pub const EXE_ICON_SIZE: i32 = 64;
 pub const SIIGBF_BIGGER_SIZE_OK: u32 = 0x01;
 /// `SIIGBF_ICONONLY`：只要图标，不要缩略图。
 pub const SIIGBF_ICON_ONLY: u32 = 0x04;
+
+/// Selects Snug's ordinary-privilege update entry point.
+pub const UPDATE_MODE_ARG: &str = "--update-mode";
 
 /// 一个解码好的图标（RGBA，非预乘），供界面直接上传纹理。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -615,8 +627,7 @@ pub trait AppSystem: Send + Sync {
     fn standard_windows(&self, include_minimized: bool) -> Vec<WindowInfo>;
     /// `WindowService.GetOnScreenWindowZOrder(...).Select(x => x.Handle)`。
     fn z_order(&self) -> Vec<u64>;
-    /// `Process.Start(UseShellExecute = true)`：返回启动后的 pid；拿不到（UWP 交接）给 `Some(0)`；
-    /// 抛异常给 `None`。
+    /// 返回启动后的 pid；交给桌面 Shell 且拿不到 pid 时给 `Some(0)`；失败给 `None`。
     fn start(&self, program: &str, arguments: Option<&str>, working_directory: Option<&str>) -> Option<i32>;
     /// `PostMessageW(hwnd, WM_CLOSE, 0, 0)`。
     fn post_close(&self, handle: u64) -> bool;
@@ -1253,17 +1264,140 @@ impl Drop for ComApartment {
 }
 
 /// Open a web address in the user's default browser.
-pub fn open_web_url(url: &str) -> std::io::Result<()> {
+pub fn open_web_url(url: &str) -> io::Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains('\0') {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "无效的网页地址"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "无效的网页地址"));
     }
-    let _com = ComApartment::enter().ok_or_else(|| std::io::Error::other("无法初始化 Windows Shell"))?;
-    let url = HSTRING::from(url);
-    let result = unsafe { ShellExecuteW(None, w!("open"), &url, None, None, SW_SHOWNORMAL) }.0 as isize;
-    if result <= 32 {
-        return Err(std::io::Error::other(format!("Windows Shell 未能打开网页（代码 {result}）")));
+    shell_open(OsStr::new(url), None, None).map(|_| ())
+}
+
+pub fn open_display_settings() -> io::Result<()> {
+    shell_open(OsStr::new("ms-settings:display"), None, None).map(|_| ())
+}
+
+/// Open an existing absolute directory in the interactive user's Explorer.
+pub fn open_directory(path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "目录必须使用绝对路径"));
     }
-    Ok(())
+    if !path.metadata()?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, "路径指向的对象不是目录"));
+    }
+    shell_open(path.as_os_str(), None, None).map(|_| ())
+}
+
+/// Open this Snug executable's update mode through the ordinary shell.
+pub fn open_update_mode() -> io::Result<()> {
+    let executable = std::env::current_exe()?;
+    shell_open(executable.as_os_str(), Some(UPDATE_MODE_ARG), None).map(|_| ())
+}
+
+/// 使用当前交互桌面的 Explorer 自动化对象，保留登录用户的权限和文件关联。
+fn desktop_shell_dispatch() -> windows::core::Result<IShellDispatch2> {
+    // https://devblogs.microsoft.com/oldnewthing/20131118-00/?p=2643
+    let shell_windows: IShellWindows =
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }?;
+    let mut desktop_handle = 0;
+    let desktop = unsafe {
+        shell_windows.FindWindowSW(
+            &VARIANT::from(CSIDL_DESKTOP as i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut desktop_handle,
+            SWFO_NEEDDISPATCH,
+        )
+    }?;
+    let services: IServiceProvider = desktop.cast()?;
+    let browser: IShellBrowser = unsafe { services.QueryService(&SID_STopLevelBrowser) }?;
+    let view = unsafe { browser.QueryActiveShellView() }?;
+    let window = unsafe { view.GetWindow() }?;
+    let mut pid = 0;
+    let mut shell_pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid));
+    }
+    if pid == 0 || pid != shell_pid {
+        return Err(windows::core::Error::new(E_FAIL, "无法确认交互桌面的 Windows Shell"));
+    }
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }?;
+    let _process_guard = unsafe { OwnedHandle::from_raw_handle(process.0) };
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }?;
+    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token.0) };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    }?;
+    if elevation.TokenIsElevated != 0 {
+        return Err(windows::core::Error::new(
+            E_ACCESSDENIED,
+            "Windows 桌面 Shell 正以管理员权限运行",
+        ));
+    }
+    let background: IDispatch = unsafe { view.GetItemObject(SVGIO_BACKGROUND) }?;
+    let folder: IShellFolderViewDual = background.cast()?;
+    let shell = unsafe { folder.Application() }?;
+    shell.cast()
+}
+
+fn shell_open(program: &OsStr, arguments: Option<&str>, working_directory: Option<&str>) -> io::Result<i32> {
+    let mut file: Vec<u16> = program.encode_wide().collect();
+    if file.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "打开目标含有空字符"));
+    }
+    let _com = ComApartment::enter().ok_or_else(|| io::Error::other("无法初始化 Windows Shell"))?;
+    if crate::elevation::try_is_elevated()? {
+        let shell = desktop_shell_dispatch().map_err(io::Error::other)?;
+        unsafe {
+            shell.ShellExecute(
+                &BSTR::from_wide(&file),
+                &VARIANT::from(arguments.unwrap_or_default()),
+                &VARIANT::from(working_directory.unwrap_or_default()),
+                &VARIANT::from("open"),
+                &VARIANT::from(SW_SHOWNORMAL.0),
+            )
+        }
+        .map_err(io::Error::other)?;
+        // Explorer 未返回进程句柄。沿用应用窗口识别路径。
+        return Ok(0);
+    }
+
+    file.push(0);
+    let parameters = arguments.map(to_wide);
+    let directory = working_directory.map(to_wide);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: parameters
+            .as_ref()
+            .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr())),
+        lpDirectory: directory
+            .as_ref()
+            .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr())),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(io::Error::other)?;
+
+    let process = info.hProcess;
+    if process.is_invalid() {
+        return Ok(0);
+    }
+    let pid = unsafe { GetProcessId(process) } as i32;
+    // 进程立刻退出（UWP 交给 explorer）就拿不到 pid。
+    let alive = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
+    let _ = unsafe { CloseHandle(process) };
+    Ok(if alive { pid } else { 0 })
 }
 
 impl AppSystem for WinSystem {
@@ -1319,35 +1453,9 @@ impl AppSystem for WinSystem {
         arguments: Option<&str>,
         working_directory: Option<&str>,
     ) -> Option<i32> {
-        let _com = ComApartment::enter()?;
-        let file = to_wide(program);
-        let parameters = arguments.map(to_wide);
-        let directory = working_directory.map(to_wide);
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            lpVerb: w!("open"),
-            lpFile: PCWSTR(file.as_ptr()),
-            lpParameters: parameters
-                .as_ref()
-                .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr())),
-            lpDirectory: directory
-                .as_ref()
-                .map_or(PCWSTR::null(), |value| PCWSTR(value.as_ptr())),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        unsafe { ShellExecuteExW(&mut info) }.ok()?;
-
-        let process = info.hProcess;
-        if process.is_invalid() {
-            return Some(0);
-        }
-        let pid = unsafe { GetProcessId(process) } as i32;
-        // 进程立刻退出（UWP 交给 explorer）就拿不到 pid。
-        let alive = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
-        let _ = unsafe { CloseHandle(process) };
-        Some(if alive { pid } else { 0 })
+        shell_open(OsStr::new(program), arguments, working_directory)
+            .inspect_err(|error| crate::warn(&format!("Windows Shell 启动失败：{error}")))
+            .ok()
     }
 
     fn post_close(&self, handle: u64) -> bool {
@@ -1634,6 +1742,21 @@ impl AppSystem for WinSystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_directory_rejects_relative_paths_and_files() {
+        let error = open_directory(Path::new("relative")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = open_directory(&std::env::current_exe().unwrap()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with ordinary-privilege Explorer"]
+    fn desktop_automation_resolves_the_interactive_shell() {
+        let _com = ComApartment::enter().expect("initialize COM for the interactive desktop");
+        let _shell = desktop_shell_dispatch().expect("resolve ordinary Explorer automation");
+    }
     fn app(app_id: &str, name: &str) -> AppInfo {
         AppInfo {
             app_id: app_id.into(),

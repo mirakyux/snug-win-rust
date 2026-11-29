@@ -10,6 +10,9 @@ description = "SnugWin 的托盘程序与手机屏界面（Rust 版）"
 name = "snug"
 path = "src/main.rs"
 
+[features]
+bundled-driver = []
+
 [dependencies]
 eframe = { version = "0.32.3", default-features = false, features = ["accesskit", "glow", "wayland", "web_screen_reader", "x11"] }
 snug-core = { path = "../snug-core" }

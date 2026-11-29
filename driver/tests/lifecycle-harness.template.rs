@@ -8,6 +8,7 @@
 )]
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     mem::{self, size_of, MaybeUninit},
     ptr::NonNull,
     sync::{
@@ -86,13 +87,44 @@ impl<T> Sender<T> {
         Ok(())
     }
 }
-struct MonitorContext;
+#[derive(Clone, Copy)]
+struct MonitorIdentity(u32);
+impl MonitorIdentity {
+    fn new(connector: u32) -> Self {
+        Self(connector)
+    }
+}
+impl fmt::Display for MonitorIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "connector={}", self.0)
+    }
+}
+struct OptionalIdentity(Option<MonitorIdentity>);
+impl fmt::Display for OptionalIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(identity) => fmt::Display::fmt(identity, f),
+            None => f.write_str("connector=unavailable"),
+        }
+    }
+}
+mod diagnostics {
+    pub fn record(_event: &str, _details: std::fmt::Arguments<'_>) {}
+}
+struct MonitorContext {
+    diagnostic_identity: Option<MonitorIdentity>,
+}
 impl MonitorContext {
     fn object_attributes() -> WDF_OBJECT_ATTRIBUTES {
         0
     }
     fn new(_: *mut u8) -> Self {
-        Self
+        Self {
+            diagnostic_identity: None,
+        }
+    }
+    unsafe fn diagnostic_identity(_: WDFOBJECT) -> Option<MonitorIdentity> {
+        None
     }
     unsafe fn init(self, _: WDFOBJECT) -> Result<(), ContextError> {
         if INIT_FAIL.load(Ordering::SeqCst) {
@@ -116,7 +148,12 @@ impl GUID {
 }
 mod wdf_umdf_sys {
     #[repr(C)]
-    pub struct _GUID(pub [u8; 16]);
+    pub struct _GUID {
+        pub Data1: u32,
+        pub Data2: u16,
+        pub Data3: u16,
+        pub Data4: [u8; 8],
+    }
 }
 enum DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY {
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
@@ -152,7 +189,15 @@ impl Default for IDARG_OUT_MONITORCREATE {
     }
 }
 #[derive(Default)]
-struct IDARG_OUT_MONITORARRIVAL;
+struct LUID {
+    LowPart: u32,
+    HighPart: i32,
+}
+#[derive(Default)]
+struct IDARG_OUT_MONITORARRIVAL {
+    OsAdapterLuid: LUID,
+    OsTargetId: u32,
+}
 unsafe fn IddCxMonitorCreate(
     _: *mut u8,
     input: &IDARG_IN_MONITORCREATE,

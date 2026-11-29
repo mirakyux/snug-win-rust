@@ -1,5 +1,6 @@
 //! Explicit, owner-scoped real-driver smoke test. Never starts the application.
 use serde_json::{Value, json};
+use snug_win::ccd_plan::{CcdModeDescriptor, CcdSnapshot, CcdTargetKind};
 use snug_win::display::{DisplayApi, MonitorSnapshot, WinDisplay};
 use snug_win::vdd::{DEFAULT_PIPE_NAME, RemoveDisposition};
 use snug_win::{VddClient, VddError, VddMode, VddMonitor, VddProtocol};
@@ -8,11 +9,14 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type TestResult<T> = Result<T, String>;
 const SCHEMA: &str = "snug-owner-hardware-smoke-v1";
 const SETTLE: Duration = Duration::from_secs(15);
+const MODE_HOLD: Duration = Duration::from_secs(5);
+static EVENT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -51,8 +55,36 @@ fn write_new(path: &Path, value: &Value) -> TestResult<()> {
     .map_err(|e| e.to_string())
 }
 
-fn event(dir: &Path, phase: &str, detail: Value) -> TestResult<()> {
-    let value = json!({"timeMs": now_ms(), "phase": phase, "detail": detail});
+fn ccd_evidence(
+    result: &Result<CcdSnapshot, u32>,
+    start_ms: u128,
+    end_ms: u128,
+    elapsed_us: u128,
+) -> Value {
+    json!({"schema": "snug-ccd-read-v1", "query": "QDC_ONLY_ACTIVE_PATHS",
+        "startTimeMs": start_ms, "endTimeMs": end_ms, "elapsedMicros": elapsed_us,
+        "win32Error": result.as_ref().err(), "snapshot": result.as_ref().ok(),
+        "fingerprint": result.as_ref().ok().map(|s| s.fingerprint().iter().map(|b| format!("{b:02x}")).collect::<String>())})
+}
+
+fn capture_ccd() -> (Result<CcdSnapshot, u32>, Value) {
+    let start_ms = now_ms();
+    let start = Instant::now();
+    let result = WinDisplay::new().query_ccd_snapshot_result();
+    let evidence = ccd_evidence(&result, start_ms, now_ms(), start.elapsed().as_micros());
+    (result, evidence)
+}
+
+fn record_event(
+    dir: &Path,
+    phase: &str,
+    detail: Value,
+    ccd: &Value,
+    observation: Value,
+) -> TestResult<()> {
+    let value = json!({"timeMs": now_ms(), "processId": std::process::id(),
+        "eventSequence": EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        "phase": phase, "detail": detail, "ccd": ccd, "observation": observation});
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -63,6 +95,38 @@ fn event(dir: &Path, phase: &str, detail: Value) -> TestResult<()> {
         .map_err(|e| e.to_string())?;
     println!("{value}");
     Ok(())
+}
+
+fn event(dir: &Path, phase: &str, detail: Value) -> TestResult<()> {
+    let (_, evidence) = capture_ccd();
+    record_event(dir, phase, detail, &evidence, Value::Null)
+}
+
+struct Observation {
+    topology: Value,
+    ccd: Result<CcdSnapshot, u32>,
+    ccd_evidence: Value,
+    driver_state_read_at_ms: u128,
+    desktop_captured_at_ms: u128,
+}
+
+fn observation_event(dir: &Path, phase: &str, current: &Observation) -> TestResult<()> {
+    // Log and decide from the SAME CCD capture. Times and raw records are evidence,
+    // never fields in the normalized topology persisted in the recovery journal.
+    record_event(
+        dir,
+        phase,
+        current.topology.clone(),
+        &current.ccd_evidence,
+        json!({"driverStateReadAtMs": current.driver_state_read_at_ms,
+            "desktopCapturedAtMs": current.desktop_captured_at_ms}),
+    )
+}
+
+fn observed_event(client: &mut VddClient, dir: &Path, phase: &str) -> TestResult<Observation> {
+    let current = snapshot(client)?;
+    observation_event(dir, phase, &current)?;
+    Ok(current)
 }
 
 fn monitor_value(m: &MonitorSnapshot) -> Value {
@@ -84,15 +148,60 @@ fn normalized(mut items: Vec<Value>) -> Vec<Value> {
     items
 }
 
-fn snapshot(client: &mut VddClient) -> TestResult<Value> {
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn mode_reference_value(snapshot: &CcdSnapshot, index: Option<usize>) -> Value {
+    let Some(index) = index else {
+        return json!({"status": "sentinel"});
+    };
+    let Some(record) = snapshot.modes.get(index) else {
+        return json!({"status": "out-of-range", "index": index});
+    };
+    // Bind every mode byte, including fields outside the decoded descriptor, but
+    // keep raw bytes and enumeration-dependent valid indices out of the baseline.
+    let fingerprint = CcdSnapshot {
+        paths: vec![],
+        modes: vec![record.clone()],
+    }
+    .fingerprint();
+    json!({"status": "record", "descriptor": record.descriptor,
+        "recordFingerprint": hex(&fingerprint)})
+}
+
+fn normalized_ccd(result: &Result<CcdSnapshot, u32>) -> Value {
+    let Ok(snapshot) = result else {
+        return json!({"available": false});
+    };
+    let paths = normalized(snapshot.paths.iter().map(|path| {
+        json!({"source": path.source,
+            "target": {"adapter": path.target.adapter, "targetId": path.target.target_id,
+                "devicePath": path.target.device_path, "deviceInfoStatus": path.target.device_info_status,
+                "virtualId": path.target.virtual_display_id,
+                "kind": match path.target.kind { CcdTargetKind::Virtual => "virtual",
+                    CcdTargetKind::Physical => "physical", CcdTargetKind::Unknown => "unknown" }},
+            "sourceMode": mode_reference_value(snapshot, path.source_mode_index),
+            "targetMode": mode_reference_value(snapshot, path.target_mode_index),
+            "rotation": path.rotation, "scaling": path.scaling, "flags": path.flags,
+            "sourceStatusFlags": path.source_status_flags, "targetStatusFlags": path.target_status_flags,
+            "targetAvailable": path.target_available})
+    }).collect());
+    json!({"available": true, "paths": paths})
+}
+
+fn snapshot(client: &mut VddClient) -> TestResult<Observation> {
     let state = client
         .state()
         .map_err(|e| e.to_string())?
         .ok_or("a replying V2 driver is required")?;
+    let driver_state_read_at_ms = now_ms();
     if client.protocol() != Some(VddProtocol::V2) {
         return Err("driver protocol is not V2".into());
     }
+    let (ccd, ccd_evidence) = capture_ccd();
     let desktop = WinDisplay::new().active_monitors();
+    let desktop_captured_at_ms = now_ms();
     if desktop.is_empty() || desktop.iter().filter(|m| m.is_primary).count() != 1 {
         return Err(
             "desktop enumeration is empty or has no unique primary; refusing writes".into(),
@@ -110,10 +219,60 @@ fn snapshot(client: &mut VddClient) -> TestResult<Value> {
     {
         return Err("duplicate virtual IDs in desktop enumeration".into());
     }
-    Ok(
-        json!({"driver": normalized(state.iter().map(|m| json!(m)).collect()),
-        "desktop": normalized(desktop.iter().map(monitor_value).collect())}),
-    )
+    Ok(Observation {
+        topology: json!({"driver": normalized(state.iter().map(|m| json!(m)).collect()),
+            "desktop": normalized(desktop.iter().map(monitor_value).collect()), "ccd": normalized_ccd(&ccd)}),
+        ccd,
+        ccd_evidence,
+        driver_state_read_at_ms,
+        desktop_captured_at_ms,
+    })
+}
+
+fn ccd_paths(snapshot: &Value) -> TestResult<&Vec<Value>> {
+    let ccd = snapshot
+        .get("ccd")
+        .ok_or("missing normalized CCD topology")?;
+    if ccd["available"] != true {
+        return Err("complete CCD topology snapshot is unavailable".into());
+    }
+    ccd["paths"]
+        .as_array()
+        .ok_or_else(|| "CCD topology snapshot is missing paths".into())
+}
+
+fn unowned_ccd_paths(snapshot: &Value, id: u32) -> TestResult<Vec<Value>> {
+    Ok(normalized(
+        ccd_paths(snapshot)?
+            .iter()
+            .filter(|path| path["target"]["virtualId"].as_u64() != Some(u64::from(id)))
+            .cloned()
+            .collect(),
+    ))
+}
+
+fn ccd_path_absent(snapshot: &Value, id: u32) -> TestResult<bool> {
+    Ok(ccd_paths(snapshot)?
+        .iter()
+        .all(|path| path["target"]["virtualId"].as_u64() != Some(u64::from(id))))
+}
+
+fn same_topology(left: &Value, right: &Value) -> bool {
+    // Compare only topology, never acquisition times or the raw evidence envelope.
+    let (Ok(left_paths), Ok(right_paths)) = (ccd_paths(left), ccd_paths(right)) else {
+        return false;
+    };
+    let (Ok(left_driver), Ok(right_driver), Ok(left_desktop), Ok(right_desktop)) = (
+        items(left, "driver"),
+        items(right, "driver"),
+        items(left, "desktop"),
+        items(right, "desktop"),
+    ) else {
+        return false;
+    };
+    normalized(left_driver.clone()) == normalized(right_driver.clone())
+        && normalized(left_desktop.clone()) == normalized(right_desktop.clone())
+        && normalized(left_paths.clone()) == normalized(right_paths.clone())
 }
 
 fn items<'a>(value: &'a Value, key: &str) -> TestResult<&'a Vec<Value>> {
@@ -137,6 +296,9 @@ fn untouched(baseline: &Value, current: &Value, id: u32) -> TestResult<()> {
                 "an existing or unexpected {key} screen changed; see snapshots"
             ));
         }
+    }
+    if unowned_ccd_paths(baseline, id)? != unowned_ccd_paths(current, id)? {
+        return Err("an existing or unexpected CCD path or mode changed; see snapshots".into());
     }
     Ok(())
 }
@@ -322,10 +484,17 @@ fn release_observation(
     if normalized(desktop_rest) != baseline_desktop {
         return Err("an original or unbound desktop screen changed during release".into());
     }
-    // Compare COMPLETE snapshots: a null-ID bound ghost remains pending even
-    // after driver State is empty. Only two separated exact originals can pass.
+    if !ccd_path_absent(baseline, id)? {
+        return Err("release ID was already present in the original CCD snapshot".into());
+    }
+    if unowned_ccd_paths(baseline, id)? != unowned_ccd_paths(current, id)? {
+        return Err("an original or unexpected CCD path or mode changed during release".into());
+    }
+    // A bound GDI ghost remains pending. CCD must also be available and free of
+    // the owned path; an extra null-ID CCD ghost is rejected by preservation.
     let exact = normalized(driver.clone()) == baseline_driver
-        && normalized(items(current, "desktop")?.clone()) == baseline_desktop;
+        && normalized(items(current, "desktop")?.clone()) == baseline_desktop
+        && ccd_path_absent(current, id)?;
     *consecutive = if exact {
         consecutive.saturating_add(1)
     } else {
@@ -353,23 +522,21 @@ fn wait_for_release(
     let deadline = Instant::now() + SETTLE;
     let mut consecutive = 0;
     loop {
-        let current = snapshot(client)?;
-        event(
-            dir,
-            "released-and-original-screens-preserved",
-            current.clone(),
-        )?;
-        if release_observation(baseline, &current, id, identity, &mut consecutive)? {
+        let current = observed_event(client, dir, "released-and-original-screens-preserved")?;
+        if release_observation(baseline, &current.topology, id, identity, &mut consecutive)? {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err("release: desktop did not converge to exact originals in 15s".into());
+            return Err(
+                "release: desktop and CCD did not converge to exact originals in 15s".into(),
+            );
         }
         std::thread::sleep(Duration::from_millis(500));
     }
 }
 
 fn vacant_id(baseline: &Value) -> TestResult<u32> {
+    let paths = ccd_paths(baseline)?;
     // Leave the application's usual IDs 0..3 alone, even when they appear vacant.
     (4..16)
         .rev()
@@ -379,9 +546,12 @@ fn vacant_id(baseline: &Value) -> TestResult<u32> {
                 .all(|(key, field)| {
                     baseline[*key].as_array().is_some_and(|list| {
                         list.iter()
-                            .all(|m| m[*field].as_u64() != Some(u64::from(id)))
+                            .all(|monitor| monitor[*field].as_u64() != Some(u64::from(id)))
                     })
                 })
+                && paths
+                    .iter()
+                    .all(|path| path["target"]["virtualId"].as_u64() != Some(u64::from(id)))
         })
         .ok_or_else(|| "no vacant test ID in 4..15; no command sent".into())
 }
@@ -542,7 +712,7 @@ fn exercise_legacy_bypasses(
     accepted: &VddMonitor,
     changed: &VddMonitor,
 ) -> TestResult<()> {
-    let expected = snapshot(client)?;
+    let expected = observed_event(client, dir, "legacy-bypass-baseline")?;
     for (phase, command) in legacy_cases(id, accepted, changed) {
         client
             .verify_owner(id, Some(owner))
@@ -550,7 +720,7 @@ fn exercise_legacy_bypasses(
         event(dir, &format!("{phase}-planned"), command.clone())?;
         let replies = legacy_exchange(&command)?;
         event(dir, &format!("{phase}-wire-replies"), json!(replies))?;
-        verify_legacy_reply(&command, &replies, items(&expected, "driver")?)?;
+        verify_legacy_reply(&command, &replies, items(&expected.topology, "driver")?)?;
         client
             .verify_owner(id, Some(owner))
             .map_err(|e| e.to_string())?;
@@ -581,9 +751,11 @@ fn settled(current: &Value, id: u32, expected: Option<&VddMonitor>) -> TestResul
         .filter(|m| m["virtualId"].as_u64() == Some(u64::from(id)))
         .collect();
     let Some(expected) = expected else {
-        return Ok(driver.is_empty() && desktop.is_empty());
+        return Ok(driver.is_empty() && desktop.is_empty() && ccd_path_absent(current, id)?);
     };
-    let mode = &expected.modes[0];
+    let Some(mode) = expected.modes.first() else {
+        return Ok(false);
+    };
     Ok(driver.len() == 1
         && driver[0] == &json!(expected)
         && desktop.len() == 1
@@ -592,6 +764,51 @@ fn settled(current: &Value, id: u32, expected: Option<&VddMonitor>) -> TestResul
         && desktop[0]["refreshHz"]
             .as_f64()
             .is_some_and(|hz| (hz - 60.0).abs() < 0.5))
+}
+
+// A target timing alone cannot prove that Windows resized its desktop source.
+// All identities and indices below come from the same read-only CCD query.
+fn ccd_settled(snapshot: Option<&CcdSnapshot>, id: u32, expected: Option<&VddMonitor>) -> bool {
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let paths: Vec<_> = snapshot
+        .paths
+        .iter()
+        .filter(|p| p.target.virtual_display_id == Some(id))
+        .collect();
+    let Some(expected) = expected else {
+        return paths.is_empty();
+    };
+    let [path] = paths.as_slice() else {
+        return false;
+    };
+    let Some(mode) = expected.modes.first() else {
+        return false;
+    };
+    if path.flags & 1 == 0
+        || !path.target_available
+        || path.rotation != 1
+        || path.target.kind != CcdTargetKind::Virtual
+        || path.target.device_path.is_empty()
+    {
+        return false;
+    }
+    let source_matches = path
+        .source_mode_index
+        .and_then(|i| snapshot.modes.get(i))
+        .is_some_and(|record| {
+            matches!(record.descriptor, CcdModeDescriptor::Source { source, width, height }
+            if source == path.source && width == mode.width && height == mode.height)
+        });
+    let target_matches = path.target_mode_index.and_then(|i| snapshot.modes.get(i)).is_some_and(|record| {
+        matches!(record.descriptor, CcdModeDescriptor::Target { adapter, target_id, active_width, active_height,
+            vertical_refresh_numerator, vertical_refresh_denominator, .. }
+            if adapter == path.target.adapter && target_id == path.target.target_id
+                && active_width == mode.width && active_height == mode.height && vertical_refresh_denominator != 0
+                && (f64::from(vertical_refresh_numerator) / f64::from(vertical_refresh_denominator) - 60.0).abs() < 0.5)
+    });
+    source_matches && target_matches
 }
 
 fn wait_for(
@@ -605,10 +822,22 @@ fn wait_for(
     let deadline = Instant::now() + SETTLE;
     let mut consecutive = 0;
     loop {
-        let current = snapshot(client)?;
-        event(dir, phase, current.clone())?;
-        untouched(baseline, &current, id)?;
-        consecutive = if settled(&current, id, expected)? {
+        let current = match snapshot(client) {
+            Ok(current) => current,
+            Err(error) => {
+                event(
+                    dir,
+                    &format!("{phase}-snapshot-failed"),
+                    json!({"error": &error}),
+                )?;
+                return Err(error);
+            }
+        };
+        observation_event(dir, phase, &current)?;
+        untouched(baseline, &current.topology, id)?;
+        consecutive = if settled(&current.topology, id, expected)?
+            && ccd_settled(current.ccd.as_ref().ok(), id, expected)
+        {
             consecutive + 1
         } else {
             0
@@ -618,7 +847,9 @@ fn wait_for(
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(format!("{phase}: desktop did not converge in 15s"));
+            return Err(format!(
+                "{phase}: desktop and CCD source/target did not converge in 15s"
+            ));
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -631,6 +862,7 @@ fn exercise(
     id: u32,
     owner: &str,
     wrong: &str,
+    portrait_landscape: bool,
 ) -> TestResult<()> {
     // A buggy RemoveAll must never endanger an original unowned virtual screen.
     // Physical CCD outputs are still included in every untouched comparison.
@@ -647,17 +879,20 @@ fn exercise(
     // SnugCheck confirms an accepted monitor, not an empty reservation.
     is_not_found(client.verify_owner(id, Some(owner)))?;
     event(dir, "reserved", json!({"id": id}))?;
-    let reserved = snapshot(client)?;
-    event(dir, "reservation-no-topology-change", reserved.clone())?;
-    if reserved != *baseline {
+    let reserved = observed_event(client, dir, "reservation-no-topology-change")?;
+    if !same_topology(&reserved.topology, baseline) {
         return Err("reservation changed topology".into());
     }
 
-    let first = spec(id, 1280, 720);
+    // Default Smoke already exercises portrait -> landscape. The optional flag
+    // adds the stricter sampled five-second landscape hold below.
+    let first = spec(id, 1080, 1920);
     event(dir, "create-planned", json!(first))?;
     client
         .create_owned(std::slice::from_ref(&first), owner)
         .map_err(|e| e.to_string())?;
+    let created = observed_event(client, dir, "create-returned")?;
+    untouched(baseline, &created.topology, id)?;
     client
         .verify_owner(id, Some(owner))
         .map_err(|e| e.to_string())?;
@@ -670,7 +905,7 @@ fn exercise(
         "created-mode-converged",
     )?;
 
-    let second = spec(id, 1600, 900);
+    let second = spec(id, 1920, 1080);
     exercise_legacy_bypasses(client, dir, baseline, id, owner, &first, &second)?;
     is_not_found(client.verify_owner(id, Some(wrong)))?;
     event(dir, "wrong-owner-check-rejected", json!({"id": id}))?;
@@ -711,6 +946,8 @@ fn exercise(
     client
         .replace_owned(std::slice::from_ref(&second), owner)
         .map_err(|e| e.to_string())?;
+    let replaced = observed_event(client, dir, "replace-returned")?;
+    untouched(baseline, &replaced.topology, id)?;
     wait_for(
         client,
         dir,
@@ -722,6 +959,47 @@ fn exercise(
     client
         .verify_owner(id, Some(owner))
         .map_err(|e| e.to_string())?;
+    if portrait_landscape {
+        event(
+            dir,
+            "mode-hold-planned",
+            json!({"id": id, "seconds": MODE_HOLD.as_secs()}),
+        )?;
+        let start = Instant::now();
+        loop {
+            if let Err(error) = client.verify_owner(id, Some(owner)) {
+                event(
+                    dir,
+                    "mode-hold-owner-failed",
+                    json!({"error": error.to_string()}),
+                )?;
+                return Err(error.to_string());
+            }
+            let current = match snapshot(client) {
+                Ok(current) => current,
+                Err(error) => {
+                    event(dir, "mode-hold-snapshot-failed", json!({"error": &error}))?;
+                    return Err(error);
+                }
+            };
+            observation_event(dir, "mode-hold", &current)?;
+            untouched(baseline, &current.topology, id)?;
+            if !settled(&current.topology, id, Some(&second))?
+                || !ccd_settled(current.ccd.as_ref().ok(), id, Some(&second))
+            {
+                return Err("landscape desktop/CCD changed during the 5s hold".into());
+            }
+            if start.elapsed() >= MODE_HOLD {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        event(
+            dir,
+            "mode-hold-passed",
+            json!({"id": id, "elapsedMs": start.elapsed().as_millis()}),
+        )?;
+    }
     Ok(())
 }
 
@@ -750,14 +1028,19 @@ fn cleanup(client: &mut VddClient, dir: &Path, journal: &Value) -> TestResult<()
         } else {
             None
         };
-        let before = snapshot(client)?;
+        let before = observed_event(client, dir, "cleanup-before-release")?;
         let owner_confirmed = match client.verify_owner(id, Some(owner)) {
             Ok(()) => true,
             Err(VddError::Io(error)) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error.to_string()),
         };
-        let identity =
-            bind_release_identity(baseline, &before, id, owner_confirmed, saved.as_ref())?;
+        let identity = bind_release_identity(
+            baseline,
+            &before.topology,
+            id,
+            owner_confirmed,
+            saved.as_ref(),
+        )?;
         if saved.is_none()
             && let Some(identity) = &identity
         {
@@ -800,11 +1083,19 @@ fn cleanup(client: &mut VddClient, dir: &Path, journal: &Value) -> TestResult<()
     wait_for_release(client, dir, baseline, id, identity.as_ref())
 }
 
+fn portrait_landscape_profile(mode: &str, args: &[String]) -> TestResult<bool> {
+    match (mode, args.len(), args.get(5).map(String::as_str)) {
+        ("cleanup", 3, None) | ("preflight", 4, None) | ("smoke", 5, None) => Ok(false),
+        ("smoke", 6, Some("--portrait-landscape")) => Ok(true),
+        _ => Err("unexpected arguments; --portrait-landscape is Smoke-only; use --help".into()),
+    }
+}
+
 fn run() -> TestResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
         println!(
-            "preflight RUN_DIR OWNER | smoke RUN_DIR OWNER WRONG_OWNER | cleanup RUN_DIR\nUse run-driver-hardware-acceptance.ps1. Smoke changes one vacant owner-scoped screen."
+            "preflight RUN_DIR OWNER | smoke RUN_DIR OWNER WRONG_OWNER [--portrait-landscape] | cleanup RUN_DIR\nUse run-driver-hardware-acceptance.ps1. Smoke changes one vacant owner-scoped screen from 1080x1920 to 1920x1080. --portrait-landscape additionally requires a sampled five-second landscape hold."
         );
         return Ok(());
     }
@@ -815,6 +1106,7 @@ fn run() -> TestResult<()> {
     if !matches!(mode, "preflight" | "smoke" | "cleanup") {
         return Err("unknown mode".into());
     }
+    let portrait_landscape = portrait_landscape_profile(mode, &args)?;
     if !snug_win::is_elevated() {
         return Err(
             "an already elevated terminal is required; this tool never elevates or starts a broker"
@@ -847,11 +1139,12 @@ fn run() -> TestResult<()> {
         .get(3)
         .filter(|value| valid_owner(value))
         .ok_or("OWNER must be 32 hex characters")?;
-    let baseline = snapshot(&mut client)?;
+    event(&dir, "read-only-preflight-begin", json!({"mode": mode}))?;
+    let baseline = observed_event(&mut client, &dir, "read-only-preflight-baseline")?.topology;
     let id = vacant_id(&baseline)?;
     is_not_found(client.verify_owner(id, Some(owner)))?;
-    let after = snapshot(&mut client)?;
-    if baseline != after {
+    let after = observed_event(&mut client, &dir, "read-only-preflight-observed")?;
+    if !same_topology(&baseline, &after.topology) {
         return Err("read-only preflight observed changing topology".into());
     }
     event(
@@ -872,10 +1165,20 @@ fn run() -> TestResult<()> {
         .filter(|value| valid_owner(value) && *value != owner)
         .ok_or("WRONG_OWNER must be a different 32 hex token")?;
     let journal = json!({"schema": SCHEMA, "owner": owner, "id": id,
-        "wrongOwner": wrong, "createdMs": now_ms(), "baseline": baseline});
+        "wrongOwner": wrong, "createdMs": now_ms(), "baseline": baseline,
+        "portraitLandscape": portrait_landscape, "modeSequence": "portrait-to-landscape",
+        "modeHoldSeconds": if portrait_landscape { MODE_HOLD.as_secs() } else { 0 }});
     // The recovery token and baseline are flushed before the first reservation.
     write_new(&dir.join("owner-journal.json"), &journal)?;
-    let tested = exercise(&mut client, &dir, &baseline, id, owner, wrong);
+    let tested = exercise(
+        &mut client,
+        &dir,
+        &baseline,
+        id,
+        owner,
+        wrong,
+        portrait_landscape,
+    );
     // Release is owner-scoped and idempotent, even after an unknown Create result.
     let cleaned = cleanup(&mut client, &dir, &journal);
     let passed = tested.is_ok() && cleaned.is_ok();
@@ -884,7 +1187,10 @@ fn run() -> TestResult<()> {
         &json!({"schema": SCHEMA, "mode": mode,
         "passed": passed, "id": id, "exerciseError": tested.as_ref().err(),
         "cleanupError": cleaned.as_ref().err(), "cleanupPassed": cleaned.is_ok(),
-        "noNativeDisplayWrites": true, "applicationStarted": false}),
+        "noNativeDisplayWrites": true, "applicationStarted": false,
+        "portraitLandscape": portrait_landscape, "modeSequence": "portrait-to-landscape",
+        "ccdSourceAndTargetRequired": true, "sampledHoldRequired": portrait_landscape,
+        "modeHoldSeconds": if portrait_landscape { MODE_HOLD.as_secs() } else { 0 }}),
     )?;
     event(&dir, "smoke-finished", json!({"passed": passed}))?;
     tested.and(cleaned)
@@ -900,6 +1206,127 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snug_win::ccd_plan::{CcdModeRecord, CcdPathRecord, CcdSourceIdentity, CcdTargetIdentity};
+    use snug_win::display::AdapterLuid;
+
+    fn converged_ccd() -> CcdSnapshot {
+        let adapter = AdapterLuid::new(20, 2);
+        let source = CcdSourceIdentity {
+            adapter,
+            source_id: 3,
+        };
+        CcdSnapshot {
+            paths: vec![CcdPathRecord {
+                raw: vec![1],
+                source,
+                target: CcdTargetIdentity {
+                    adapter,
+                    target_id: 7,
+                    device_path: r"\?DISPLAY#VIRTUAL-15".into(),
+                    device_info_status: Some(0),
+                    virtual_display_id: Some(15),
+                    kind: CcdTargetKind::Virtual,
+                },
+                source_mode_index: Some(0),
+                target_mode_index: Some(1),
+                rotation: 1,
+                scaling: 1,
+                flags: 1,
+                source_status_flags: 0,
+                target_status_flags: 0,
+                target_available: true,
+            }],
+            modes: vec![
+                CcdModeRecord {
+                    raw: vec![2],
+                    descriptor: CcdModeDescriptor::Source {
+                        source,
+                        width: 1920,
+                        height: 1080,
+                    },
+                },
+                CcdModeRecord {
+                    raw: vec![3],
+                    descriptor: CcdModeDescriptor::Target {
+                        adapter,
+                        target_id: 7,
+                        active_width: 1920,
+                        active_height: 1080,
+                        total_width: 2200,
+                        total_height: 1125,
+                        vertical_refresh_numerator: 60,
+                        vertical_refresh_denominator: 1,
+                    },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn ccd_evidence_preserves_native_errors_and_never_invents_a_snapshot() {
+        let evidence = ccd_evidence(&Err(31), 100, 102, 1700);
+        assert_eq!(evidence["win32Error"], 31);
+        assert!(evidence["snapshot"].is_null());
+        assert!(evidence["fingerprint"].is_null());
+        assert_eq!(evidence["elapsedMicros"], 1700);
+        let success = ccd_evidence(&Ok(converged_ccd()), 100, 102, 1700);
+        assert!(success["win32Error"].is_null());
+        assert_eq!(success["snapshot"]["paths"][0]["target"]["target_id"], 7);
+        assert!(
+            success["fingerprint"]
+                .as_str()
+                .is_some_and(|f| !f.is_empty())
+        );
+    }
+
+    #[test]
+    fn landscape_requires_real_ccd_source_target_and_unambiguous_active_path() {
+        let baseline = converged_ccd();
+        let expected = spec(15, 1920, 1080);
+        assert!(ccd_settled(Some(&baseline), 15, Some(&expected)));
+        assert!(!ccd_settled(None, 15, Some(&expected)));
+        for case in 0..12 {
+            let mut broken = baseline.clone();
+            match case {
+                0 => {
+                    broken.modes[0].descriptor = CcdModeDescriptor::Source {
+                        source: broken.paths[0].source,
+                        width: 1080,
+                        height: 1920,
+                    }
+                }
+                1 => broken.paths[0].rotation = 2,
+                2 => broken.paths[0].target_available = false,
+                3 => broken.paths[0].flags = 0,
+                4 => broken.paths[0].source_mode_index = Some(100),
+                5 => broken.paths.push(broken.paths[0].clone()),
+                6 => broken.paths[0].target.kind = CcdTargetKind::Unknown,
+                7 => broken.paths[0].target.target_id += 1,
+                8 => broken.paths[0].source.source_id += 1,
+                9 => broken.paths[0].target_mode_index = None,
+                10 => {
+                    if let CcdModeDescriptor::Target {
+                        vertical_refresh_denominator,
+                        ..
+                    } = &mut broken.modes[1].descriptor
+                    {
+                        *vertical_refresh_denominator = 0;
+                    }
+                }
+                _ => {
+                    if let CcdModeDescriptor::Target { active_width, .. } =
+                        &mut broken.modes[1].descriptor
+                    {
+                        *active_width = 1080;
+                    }
+                }
+            }
+            assert!(
+                !ccd_settled(Some(&broken), 15, Some(&expected)),
+                "case {case}"
+            );
+        }
+    }
     #[test]
     #[ignore = "explicit read-only real-driver State probe"]
     fn read_only_raw_state_probe() {
@@ -952,18 +1379,19 @@ mod tests {
     }
     fn baseline() -> Value {
         json!({"driver": [{"id": 0, "mode": "original"}],
-            "desktop": [{"virtualId": null, "deviceName": "physical", "dpi": 100}]})
+            "desktop": [{"virtualId": null, "deviceName": "physical", "dpi": 100}],
+            "ccd": {"available": true, "paths": []}})
     }
     #[test]
     fn test_ids_leave_application_connectors_alone() {
         assert_eq!(vacant_id(&baseline()).unwrap(), 15);
-        let occupied = json!({"driver": (4..16).map(|id| json!({"id": id})).collect::<Vec<_>>(), "desktop": []});
+        let occupied = json!({"driver": (4..16).map(|id| json!({"id": id})).collect::<Vec<_>>(), "desktop": [], "ccd": {"available": true, "paths": []}});
         assert!(vacant_id(&occupied).is_err());
     }
     #[test]
     fn selection_considers_desktop_even_if_driver_has_no_id() {
         assert_eq!(
-            vacant_id(&json!({"driver": [], "desktop": [{"virtualId": 15}]})).unwrap(),
+            vacant_id(&json!({"driver": [], "desktop": [{"virtualId": 15}], "ccd": {"available": true, "paths": []}})).unwrap(),
             14
         );
     }
@@ -996,10 +1424,126 @@ mod tests {
     }
     #[test]
     fn enumeration_order_does_not_change_comparison() {
-        let initial = json!({"driver": [{"id": 0}, {"id": 1}], "desktop": []});
-        let current = json!({"driver": [{"id": 1}, {"id": 0}], "desktop": []});
+        let initial = json!({"driver": [{"id": 0}, {"id": 1}], "desktop": [], "ccd": {"available": true, "paths": []}});
+        let current = json!({"driver": [{"id": 1}, {"id": 0}], "desktop": [], "ccd": {"available": true, "paths": []}});
         assert!(untouched(&initial, &current, 15).is_ok());
     }
+    #[test]
+    fn normalized_ccd_omits_raw_evidence_and_survives_mode_reindexing() {
+        let initial = converged_ccd();
+        let normalized = normalized_ccd(&Ok(initial.clone()));
+        let mut reordered = initial.clone();
+        reordered.modes.swap(0, 1);
+        reordered.paths[0].source_mode_index = Some(1);
+        reordered.paths[0].target_mode_index = Some(0);
+        reordered.paths[0].raw.push(42);
+        assert_eq!(normalized, normalized_ccd(&Ok(reordered.clone())));
+        assert_ne!(initial.fingerprint(), reordered.fingerprint());
+        assert!(!normalized.to_string().contains("raw"));
+        assert!(!normalized.to_string().contains("TimeMs"));
+        assert!(normalized["paths"][0]["sourceMode"]["recordFingerprint"].is_string());
+    }
+
+    #[test]
+    fn nonowned_ccd_mode_bytes_and_path_metadata_are_preserved() {
+        let mut original = converged_ccd();
+        original.paths[0].target.virtual_display_id = None;
+        original.paths[0].target.kind = CcdTargetKind::Physical;
+        let mut baseline = baseline();
+        baseline["ccd"] = normalized_ccd(&Ok(original.clone()));
+        for case in 0..6 {
+            let mut changed = original.clone();
+            match case {
+                0 => changed.modes[0].raw.push(42),
+                1 => changed.modes[1].raw.push(42),
+                2 => changed.paths[0].rotation += 1,
+                3 => changed.paths[0].scaling += 1,
+                4 => changed.paths[0].target_status_flags ^= 1,
+                _ => changed.paths[0].target.device_info_status = Some(5),
+            }
+            let mut current = baseline.clone();
+            current["ccd"] = normalized_ccd(&Ok(changed));
+            assert!(untouched(&baseline, &current, 15).is_err(), "case {case}");
+        }
+    }
+
+    #[test]
+    fn ccd_only_occupied_ids_are_excluded_and_unavailable_ccd_refuses_selection() {
+        let mut initial = baseline();
+        initial["ccd"] = normalized_ccd(&Ok(converged_ccd()));
+        assert_eq!(vacant_id(&initial).unwrap(), 14);
+        initial["ccd"] = normalized_ccd(&Err(5));
+        assert!(vacant_id(&initial).is_err());
+        initial.as_object_mut().unwrap().remove("ccd");
+        assert!(vacant_id(&initial).is_err());
+    }
+
+    #[test]
+    fn preflight_and_reservation_compare_topology_without_capture_times() {
+        let first = baseline();
+        let mut second = first.clone();
+        second["observation"] = json!({"driverStateReadAtMs": 200, "desktopCapturedAtMs": 201});
+        second["ccdEvidence"] = json!({"startTimeMs": 202, "endTimeMs": 203});
+        assert!(same_topology(&first, &second));
+        second["ccd"]["paths"] = normalized_ccd(&Ok(converged_ccd()))["paths"].clone();
+        assert!(!same_topology(&first, &second));
+        second = first.clone();
+        second["ccd"]["available"] = json!(false);
+        assert!(!same_topology(&first, &second));
+    }
+
+    #[test]
+    fn portrait_landscape_flag_is_smoke_only() {
+        let args = |parts: &[&str]| {
+            parts
+                .iter()
+                .map(|part| (*part).to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !portrait_landscape_profile(
+                "smoke",
+                &args(&["tool", "smoke", "dir", "owner", "wrong"])
+            )
+            .unwrap()
+        );
+        assert!(
+            portrait_landscape_profile(
+                "smoke",
+                &args(&[
+                    "tool",
+                    "smoke",
+                    "dir",
+                    "owner",
+                    "wrong",
+                    "--portrait-landscape"
+                ])
+            )
+            .unwrap()
+        );
+        assert!(
+            portrait_landscape_profile(
+                "preflight",
+                &args(&["tool", "preflight", "dir", "owner", "--portrait-landscape"])
+            )
+            .is_err()
+        );
+        assert!(
+            portrait_landscape_profile(
+                "cleanup",
+                &args(&["tool", "cleanup", "dir", "--portrait-landscape"])
+            )
+            .is_err()
+        );
+        assert!(
+            portrait_landscape_profile(
+                "smoke",
+                &args(&["tool", "smoke", "dir", "owner", "wrong", "--unknown"])
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn wrong_owner_must_be_an_explicit_trusted_rejection() {
         assert!(is_not_found(Err(VddError::Io(io::Error::from(io::ErrorKind::NotFound)))).is_ok());
@@ -1025,7 +1569,8 @@ mod tests {
     fn release_originals() -> Value {
         json!({"driver": [], "desktop": [{"virtualId": null, "stableId": 100,
             "deviceName": "physical", "adapterLow": 1, "adapterHigh": 0,
-            "sourceId": 0, "width": 2560, "height": 1440, "dpiPercent": 100}]})
+            "sourceId": 0, "width": 2560, "height": 1440, "dpiPercent": 100}],
+            "ccd": {"available": true, "paths": []}})
     }
     fn release_live() -> Value {
         let mut current = release_originals();
@@ -1047,6 +1592,41 @@ mod tests {
             .unwrap()
             .unwrap()
     }
+    #[test]
+    fn release_requires_ccd_absence_and_rejects_extra_null_id_ccd_ghost() {
+        let initial = release_originals();
+        let mut pending = initial.clone();
+        pending["ccd"] = normalized_ccd(&Ok(converged_ccd()));
+        let mut consecutive = 1;
+        assert!(!release_observation(&initial, &pending, 15, None, &mut consecutive).unwrap());
+        assert_eq!(consecutive, 0);
+        assert!(!release_observation(&initial, &initial, 15, None, &mut consecutive).unwrap());
+        assert!(release_observation(&initial, &initial, 15, None, &mut consecutive).unwrap());
+        pending["ccd"]["paths"][0]["target"]["virtualId"] = Value::Null;
+        assert!(release_observation(&initial, &pending, 15, None, &mut consecutive).is_err());
+    }
+
+    #[test]
+    fn release_requires_complete_ccd_and_unchanged_original_modes() {
+        let mut original_ccd = converged_ccd();
+        original_ccd.paths[0].target.virtual_display_id = None;
+        original_ccd.paths[0].target.kind = CcdTargetKind::Physical;
+        let mut initial = release_originals();
+        initial["ccd"] = normalized_ccd(&Ok(original_ccd));
+        for replacement in [
+            Value::Null,
+            json!({"available": false}),
+            json!({"available": true}),
+        ] {
+            let mut current = initial.clone();
+            current["ccd"] = replacement;
+            assert!(release_observation(&initial, &current, 15, None, &mut 0).is_err());
+        }
+        let mut current = initial.clone();
+        current["ccd"]["paths"][0]["targetMode"]["recordFingerprint"] = json!("changed");
+        assert!(release_observation(&initial, &current, 15, None, &mut 0).is_err());
+    }
+
     #[test]
     fn release_null_id_ghost_must_disappear_then_two_exact_frames() {
         let identity = bound_release();
@@ -1213,7 +1793,8 @@ mod tests {
     }
     #[test]
     fn release_reservation_only_and_normal_release_require_two_exact_frames() {
-        let reservation = json!({"driver": [], "desktop": release_originals()["desktop"]});
+        let reservation = json!({"driver": [], "desktop": release_originals()["desktop"],
+            "ccd": {"available": true, "paths": []}});
         let identity =
             bind_release_identity(&release_originals(), &reservation, 15, true, None).unwrap();
         assert!(identity.is_none());

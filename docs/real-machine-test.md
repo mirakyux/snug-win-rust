@@ -24,8 +24,7 @@ pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe
 
 ## 阶段 A：安全启动（不碰显示配置）
 
-目的：确认托盘、设置窗、单实例、日志、窗口搬运代码在真实环境不炸。
-**这一步不会建虚拟屏**，因为配置里 `phone_screen` 先关掉。
+使用桌面预览和独立数据目录检查托盘、设置窗、单实例与日志。预览跳过启动时的驱动准备。
 
 ```powershell
 # 1. 独立数据目录，配一份 phone_screen=false 的初始配置
@@ -33,16 +32,16 @@ $testData = "$env:USERPROFILE\snug-rs-test"
 New-Item -ItemType Directory -Force "$testData\logs" | Out-Null
 '{"phoneScreen":false}' | Set-Content "$testData\config.json" -Encoding utf8
 
-# 2. 从普通权限终端启动（manifest 为 asInvoker）
+# 2. 从普通权限终端启动隔离预览
 $env:SNUGWIN_HOME = $testData
-.\target\release\snug.exe
+.\target\release\snug.exe --preview-desktop-settings
 ```
 
 要看到的：
 
 - 托盘出现 `snugwin-idle.ico`，提示文字 `SnugWin - 手机屏：关`
 - 双击托盘打开设置，能切换「屏幕」「交互」「通用」三页
-- 在「通用 → 驱动与日志」能看到已安装的驱动版本和管道访问状态
+- 在「通用 → 驱动与日志」能看到虚拟显示组件的状态与修复入口，并可展开日志
 - `$testData\logs\snug-YYYYMMDD.log` 里有启动行、数据目录行、托盘就绪行
 - 关闭设置窗、托盘"退出 SnugWin（先还原窗口）"能干净退出，托盘图标消失
 
@@ -50,12 +49,9 @@ $env:SNUGWIN_HOME = $testData
 
 ## 阶段 B：真接管手机屏（会建虚拟屏，动显示配置）
 
-前提：C# 正式版已经退出（托盘右键退出），否则两边会抢同一个驱动管道。
-GUI 保持普通权限；驱动管道拒绝普通权限访问时，首次真实建屏会请求受限 VDD 代理的 UAC。
-取消授权或代理连接失败时，程序等待用户操作。到「通用 → 驱动与日志」点击「重试驱动连接」。
+先从托盘退出 C# 正式版，再在管理员 PowerShell 中运行以下命令。隔离实例继承终端权限。驱动恢复可用后，可在「通用 → 驱动与日志」点「重试连接」。从资源管理器手动启动与 UAC 的验收使用默认数据目录，并按 [验收单](acceptance.md) 执行。
 
 ```powershell
-Stop-Process -Name SnugWin.App -ErrorAction SilentlyContinue
 $env:SNUGWIN_HOME = "$env:USERPROFILE\snug-rs-test"
 # 把 phone_screen 改回 true，或直接在设置窗里开"手机屏"
 .\target\release\snug.exe
@@ -104,54 +100,29 @@ UI 线程阻塞等 desk 线程撤屏，而 desk 线程正在做窗口快照（`E
 `probe_window` 直接跳过本进程的窗口。**以后再加"枚举窗口顺便读标题"的代码，不要回头用
 `GetWindowTextW` / `GetWindowTextLengthW`。**
 
-### 启动方式：脚本明确使用 CreateProcess
+### 冒烟测试使用隔离数据目录
 
-旧版 `requireAdministrator` 清单下，通过 ShellExecute 启动曾出现安全警告或等待提权的现象。
-当前 GUI 已改为 `asInvoker`；`scripts/smoke-test.ps1` 使用
-`ProcessStartInfo(UseShellExecute=$false)` 明确继承普通权限。手工测试可在普通权限
-PowerShell 里直接执行 `.\target\release\snug.exe`。
+应用清单使用 `asInvoker`。从资源管理器手动打开时，程序入口先请求管理员权限。`scripts/smoke-test.ps1` 设置 `SNUGWIN_HOME`，并使用 `ProcessStartInfo(UseShellExecute=$false)` 让隔离实例继承测试脚本的权限。
 
-## 开机自启（计划任务）怎么验
+## 登录自启验收
 
-```powershell
-# 1. 注册/核对：设置里的开关调的就是这一段（StartupService → schtasks /Create /XML）
-schtasks /Query /TN SnugWinAutoStart /XML |
-    Select-String '<Command>|<Arguments>|<WorkingDirectory>|RunLevel'
-#    期望：Command=当前 exe、Arguments=--minimized、WorkingDirectory=exe 目录、RunLevel=LeastPrivilege
-
-# 2. 立刻跑一次（等价于"登录时触发"）
-schtasks /Run /TN SnugWinAutoStart
-
-# 3. 日志里应当有两行
-#    [Info] 启动形态：开机自启（--minimized，不闪窗、不抢焦点）
-#    [Info] 虚拟屏驱动管道：就绪
-```
-
-历史实测（2026-11-19，旧版权限策略）：**任务调度器直启这个 exe 是好用的**，登录触发 / 最高权限 /
-工作目录都对，起来后正常常驻、正常写日志。带 `--minimized` 时窗口创建在屏幕外
-（实测 `-32768,-32768`），不带时创建在 `76,76`（自启时会闪一下，这就是这个参数的意义）。
-此记录不代表当前最低权限任务已完成登录实测；当前版本还需按上面步骤重新验收。
-
-> 以前这里写过"从任务启动会秒退、连日志都不写"，那是**误判**，别再照着查。
-> 真正容易看错的是单实例：同一个数据目录下已有实例时，任务拉起的进程会按单实例锁
-> 正常退出（日志 `已有实例在运行，本次退出`），看起来就像"没起来"。
-
-## 驱动自动安装怎么验
+用当前 Windows 管理员账户手动打开 Snug 并批准 UAC。在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。先从托盘退出 Snug，再在管理员 PowerShell 中核对任务并试运行。
 
 ```powershell
-# 卸掉本机的官方 0.3.1（本机装的就是它）
-Start-Process msiexec.exe -Wait -ArgumentList '/x "{605D17E8-32FF-4B09-9247-122A1AACFAAD}" /passive /norestart'
-[IO.File]::Exists('\\.\pipe\virtualdisplaydriver')   # 应当 False
-
-# 冷启动程序，日志应当依次出现：
-#   驱动：检测到虚拟显示器驱动未就绪，自动安装（…\driver\Install-SnugDriver.ps1）
-#   驱动：[OK] SHA256 & 证书指纹校验通过 (5DFA…)
-#   驱动：[2/3] 安装 virtual-display-driver-0.3.1-x86_64.msi...
-#   驱动：命名管道已就绪，可以建手机屏了
-#   desk: 手机屏 #0 已就绪（540 宽）
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$task = "SnugWinAutoStart-$sid"
+schtasks /Query /TN $task /XML |
+    Select-String '<UserId>|<LogonType>|<RunLevel>|<Delay>|<Command>|<Arguments>|<WorkingDirectory>'
+schtasks /Run /TN $task
 ```
 
-真机耗时：脚本 2.6 秒装完，冷启动到手机屏就绪约 6 秒。
+核对任务以当前账户的交互式令牌运行，权限为 `HighestAvailable`，登录延迟为 `PT20S`。任务执行 `%WINDIR%\System32\SnugWinAutoStart-<SID>\snug.exe --minimized`，工作目录为副本目录。试运行后，在任务管理器的「详细信息」页确认 Snug 已提升。若日志出现 `已有实例在运行，本次退出`，先退出旧实例再试。
+
+注销并重新登录同一账户，验证登录触发和 20 秒延迟。核对 Snug 在托盘常驻、进程已提升，并记录登录时是否出现 UAC 请求。历史运行记录使用旧任务配置。
+
+## 驱动自动安装与升级验收
+
+使用内嵌驱动的 Snug EXE。在无驱动的测试环境中手动打开 Snug 并批准 UAC，观察启动日志中的驱动安装结果。另在保留旧版驱动且管道已就绪的测试环境中重复执行，确认启动后自动升级。通过设备属性核对绑定版本与内嵌版本，再验证实际建屏。驱动已经是更高版本时，确认启动后版本保持原样。 [真机驱动测试](../scripts/tests/driver-hardware-acceptance.md)
 
 **四个坑（都已在代码里修掉；改脚本或改调用方式前先读一遍）：**
 

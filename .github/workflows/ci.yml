@@ -28,8 +28,11 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Fetch virtual display driver
-        run: pwsh -File scripts/fetch-driver.ps1
+      - name: Test driver package validation
+        run: pwsh -File scripts/tests/driver-package-consistency.tests.ps1
+
+      - name: Test driver extraction on Windows PowerShell
+        run: pwsh -File scripts/tests/test-driver-install-archive.ps1
 
       - name: Test debug profile
         shell: pwsh
@@ -46,5 +49,5 @@ jobs:
           __COMPAT_LAYER: RunAsInvoker
         run: cargo test --workspace --release --locked
 
-      - name: Build release
+      - name: Build app (without installer payload)
         run: cargo build --release -p snug-app --locked

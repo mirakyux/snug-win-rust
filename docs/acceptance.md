@@ -8,8 +8,8 @@ v1.0.5 的验收重点为原版界面融合、搜索控件和预览选屏隔离�
 ## 0. 先跑静态门禁（不用启动程序）
 
 ```powershell
-pwsh -File scripts\fetch-driver.ps1
-cargo build --release -p snug-app --offline --target-dir target\release-check
+pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
+cargo build --release -p snug-app --offline --features bundled-driver --target-dir target\release-check
 pwsh -File scripts\build-release.ps1 -Exe target\release-check\release\snug.exe -ReleasesRepo mirakyux/snug-win-rust
 pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe -ReleasesRepo mirakyux/snug-win-rust
 ```
@@ -21,10 +21,10 @@ pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe -Rel
 
 ## 1. UU 开屏不误报，断开后撤屏
 
-先从普通权限启动新 EXE，确认设置显示「普通用户」。驱动管道需要提升权限时，确认 Snug 在启动阶段请求代理授权。授权后连入远控，确认建屏直接使用已准备好的连接。取消授权后连入远控，确认建屏反馈权限问题，再在「通用 → 驱动与日志」点「重试连接」重新授权。驱动安装走固定管理员入口。自动更新在普通权限下执行，受保护目录需手动替换。
-默认数据目录启动时会后台迁移旧的最高权限自启任务；由旧任务启动的本次进程仍是高权限，退出后重新普通启动。旧任务拒绝普通用户修改时，可显式管理员重启一次完成迁移。设置 `SNUGWIN_HOME` 的隔离测试实例不会修改全局自启任务。
-
-在拥有管理员权限的登录账户中，以普通权限运行 Snug。在「桌面设置 → 通用 → 偏好」勾选「登录后后台启动」。驱动首次需要授权时，完成一次 UAC 确认。重新登录 Windows，确认 Snug 以普通权限启动并连接驱动，期间无 UAC 提示。升级测试使用已有登录自启、尚未授权驱动的配置。确认后台启动不弹 UAC，手动打开 Snug 可补齐首次授权。取消勾选后重新登录，确认 Snug 不再自启。手动打开 Snug 时仍可使用已经授权的驱动。
+1. 在 Windows 管理员账户中，从资源管理器手动打开新 EXE。取消第一次 UAC 请求，确认主界面和托盘进程均未启动。再次打开并批准，确认任务管理器「详细信息」中的「已提升」列为「是」。
+2. 在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。核对任务 `SnugWinAutoStart-<SID>` 的账户、交互式登录类型、`HighestAvailable` 权限级别、20 秒延迟及 `System32` 下的启动副本。退出 Snug，再注销并重新登录，确认 Snug 在后台以管理员权限启动、连接现有驱动且无需再次确认 UAC。关闭自启后重新登录，确认任务已移除且托盘中没有 Snug。
+3. 测试升级前已启用的同账户自启任务。若旧任务以普通权限传入 `--minimized` 启动新版，确认 Snug 进程静默退出。手动打开新版并批准 UAC，确认已启用的旧任务迁移为同账户的管理员自启任务。
+4. 从绑定版本低于内嵌版本且管道可访问的驱动开始。手动打开并批准 UAC，确认日志进入升级流程，核对正在绑定的驱动版本和设备状态，再验证远控连入与实际建屏。
 
 先将「手机屏显示」设为「连接时显示」，再检查以下步骤。
 
@@ -38,7 +38,7 @@ pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe -Rel
 | 会话中切到 UU 设置页 | 记录控制端不可读。最近控制端证据后最多 15 秒可由 SLOG 衔接。需要持续留屏时，可改选「始终显示」 |
 | 被控页面明确显示空控制表，但 SLOG 仍增长 | 空表优先，按原断开防抖进入重连窗口；不能用本地心跳继续保活或重连 |
 | 手机上照常用（开 App、铺窗） | 与之前一致 |
-| 已取消权限请求或代理断开时，点「重试连接」 | 能重新连接。仍有开屏请求且建屏已失败时，恢复建屏。建屏重试期间保持原授权状态 |
+| 驱动恢复可用后，点「重试连接」 | 能重新连接。仍有开屏请求且建屏已失败时，恢复建屏 |
 | 应用分辨率后查看 Windows 显示设置 | 实际宽高与配置一致，刷新率约为 60 Hz；目标模式未确认时显示失败，原配置可重新应用 |
 | **手机上退出远控** | 日志 `远程会话：已断开` → 约 15 秒内 `远程会话：本次会话结束，撤掉手机屏` → 显示器列表里那块虚拟屏消失 |
 | 撤屏后查看托盘 | 状态不再显示“手机屏：在线”，在线图标恢复为空闲；无需重连、点击主窗口或等待下一次实体屏拓扑变化 |
@@ -194,6 +194,8 @@ pwsh -File scripts\preflight.ps1 -Exe target\release-check\release\snug.exe -Rel
 | --- | --- |
 | 正式发布后运行同一份 EXE，在「通用 → 更新与关于」点击「检查更新」 | 显示「已是最新版本」，版本与公开 Release 标签一致 |
 | 在用户可写的隔离目录运行更低版本，使用同一更新源检查 | 显示已发布的新版本，提供应用内安装入口 |
+| 从以管理员权限运行的 Snug 安装更新 | 切换到普通权限的更新进程，在原进程退出后继续安装。更新后按正常启动流程请求管理员权限 |
+| 从登录自启的 `System32` 副本检查更新 | 「打开发布页」能在普通权限浏览器中打开下载页。退出后打开日常使用的 EXE 进行更新，手动打开更新后的 EXE，核对自启副本已同步 |
 
 ## 验收范围说明
 

@@ -3,26 +3,36 @@
 //! 用户不该为了装个驱动先去别处找文件、也不该知道 `\\\\.\\pipe\\virtualdisplaydriver`
 //! 这种东西。GUI 通过同一 EXE 的一次性管理员入口完成安装：
 //!
-//! 1. 启动时探一下命名管道（`snug_win::vdd::is_driver_pipe_available`）；
-//! 2. 没有，就在后台释放 exe 内嵌的驱动包，跑 `Install-SnugDriver.ps1 -Action Install`；
-//! 3. 安装脚本校验安装包与证书的 SHA-256，启动流程等管道可用后提前准备驱动连接。
+//! 1. 手动启动时检查 PnP 绑定版本是否达到内嵌包版本；
+//! 2. 缺少设备或版本过旧时，在后台释放内嵌包并运行安装脚本；
+//! 3. 安装脚本核对发布清单和 PnP 安装结果，随后检查驱动是否响应归属协议。
 //! 4. 子进程结束后清理临时脚本、压缩包和解压目录，exe 旁无需 `driver\`。
 //!
-//! 全程在后台线程：装驱动要几十秒（msiexec），不能卡住界面。
+//! 全程在后台线程，避免安装驱动时卡住界面。
 //! 失败了也不拦着程序启动——建屏的重试阶梯还在，设置页里也能手动再来一次。
 
+use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use snug_win::driver_health::{DriverHealth, driver_version_parts, package_driver_version};
 use snug_win::system_paths::{create_protected_directory, powershell, system_directory};
 
-/// 装完等管道就绪的上限。msiexec 装完到服务起管道通常几秒，给足余量。
+/// 装完等待驱动响应的上限。
 const PIPE_WAIT: Duration = Duration::from_secs(40);
 
-const DRIVER_ARCHIVE: &[u8] =
-    include_bytes!("../../../driver/virtual-desktop-driver-installer-x64.zip");
+#[cfg(feature = "bundled-driver")]
+const DRIVER_PAYLOAD: Option<(&[u8], &[u8])> = Some((
+    include_bytes!("../../../driver/virtual-desktop-driver-installer-x64.zip"),
+    include_bytes!("../../../driver/driver-package.json"),
+));
+#[cfg(not(feature = "bundled-driver"))]
+const DRIVER_PAYLOAD: Option<(&[u8], &[u8])> = None;
+
 const DRIVER_SCRIPT: &[u8] = include_bytes!("../../../driver/Install-SnugDriver.ps1");
 const DRIVER_ARCHIVE_NAME: &str = "virtual-desktop-driver-installer-x64.zip";
+const DRIVER_MANIFEST_NAME: &str = "driver-package.json";
 const DRIVER_SCRIPT_NAME: &str = "Install-SnugDriver.ps1";
+const DRIVER_NOT_BUNDLED: &str = "此开发构建未内嵌 Snug 驱动包，无法安装或修复驱动。";
 static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 独占的临时安装目录；只在安装期间存在，不依赖 exe 所在目录可写。
@@ -32,6 +42,9 @@ struct BundledDriver {
 
 impl BundledDriver {
     fn prepare() -> std::io::Result<Self> {
+        let (archive, manifest) = DRIVER_PAYLOAD.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, DRIVER_NOT_BUNDLED)
+        })?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(std::io::Error::other)?
@@ -40,13 +53,14 @@ impl BundledDriver {
         // 创建/删除子项。直接放在受系统 ACL 保护的 System32 下，避免父级 DELETE_CHILD 竞态。
         let directory = system_directory()?.join(format!("snug-driver-{}-{nonce}", std::process::id()));
         create_protected_directory(&directory)?;
-        Self::write_contents(directory)
+        Self::write_contents(directory, archive, manifest)
     }
 
-    fn write_contents(directory: PathBuf) -> std::io::Result<Self> {
+    fn write_contents(directory: PathBuf, archive: &[u8], manifest: &[u8]) -> std::io::Result<Self> {
         let bundle = Self { directory };
         std::fs::write(bundle.script(), DRIVER_SCRIPT)?;
-        std::fs::write(bundle.directory.join(DRIVER_ARCHIVE_NAME), DRIVER_ARCHIVE)?;
+        std::fs::write(bundle.directory.join(DRIVER_ARCHIVE_NAME), archive)?;
+        std::fs::write(bundle.directory.join(DRIVER_MANIFEST_NAME), manifest)?;
         Ok(bundle)
     }
 
@@ -85,55 +99,52 @@ fn wait_for_pipe(budget: Duration) -> bool {
     pipe_available()
 }
 
-/// 没驱动就自动装一次。返回 `true` 表示最后管道可用（本来就可用，或装成功了）。
-///
-/// 这个函数会阻塞到安装结束，调用方要放在后台线程里。
-pub fn ensure_installed() -> bool {
-    if pipe_available() {
-        return true;
-    }
-    // **驱动装着、只是管道还没起来**：登录早期最常见（用户态服务还没把管道拉出来），
-    // 开机自启正好卡在这个时间点上。这时候绝不能重装一遍驱动——msiexec 会跑一次
-    // 修复安装，慢且没有任何意义。等一小会儿，等不到就交给建屏的重试阶梯
-    // （`5/15/30` 秒），或者让用户重启一下设备。
-    if driver_installed() {
-        crate::info!("驱动：已安装，但命名管道还没就绪（登录早期常见），等一会…");
-        if wait_for_pipe(Duration::from_secs(20)) {
-            crate::info!("驱动：命名管道已就绪");
-            return true;
+fn should_install_at_launch(installed: bool, bound: Option<[u16; 4]>, bundled: [u16; 4]) -> bool {
+    !installed || bound.is_some_and(|version| version < bundled)
+}
+
+/// Manual elevated startup installs a missing or older driver before accepting its pipe.
+fn ensure_installed() -> Result<(), String> {
+    let Some((_, manifest)) = DRIVER_PAYLOAD else {
+        return if driver_installed() { Ok(()) } else { Err(DRIVER_NOT_BUNDLED.into()) };
+    };
+    let (bundled_version, bundled) =
+        package_driver_version(manifest).map_err(|error| format!("无法读取内嵌驱动清单：{error}"))?;
+    let health = DriverHealth::probe();
+    let bound = health.version.as_deref().and_then(driver_version_parts);
+    if should_install_at_launch(health.installed, bound, bundled) {
+        crate::info!("驱动：当前版本 {}，开始安装内嵌版本 {bundled_version}",
+            health.version.as_deref().unwrap_or("未安装"));
+        install_bundled().map_err(|error| error.to_string())?;
+        let installed = DriverHealth::probe().version;
+        if !installed.as_deref().and_then(driver_version_parts).is_some_and(|version| version >= bundled) {
+            return Err(format!("驱动仍绑定到 {}，未切换到内嵌版本 {bundled_version}。",
+                installed.as_deref().unwrap_or("未知版本")));
         }
-        crate::warn!(
-            "驱动：等 20 秒管道仍没起来，先不重装（驱动是装着的）。\
-             手机屏会按重试阶梯继续尝试；实在不行在设备管理器里重启一次 Cherry Virtual Display。"
-        );
-        return false;
     }
-    install_bundled()
+    Ok(())
 }
 
 /// 自动安装与设置页的显式安装共用内嵌包；等待子进程退出后才释放临时目录。
-fn install_bundled() -> bool {
+fn install_bundled() -> io::Result<()> {
+    if DRIVER_PAYLOAD.is_none() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, DRIVER_NOT_BUNDLED));
+    }
     let _install_guard = match INSTALL_LOCK.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
-            crate::info!("驱动：安装任务已在进行，跳过重复请求");
-            return false;
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Snug 驱动安装任务已在进行。",
+            ));
         }
     };
-    if !snug_win::is_elevated() {
-        return match crate::privileged::install_driver() {
-            Ok(()) => pipe_available(),
-            Err(error) => { crate::warn!("驱动：管理员安装任务失败：{error}"); false }
-        };
+    if !snug_win::elevation::try_is_elevated()? {
+        return crate::privileged::install_driver();
     }
-    let bundle = match BundledDriver::prepare() {
-        Ok(bundle) => bundle,
-        Err(error) => {
-            crate::warn!("驱动：释放内嵌安装包失败：{error}");
-            return false;
-        }
-    };
+    let bundle = BundledDriver::prepare()
+        .map_err(|error| io::Error::other(format!("无法准备内嵌驱动安装包：{error}")))?;
     let script = bundle.script();
     crate::info!("驱动：使用内嵌驱动安装包（{}）", script.display());
     let started = Instant::now();
@@ -147,13 +158,8 @@ fn install_bundled() -> bool {
          [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); \
          & '{escaped}' -Action Install; exit $LASTEXITCODE"
     );
-    let powershell = match powershell() {
-        Ok(path) => path,
-        Err(error) => {
-            crate::warn!("驱动：无法定位系统 PowerShell：{error}");
-            return false;
-        }
-    };
+    let powershell = powershell()
+        .map_err(|error| io::Error::other(format!("无法定位系统 PowerShell：{error}")))?;
     let modules = powershell.parent().expect("system PowerShell has a parent").join("Modules");
     let output = std::process::Command::new(&powershell)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
@@ -165,46 +171,59 @@ fn install_bundled() -> bool {
         .env("PSModulePath", modules)
         .current_dir(&bundle.directory)
         .creation_flags_hidden()
-        .output();
-    match output {
-        Ok(output) => {
-            let ms = started.elapsed().as_millis();
-            let text = decode_console(&output.stdout);
-            let err = decode_console(&output.stderr);
-            for line in text.lines().chain(err.lines()).filter(|line| !line.trim().is_empty()) {
-                crate::info!("驱动：{line}");
-            }
-            if !output.status.success() {
-                crate::warn!(
-                    "驱动：自动安装失败（退出码 {}，{ms} ms）",
-                    output.status.code().unwrap_or(-1)
-                );
-                return pipe_available();
-            }
-            crate::info!("驱动：安装脚本结束（{ms} ms），等命名管道就绪…");
-        }
-        Err(error) => {
-            crate::warn!("驱动：拉起安装脚本失败：{error}");
-            return false;
-        }
+        .output()
+        .map_err(|error| io::Error::other(format!("无法启动驱动安装脚本：{error}")))?;
+    let stdout = decode_console(&output.stdout);
+    let stderr = decode_console(&output.stderr);
+    for line in stdout.lines().chain(stderr.lines()).filter(|line| !line.trim().is_empty()) {
+        crate::info!("驱动：{line}");
     }
+    if !output.status.success() {
+        return Err(install_script_error(
+            output.status.code().unwrap_or(-1),
+            &stderr,
+            &stdout,
+        ));
+    }
+    let ms = started.elapsed().as_millis();
+    crate::info!("驱动：安装脚本结束（{ms} ms），等命名管道就绪…");
 
-    // 脚本自己会等 15 秒；再兜一层，覆盖"装完了但服务还没起管道"的情况。
-    let deadline = Instant::now() + PIPE_WAIT;
-    while Instant::now() < deadline {
-        if pipe_available() {
-            crate::info!("驱动：命名管道已就绪，可以建手机屏了");
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    if !wait_for_pipe(PIPE_WAIT) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("驱动安装后，控制管道未在 {} 秒内就绪。", PIPE_WAIT.as_secs()),
+        ));
     }
-    crate::warn!("驱动：装完了但命名管道还没起来（可能重启 Windows 后才生效）");
-    false
+    snug_win::VddClient::default()
+        .probe_owner_protocol()
+        .map_err(|error| io::Error::other(format!("驱动安装后归属协议检查失败：{error}")))
+}
+
+fn install_script_error(code: i32, stderr: &str, stdout: &str) -> io::Error {
+    let mut message = format!("驱动安装脚本失败（退出码 {code}）。");
+    let stderr = stderr.trim();
+    let detail = if stderr.is_empty() { stdout.trim() } else { stderr };
+    if !detail.is_empty() {
+        message.push_str("\n\n");
+        if let Some((end, _)) = detail.char_indices().nth(1200) {
+            message.push_str(&detail[..end]);
+            message.push('…');
+        } else {
+            message.push_str(detail);
+        }
+    }
+    io::Error::other(message)
 }
 
 /// Entry used only by the fixed, short-lived elevated command path.
-pub(crate) fn install_privileged() -> bool {
-    snug_win::is_elevated() && install_bundled()
+pub(crate) fn install_privileged() -> io::Result<()> {
+    if !snug_win::elevation::try_is_elevated()? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "驱动安装需要管理员权限。",
+        ));
+    }
+    install_bundled()
 }
 
 /// 解出子进程的控制台输出。
@@ -285,15 +304,6 @@ fn codepage_to_string(bytes: &[u8], code_page: u32) -> Option<String> {
 const DRIVER_NOT_READY: &str = "驱动尚未就绪。请在桌面设置中连接驱动或安装修复。";
 const LOGIN_PIPE_WAIT: Duration = Duration::from_secs(20);
 
-fn login_startup_enabled() -> bool {
-    std::env::var_os("SNUGWIN_HOME").is_none()
-        && snug_win::StartupService::for_current_exe().is_enabled()
-}
-
-fn login_broker_registered() -> Result<bool, String> {
-    snug_win::vdd_task::is_enabled().map_err(|error| format!("读取登录后的驱动授权失败：{error}"))
-}
-
 fn connect_without_installing() -> Result<snug_win::VddProtocol, String> {
     if !pipe_available() && !(driver_installed() && wait_for_pipe(LOGIN_PIPE_WAIT)) {
         return Err(DRIVER_NOT_READY.into());
@@ -301,82 +311,22 @@ fn connect_without_installing() -> Result<snug_win::VddProtocol, String> {
     snug_win::driver_health::retry_connection_without_prompt()
 }
 
-/// Prepare the driver for a future standard-permission sign-in.
-pub fn prepare_for_login() -> Result<(), String> {
-    use snug_win::driver_health::{DriverHealth, PipeAccess};
-
-    if std::env::var_os("SNUGWIN_HOME").is_some() || login_broker_registered()? {
-        return Ok(());
+pub fn prepare_at_startup(allow_install: bool) -> Result<snug_win::VddProtocol, String> {
+    if allow_install && snug_win::elevation::try_is_elevated().map_err(|error| error.to_string())? {
+        ensure_installed()?;
     }
-    let elevated = snug_win::elevation::try_is_elevated().map_err(|error| error.to_string())?;
-    if !pipe_available() {
-        if !driver_installed() {
-            if !elevated {
-                return crate::privileged::install_driver_for_login()
-                    .map_err(|error| error.to_string());
-            }
-            if !install_bundled() {
-                return Err(DRIVER_NOT_READY.into());
-            }
-        } else if !wait_for_pipe(LOGIN_PIPE_WAIT) {
-            return Err(DRIVER_NOT_READY.into());
-        }
-    }
-    match DriverHealth::probe().access {
-        PipeAccess::Direct(_) if !elevated => Ok(()),
-        // The current elevated token cannot tell us whether the next sign-in's standard
-        // token will have access. Prepare the same limited broker in that case.
-        PipeAccess::Direct(_) | PipeAccess::RequiresElevation => {
-            crate::privileged::set_unattended_driver(true).map_err(|error| error.to_string())
-        }
-        PipeAccess::Busy => Err("驱动控制管道忙，请稍后再试。".into()),
-        _ => Err(DRIVER_NOT_READY.into()),
-    }
-}
-
-pub fn prepare_at_startup(started_at_login: bool) -> Result<snug_win::VddProtocol, String> {
-    if started_at_login {
-        return connect_without_installing();
-    }
-    let elevated = snug_win::elevation::try_is_elevated().map_err(|error| error.to_string())?;
-    let login_enabled = login_startup_enabled();
-    if !elevated {
-        if login_enabled {
-            prepare_for_login()?;
-            return connect_without_installing();
-        }
-        if login_broker_registered()? {
-            return connect_without_installing();
-        }
-    }
-    if !ensure_installed() {
-        return Err(DRIVER_NOT_READY.into());
-    }
-    let connected = snug_win::driver_health::retry_connection()?;
-    if elevated && login_enabled && let Err(error) = prepare_for_login() {
-        crate::warn!("登录后的驱动准备未完成：{error}");
-    }
-    Ok(connected)
+    connect_without_installing()
 }
 
 pub fn retry_connection() -> Result<snug_win::VddProtocol, String> {
-    let elevated = snug_win::elevation::try_is_elevated().map_err(|error| error.to_string())?;
-    if !elevated && login_startup_enabled() {
-        prepare_for_login()?;
-        return snug_win::driver_health::retry_connection_without_prompt();
-    }
     snug_win::driver_health::retry_connection()
 }
 
 pub fn install_and_connect() -> Result<snug_win::VddProtocol, String> {
-    let elevated = snug_win::elevation::try_is_elevated().map_err(|error| error.to_string())?;
-    if !elevated && login_startup_enabled() && matches!(login_broker_registered(), Ok(false)) {
-        crate::privileged::install_driver_for_login().map_err(|error| error.to_string())?;
-        return snug_win::driver_health::retry_connection_without_prompt();
+    if DRIVER_PAYLOAD.is_none() {
+        return Err(DRIVER_NOT_BUNDLED.into());
     }
-    if !install_bundled() {
-        return Err("驱动安装或修复未完成。请查看运行日志。".into());
-    }
+    install_bundled().map_err(|error| error.to_string())?;
     retry_connection()
 }
 
@@ -397,6 +347,16 @@ impl HiddenWindow for std::process::Command {
 mod tests {
     use super::*;
 
+    #[test]
+    fn manual_startup_upgrades_older_bound_versions_without_downgrading() {
+        let bundled = [0, 4, 0, 13];
+        assert!(should_install_at_launch(false, None, bundled));
+        assert!(should_install_at_launch(true, Some([0, 4, 0, 1]), bundled));
+        assert!(!should_install_at_launch(true, Some(bundled), bundled));
+        assert!(!should_install_at_launch(true, Some([0, 4, 0, 14]), bundled));
+        assert!(!should_install_at_launch(true, None, bundled));
+    }
+
     fn isolated_driver_dir(label: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -406,30 +366,27 @@ mod tests {
     }
 
     #[test]
-    fn embedded_driver_matches_the_pinned_official_archive() {
-        assert_eq!(
-            snug_win::update::sha256_hex(DRIVER_ARCHIVE),
-            "B3E3A5AB9B49BD56A7E753120CDDB1D913479BC5C0DFA781C3D43392DDE2FB75"
-        );
+    fn installer_can_be_read_by_windows_powershell() {
         assert!(DRIVER_SCRIPT.starts_with(b"\xef\xbb\xbf"));
         let script = std::str::from_utf8(DRIVER_SCRIPT).unwrap();
         assert!(script.contains(DRIVER_ARCHIVE_NAME));
-        assert!(script.contains("B3E3A5AB9B49BD56A7E753120CDDB1D913479BC5C0DFA781C3D43392DDE2FB75"));
+        assert!(script.contains(DRIVER_MANIFEST_NAME));
     }
 
     #[test]
     fn standalone_driver_extracts_without_sidecar_files_and_cleans_up() {
         let directory = isolated_driver_dir("standalone");
+        let (archive, manifest) = DRIVER_PAYLOAD.unwrap_or((b"test archive", b"test manifest"));
         {
             std::fs::create_dir(&directory).unwrap();
-            let bundle = BundledDriver::write_contents(directory.clone()).unwrap();
+            let bundle = BundledDriver::write_contents(directory.clone(), archive, manifest).unwrap();
             assert_eq!(bundle.script(), directory.join(DRIVER_SCRIPT_NAME));
             assert_eq!(std::fs::read(bundle.script()).unwrap(), DRIVER_SCRIPT);
-            assert_eq!(std::fs::read(directory.join(DRIVER_ARCHIVE_NAME)).unwrap(), DRIVER_ARCHIVE);
-            // 模拟安装脚本解压的 MSI；安装进程结束后一起清理。
+            assert_eq!(std::fs::read(directory.join(DRIVER_ARCHIVE_NAME)).unwrap(), archive);
+            assert_eq!(std::fs::read(directory.join(DRIVER_MANIFEST_NAME)).unwrap(), manifest);
             let installer = directory.join("installer");
             std::fs::create_dir(&installer).unwrap();
-            std::fs::write(installer.join("test.msi"), b"temporary installer").unwrap();
+            std::fs::write(installer.join("VirtualDisplayDriver.inf"), b"test INF").unwrap();
         }
         assert!(!directory.exists(), "安装完成后不应保留驱动临时副本");
     }
@@ -455,6 +412,25 @@ mod tests {
     #[test]
     fn utf8_output_is_kept_as_is() {
         assert_eq!(decode_console("[OK] 安装成功".as_bytes()), "[OK] 安装成功");
+    }
+
+    #[test]
+    fn failed_install_reports_script_diagnostics() {
+        let stderr = "驱动存储中的文件与当前包不同：VirtualDisplayDriver.dll";
+        let stdout = "正在安装驱动";
+        let message = install_script_error(1, stderr, stdout).to_string();
+        assert!(message.contains("退出码 1"));
+        assert!(message.ends_with(stderr));
+        assert!(
+            install_script_error(1, " \n", stdout)
+                .to_string()
+                .ends_with(stdout)
+        );
+        assert!(
+            install_script_error(1, &"中".repeat(1201), "")
+                .to_string()
+                .ends_with("中…")
+        );
     }
 
     #[test]

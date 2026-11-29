@@ -97,7 +97,7 @@ if (-not $Exe) { $Exe = Join-Path $repoRoot 'target\release\snug.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'dist' }
 
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "找不到 $Exe。先构建：cmd /c 'vcvars64.bat && cargo build --release -p snug-app --offline'"
+    throw "找不到 $Exe。先运行 cargo build --release -p snug-app --features bundled-driver"
 }
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
@@ -129,10 +129,6 @@ $checksumsPath = Join-Path $outPath 'checksums.txt'
 # ---------------------------------------------------------------------------
 
 $driverDir = Join-Path $repoRoot 'driver'
-$driverZip = Join-Path $driverDir 'virtual-desktop-driver-installer-x64.zip'
-if (-not (Test-Path -LiteralPath $driverZip)) {
-    throw "缺少 driver\$([System.IO.Path]::GetFileName($driverZip))。先跑 pwsh -File scripts\fetch-driver.ps1（会核对官方 SHA-256）。"
-}
 $driverScript = Join-Path $driverDir 'Install-SnugDriver.ps1'
 if (-not (Test-Path -LiteralPath $driverScript)) {
     throw "缺少 driver\Install-SnugDriver.ps1（编译时需要内嵌完整安装脚本）。"
@@ -144,6 +140,15 @@ $scriptBytes = [System.IO.File]::ReadAllBytes($driverScript)
 $hasBom = $scriptBytes.Length -ge 3 -and $scriptBytes[0] -eq 0xEF -and $scriptBytes[1] -eq 0xBB -and $scriptBytes[2] -eq 0xBF
 if (-not $hasBom) {
     throw "driver\Install-SnugDriver.ps1 缺 UTF-8 BOM：powershell.exe 5.1 会按 ANSI 读，中文注释会让脚本解析失败。用编辑器存成「UTF-8 with BOM」再打包。"
+}
+
+$encoding = [Text.Encoding]::Latin1
+$exeBytes = $encoding.GetString([IO.File]::ReadAllBytes($exePath))
+foreach ($name in @('virtual-desktop-driver-installer-x64.zip', 'driver-package.json', 'Install-SnugDriver.ps1')) {
+    $bytes = [IO.File]::ReadAllBytes((Join-Path $driverDir $name))
+    if ($bytes.Length -eq 0 -or -not $exeBytes.Contains($encoding.GetString($bytes), [StringComparison]::Ordinal)) {
+        throw "EXE 未内嵌已校验的 driver/$name。请用 --features bundled-driver 重新构建。"
+    }
 }
 
 if ($exePath -ne $distExePath) {

@@ -20,6 +20,8 @@ macro_rules! s {
 }
 type IDDCX_MONITOR = *mut c_void;
 struct SwapChainProcessor;
+#[derive(Clone, Copy)]
+struct MonitorIdentity;
 #[derive(Debug, Copy, Clone)]
 struct HANDLE(*mut c_void);
 struct Bool(i32);
