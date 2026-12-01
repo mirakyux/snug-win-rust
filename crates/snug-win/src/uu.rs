@@ -60,6 +60,7 @@ use gpu_encoding::{EncodingActivity, sample_video_encode};
 pub struct UuSignalSet {
     /// `GameViewer.exe`（远程客户端）在跑。
     pub client_running: bool,
+    pub server_running: bool,
     /// `GameViewerServer.exe` 有可见窗候选；当前只按可见性和尺寸筛选，未验证覆盖层身份。
     pub client_visible: bool,
     /// UIA 读到的控制端表；`readable == false` 表示读不到。
@@ -98,6 +99,7 @@ impl UuSignalSet {
     pub fn empty() -> Self {
         Self {
             client_running: false,
+            server_running: false,
             client_visible: false,
             controllers: ControllerTable::unreadable(),
             capture_active: Some(false),
@@ -122,7 +124,7 @@ pub enum ControllerDiagnosis {
 }
 
 impl ControllerDiagnosis {
-    fn describe(self) -> &'static str {
+    pub fn describe(self) -> &'static str {
         match self {
             Self::NoVisibleWindow => "GameViewer 没有可见顶层窗口（在托盘时属正常）",
             Self::ComFailed => "UIA COM 初始化失败",
@@ -357,6 +359,7 @@ impl UuSensor {
             // C# 手动模式直接给"在远程"的三项信号。
             return UuSignalSet {
                 client_running: false,
+                server_running: false,
                 client_visible: true,
                 controllers: ControllerTable::from_names(["手动开启 (Phone)"]),
                 capture_active: Some(true),
@@ -421,6 +424,7 @@ impl UuSensor {
 
         UuSignalSet {
             client_running: client_pid.is_some(),
+            server_running: server_pid.is_some(),
             client_visible,
             controllers,
             capture_active,

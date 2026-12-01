@@ -70,6 +70,7 @@ pub fn wants_phone_screen(controllers: &[String]) -> bool {
 /// 控制端列表（对应 C# `ControllerTable`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControllerTable {
+    active_rows: usize,
     pub names: Vec<String>,
     /// 界面能不能读到这张表；`false` 表示"读不到"（而不是"没有控制端"）。
     pub readable: bool,
@@ -78,16 +79,24 @@ pub struct ControllerTable {
 impl ControllerTable {
     /// 读不到（C# `Unreadable`）。
     pub fn unreadable() -> Self {
-        Self { names: Vec::new(), readable: false }
+        Self { active_rows: 0, names: Vec::new(), readable: false }
     }
 
     /// 已读到“本机被控中”控制表，但没有远程控制端（C# `Unrecognized`）。
     pub fn unrecognized() -> Self {
-        Self { names: Vec::new(), readable: true }
+        Self { active_rows: 0, names: Vec::new(), readable: true }
     }
 
     pub fn from_names(names: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self { names: names.into_iter().map(Into::into).collect(), readable: true }
+        let names: Vec<String> = names.into_iter().map(Into::into).collect();
+        Self { active_rows: names.len(), names, readable: true }
+    }
+
+    pub fn single_named_controller(&self) -> Option<&str> {
+        match self.names.as_slice() {
+            [name] if self.readable && self.active_rows == 1 => Some(name),
+            _ => None,
+        }
     }
 }
 
@@ -344,6 +353,7 @@ fn same_set(left: &[String], right: &[String]) -> bool {
 
 /// 重连窗口：断开后这么久以内回来算"同一段会话"。
 pub const RECONNECT_WINDOW: f64 = 15.0;
+const UU_BACKGROUND_WINDOW: f64 = 600.0;
 
 /// 会话片段的阶段变化（对应 C# `EpisodeChange`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +376,7 @@ enum Phase {
 pub struct SessionEpisode {
     phase: Phase,
     interrupted_since: f64,
+    reconnect_window: f64,
 }
 
 impl Default for SessionEpisode {
@@ -376,11 +387,24 @@ impl Default for SessionEpisode {
 
 impl SessionEpisode {
     pub fn new() -> Self {
-        Self { phase: Phase::Idle, interrupted_since: 0.0 }
+        Self { phase: Phase::Idle, interrupted_since: 0.0, reconnect_window: RECONNECT_WINDOW }
     }
 
     pub fn is_active(&self) -> bool {
         self.phase != Phase::Idle
+    }
+
+    /// Start of the current reconnect window, if the remote has disconnected.
+    pub fn interrupted_since(&self) -> Option<f64> {
+        (self.phase == Phase::Interrupted).then_some(self.interrupted_since)
+    }
+
+    pub fn end_if_interrupted(&mut self) -> bool {
+        if self.phase != Phase::Interrupted {
+            return false;
+        }
+        self.phase = Phase::Idle;
+        true
     }
 
     /// 连上了（对应 C# `Connected`）。
@@ -404,12 +428,13 @@ impl SessionEpisode {
         }
         self.phase = Phase::Interrupted;
         self.interrupted_since = now;
+        self.reconnect_window = RECONNECT_WINDOW;
         Some(EpisodeChange::Interrupted)
     }
 
     /// 推进时间：断开超过重连窗口就结束（对应 C# `Advance`）。
     pub fn advance(&mut self, now: f64) -> Option<EpisodeChange> {
-        if self.phase != Phase::Interrupted || now - self.interrupted_since <= RECONNECT_WINDOW {
+        if self.phase != Phase::Interrupted || now - self.interrupted_since <= self.reconnect_window {
             return None;
         }
         self.phase = Phase::Idle;
@@ -420,8 +445,7 @@ impl SessionEpisode {
         if self.phase != Phase::Interrupted || now - self.interrupted_since < 0.5 {
             return false;
         }
-        self.phase = Phase::Idle;
-        true
+        self.end_if_interrupted()
     }
 
     fn begin(&mut self) -> EpisodeChange {
@@ -548,9 +572,27 @@ impl RemoteSession {
 
     /// 喂一次采样，返回这次发生的事件（对应 C# `Update`）。
     pub fn update(&mut self, signals: &UUSignals, now: f64) -> Vec<SessionTransition> {
+        self.update_with_background_wait(signals, now, false)
+    }
+
+    /// Hold an established mobile episode when the controller table temporarily disappears.
+    /// A confirmed empty table or a stopped capture keeps the normal disconnect policy.
+    pub fn update_with_background_wait(
+        &mut self,
+        signals: &UUSignals,
+        now: f64,
+        background_wait: bool,
+    ) -> Vec<SessionTransition> {
         let mut transitions = Vec::new();
+        let explicit_loss = !signals.has_remote_evidence() && (signals.controllers.readable
+            || matches!(signals.capture_evidence, UuCaptureEvidence::Stopped { .. }));
+        if !background_wait || explicit_loss {
+            // Shortening an existing hold never starts the 15 seconds over.
+            self.episode.reconnect_window = RECONNECT_WINDOW;
+        }
         if self.episode.advance(now) == Some(EpisodeChange::Ended) {
-            self.clear_episode(&mut transitions);
+            self.clear_episode();
+            transitions.push(SessionTransition::Ended);
         }
 
         match self.tracker.update(signals, now) {
@@ -574,6 +616,9 @@ impl RemoteSession {
             }
             Some(ConnectionEvent::Disconnected) => {
                 if self.episode.disconnected(now) == Some(EpisodeChange::Interrupted) {
+                    if background_wait && !explicit_loss && wants_phone_screen(&self.group) {
+                        self.episode.reconnect_window = UU_BACKGROUND_WINDOW;
+                    }
                     transitions.push(SessionTransition::Interrupted);
                 }
             }
@@ -589,7 +634,8 @@ impl RemoteSession {
             if self.capture_retirement.observe(signals.capture_evidence, eligible, now)
                 && self.episode.finish_verified_disconnect(now)
             {
-                self.clear_episode(&mut transitions);
+                self.clear_episode();
+                transitions.push(SessionTransition::Ended);
             }
         }
 
@@ -601,8 +647,15 @@ impl RemoteSession {
         self.capture_retirement.started_at = None;
     }
 
-    fn clear_episode(&mut self, transitions: &mut Vec<SessionTransition>) {
-        transitions.push(SessionTransition::Ended);
+    pub fn end_if_interrupted(&mut self) -> bool {
+        if !self.episode.end_if_interrupted() {
+            return false;
+        }
+        self.clear_episode();
+        true
+    }
+
+    fn clear_episode(&mut self) {
         self.group.clear();
         self.departed.clear();
         self.episode_began_at = None;
@@ -720,18 +773,18 @@ impl ControllerTableParser {
 
     pub fn parse_rows(rows: impl IntoIterator<Item = Vec<String>>) -> ControllerTable {
         let mut names: Vec<String> = Vec::new();
-        let mut has_unnamed_controller = false;
+        let mut active_rows = 0;
         for texts in rows {
             if !texts.iter().any(|text| text == CONTROL_MARK) {
                 continue;
             }
+            active_rows += 1;
             // 控制端名字：第一个非空、不是"远程控制"、也不是"连接时长 …"的文本。
             let Some(name) = texts.iter().find(|text| {
                 !text.trim().is_empty()
                     && *text != CONTROL_MARK
                     && !text.starts_with(DURATION_PREFIX)
             }) else {
-                has_unnamed_controller = true;
                 continue;
             };
             if !names.contains(name) {
@@ -739,8 +792,8 @@ impl ControllerTableParser {
             }
         }
         if !names.is_empty() {
-            ControllerTable::from_names(names)
-        } else if has_unnamed_controller {
+            ControllerTable { active_rows, names, readable: true }
+        } else if active_rows > 0 {
             // A marked remote row with a missing name cannot establish that everyone left.
             ControllerTable::unreadable()
         } else {
@@ -1208,6 +1261,17 @@ mod tests {
     }
 
     #[test]
+    fn matching_a_device_requires_exactly_one_named_control_row() {
+        let row = vec!["iPhone".to_owned(), CONTROL_MARK.to_owned()];
+        let unnamed = vec![CONTROL_MARK.to_owned(), "连接时长 09:00".to_owned()];
+        let one = ControllerTableParser::parse_rows([row.clone()]);
+        assert_eq!(one.single_named_controller(), Some("iPhone"));
+        for rows in [vec![row.clone(), row.clone()], vec![row, unnamed], vec![]] {
+            assert!(ControllerTableParser::parse_rows(rows).single_named_controller().is_none());
+        }
+    }
+
+    #[test]
     fn controller_table_parser_reads_nested_tables_under_the_header() {
         // 表可能挂在标题的兄弟节点的子树里。
         let tree = UuElement::other_node(vec![UuElement::other_node(vec![
@@ -1248,6 +1312,48 @@ mod tests {
         };
         assert_eq!(signals.to_string(), "overlay=是 控制端=[iPhone 17] capture=未知");
         assert!(signals.is_present());
+    }
+
+    #[test]
+    fn uu_background_wait_keeps_the_original_episode_until_its_deadline() {
+        let mut session = RemoteSession::new();
+        let quiet = absent();
+        let live = present_signals();
+        assert!(session.update_with_background_wait(&quiet, 0., true).is_empty());
+        session.update_with_background_wait(&live, 1., true);
+        assert_eq!(session.update_with_background_wait(&quiet, 3., true), [SessionTransition::Interrupted]);
+        assert!(session.update_with_background_wait(&quiet, 602., true).is_empty());
+        let mut expired = session.clone();
+        assert!(matches!(session.update_with_background_wait(&live, 603., true).as_slice(), [SessionTransition::Resumed(_)]));
+        assert_eq!(session.episode_began_at(), Some(1.));
+        assert!(matches!(expired.update_with_background_wait(&live, 603.1, true).as_slice(),
+            [SessionTransition::Ended, SessionTransition::Began(_)]));
+        assert_eq!(expired.episode_began_at(), Some(603.1));
+    }
+
+    #[test]
+    fn uu_background_wait_yields_to_positive_disconnect_and_manual_end() {
+        let mut session = RemoteSession::new();
+        session.update_with_background_wait(&present_signals(), 0., true);
+        session.update_with_background_wait(&absent(), 2., true);
+        let mut manual = session.clone();
+        let mut disabled = session.clone();
+        let mut stopped = session.clone();
+        assert!(manual.end_if_interrupted());
+        assert!(manual.update_with_background_wait(&absent(), 100., true).is_empty());
+        assert!(!manual.in_episode());
+        assert_eq!(disabled.update_with_background_wait(&absent(), 18., false), [SessionTransition::Ended]);
+        let empty = UUSignals { controllers: ControllerTable::unrecognized(), ..absent() };
+        assert!(session.update_with_background_wait(&empty, 3., true).is_empty());
+        assert_eq!(session.update_with_background_wait(&absent(), 18., true), [SessionTransition::Ended]);
+        let no_capture = UUSignals { capture_evidence: UuCaptureEvidence::Stopped { generation: 7 }, ..absent() };
+        assert_eq!(stopped.update_with_background_wait(&no_capture, 30., true), [SessionTransition::Ended]);
+
+        let mut desktop = RemoteSession::new();
+        let pc = UUSignals { controllers: ControllerTable::from_names(["Windows PC"]), ..present_signals() };
+        desktop.update_with_background_wait(&pc, 0., true);
+        desktop.update_with_background_wait(&absent(), 2., true);
+        assert_eq!(desktop.update_with_background_wait(&absent(), 18., true), [SessionTransition::Ended]);
     }
 
     #[test]

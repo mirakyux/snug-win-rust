@@ -3,6 +3,8 @@
 //! 对应 C# 版 `SnugWin.App.PhoneHomeWindow`：顶部搜索、运行中/全部两页、
 //! 底部指示条（返回资源库 / 相机键）。当前阶段是骨架 + 真实数据接口占位。
 
+mod secondary;
+
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -151,7 +153,7 @@ fn automatic_capture_trigger(
         PhoneScreenPhase::Off | PhoneScreenPhase::Ready => *already_captured = false,
         PhoneScreenPhase::Failed if !*already_captured => {
             let trigger = match state.screen_failure? {
-                PhoneScreenErrorKind::CreateFailed => CaptureTrigger::BuildFailed,
+                PhoneScreenErrorKind::CreateFailed | PhoneScreenErrorKind::PhysicalDisplayLost => CaptureTrigger::BuildFailed,
                 PhoneScreenErrorKind::NeverOnline => CaptureTrigger::NeverOnline,
             };
             *already_captured = true;
@@ -411,6 +413,7 @@ pub struct PhoneHomeApp {
     pub controller: Controller,
     /// Hidden-window repaint worker; joined during app shutdown.
     ui_heartbeat: UiHeartbeat,
+    secondary: std::collections::HashMap<String, secondary::SecondaryPane>,
     library_ui: MobileLibraryUi,
     computer_library: ComputerLibrary,
     /// 手机屏的逻辑宽度（点），用于把界面元素按屏宽等比放大。
@@ -445,6 +448,7 @@ pub struct PhoneHomeApp {
     pub shots: crate::shots::Shots,
     /// "选后复制"的气泡（选区结束才弹）。
     pub bubble: crate::bubble::CopyBubble,
+    copy_target: Option<snug_core::windows::WindowKey>,
     /// 界面窗口当前是不是被挪到屏幕外待命（避免反复 SetWindowPos）。
     pub last_offscreen: Option<bool>,
     /// 收尾是否已经做过（`on_exit` 与 `Drop` 都会调，必须幂等）。
@@ -461,9 +465,7 @@ pub struct PhoneHomeApp {
     pub palette: crate::theme::Palette,
     /// 当前界面正在显示哪块屏（`None` = 主触控屏）。
     ///
-    /// 多屏时界面顶部有切换：一块屏一个 desk，状态/铺窗/指示条都跟着这块屏走。
-    /// **与 C# 的差别**：C# 是"一块屏一个 `PhoneHomeWindow`"，我们只有一块窗口，
-    /// 所以同一时刻只画一块屏。理由见 `docs/multi-screen.md`。
+    /// 选中的屏幕使用主视口，同时显示时其余已启用屏幕各有独立视口。
     pub active_screen: Option<String>,
     /// 用户按下了重入 pill 上的「×」（C# `_reentryPillHidden`）：这次会话里不再弹。
     pub reentry_pill_hidden: bool,
@@ -613,6 +615,7 @@ impl PhoneHomeApp {
             protected_login_copy,
             controller,
             ui_heartbeat,
+            secondary: Default::default(),
             library_ui: MobileLibraryUi::default(),
             computer_library: ComputerLibrary::default(),
             settings,
@@ -633,6 +636,7 @@ impl PhoneHomeApp {
             library: Library::new(),
             shots: crate::shots::Shots::new(std::sync::Arc::new(|| {})),
             bubble: crate::bubble::CopyBubble::new(),
+            copy_target: None,
             finished: false,
             last_offscreen: None,
             preview: None,
@@ -1054,7 +1058,7 @@ impl PhoneHomeApp {
         // 而指示条状态下窗口只有 1080×56，把它塞进去只会剩一条灰边（真机反馈）。
         let showing_bar =
             state.placed.is_some() && !state.list_visible && !self.settings.is_open()
-                && self.mobile_sheet.is_none()
+                && !self.shots.is_open() && self.mobile_sheet.is_none()
                 && state.screen_phase == PhoneScreenPhase::Ready;
         // 手机屏起来了就把预览让掉：我们只有一个窗口，C# 那边预览窗和手机屏窗是两个。
         if ready && self.preview.is_some() {
@@ -1439,7 +1443,7 @@ impl PhoneHomeApp {
                 .display_id
                 .and_then(|id| self.display_layout.phone_scale_percent(id)),
             can_reenter: self.controller.can_reenter(),
-            status_summary: Self::phase_text(state.screen_phase).to_string(),
+            status_summary: self.screen_status_summary(state.screen_phase),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             self_contained: true,
         };
@@ -1765,6 +1769,17 @@ impl PhoneHomeApp {
             PhoneScreenPhase::Failed => "手机屏：失败",
         }
     }
+
+    fn screen_status_summary(&self, phase: PhoneScreenPhase) -> String {
+        let status = Self::phase_text(phase);
+        if self.controller.reconnect_ticket().is_some() {
+            format!("{status} · 等待远控重连")
+        } else if phase == PhoneScreenPhase::Ready && self.controller.crossdesk_new_screen() {
+            format!("{status} · 若 CrossDesk 未列出新屏，请在所有远控断开后重启被控端，再重新选屏")
+        } else {
+            status.to_string()
+        }
+    }
 }
 
 impl eframe::App for PhoneHomeApp {
@@ -1846,30 +1861,40 @@ impl eframe::App for PhoneHomeApp {
         // 缩放、摆窗和触控共享本帧的显示器快照，避免每帧重复全量枚举。
         let state = self.state();
         let phone_id = if state.screen_phase == PhoneScreenPhase::Ready { state.display_id } else { None };
-        let phone_layout = self.display_layout.refresh(self.desktop_settings.is_open(), phone_id);
+        let secondary = self.secondary_screens();
+        let mut ids: Vec<_> = phone_id.into_iter().chain(secondary.iter().filter_map(|(_, state)| state.display_id)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.display_layout.refresh(self.desktop_settings.is_open(), &ids);
+        let phone_layout = phone_id.and_then(|id| self.display_layout.phone_bounds(id));
         let computer_screen = (phone_id.is_some() || self.preview.is_some()) && self.selected_computer_screen();
         if !computer_screen {
             self.computer_library.expanded = false;
         }
 
         // 选区结束 → 在选区上方弹"复制"气泡（C# `ShowCopySelectionBubble`）。
+        let selection_target = |at| {
+            std::iter::once(&state).chain(secondary.iter().map(|(_, state)| state)).find_map(|state| {
+                let layout = state.display_id.and_then(|id| self.display_layout.phone_bounds(id))?;
+                if state.screen_phase == PhoneScreenPhase::Ready && !state.list_visible && layout.0.contains(at) {
+                    state.placed.as_ref().map(|placed| placed.window.key)
+                } else {
+                    None
+                }
+            })
+        };
         for event in self.controller.take_selection_events() {
             match event {
-                TouchEvent::SelectionCompleted(at) => {
-                    let state = self.state();
-                    if self.config.copy_after_selection
-                        && !state.list_visible
-                        && state.screen_phase == PhoneScreenPhase::Ready
-                    {
-                        crate::info!("手势：选区结束，弹复制气泡");
-                        self.bubble.show_at(at);
-                    }
+                TouchEvent::SelectionCompleted(at) if self.config.copy_after_selection => {
+                    self.copy_target = selection_target(at);
+                    if self.copy_target.is_some() { self.bubble.show_at(at); } else { self.bubble.hide(); }
                 }
-                TouchEvent::SelectionDismissed => self.bubble.hide(),
+                _ => { self.copy_target = None; self.bubble.hide(); }
             }
         }
         if let Some(at) = self.bubble.poll(ctx, self.applied_root_zoom) {
-            let copied = self.controller.copy_selection_at(at);
+            let copied = self.copy_target.take().filter(|&key| selection_target(at) == Some(key))
+                .is_some_and(|key| self.controller.copy_selection_at(at, key));
             crate::info!(
                 "复制气泡：{}",
                 if copied { "已发送复制快捷键" } else { "未能复制（前台窗口不符或注入被挡）" }
@@ -1899,6 +1924,9 @@ impl eframe::App for PhoneHomeApp {
                     self.controller.reenter();
                     ctx.request_repaint();
                 }
+                TrayCommand::EndInterruptedRemote(ticket) => {
+                    self.controller.end_interrupted_remote(ticket);
+                }
                 TrayCommand::SetPhoneScreenMode(mode) => {
                     let before = self.config.clone();
                     self.config.set_phone_screen_mode(mode);
@@ -1914,13 +1942,15 @@ impl eframe::App for PhoneHomeApp {
         }
         {
             let state = self.state();
-            let summary = Self::phase_text(state.screen_phase).to_string();
+            let summary = self.screen_status_summary(state.screen_phase);
             let ready = state.screen_phase == PhoneScreenPhase::Ready;
             let reenter = self.controller.can_reenter();
+            let reconnect = self.controller.reconnect_ticket();
             if let Some(tray) = &mut self.tray {
                 tray.set_status(&summary, ready);
                 tray.set_phone_screen_mode(self.config.phone_screen_mode());
                 tray.set_reenter_available(reenter);
+                tray.set_reconnect_ticket(reconnect);
             }
         }
         // 托盘事件来自另一个消息窗口，egui 没有输入就不会重绘；靠这个定时器
@@ -1929,13 +1959,14 @@ impl eframe::App for PhoneHomeApp {
 
         // 界面窗口跟着手机屏走（对应 C# 里 PhoneHomeWindow 一直待在虚拟屏上）。
         self.sync_window(ctx, phone_layout, computer_screen);
-        self.controller.sync_touch(
-            &self.config,
-            self.active_screen.as_deref(),
-            phone_layout.filter(|_| !computer_screen).map(|(full, _)| full),
-            self.last_phone_rect,
-            self.bubble.screen_bounds(ctx.pixels_per_point() as f64),
-        );
+        let mut touch = self.show_secondary_screens(ctx, &secondary);
+        if !computer_screen
+            && let (Some((full, _)), Some(panel)) = (phone_layout, self.last_phone_rect)
+            && let Some(region) = crate::controller::TouchPane::for_display(&state, full, panel)
+        {
+            touch.push(region);
+        }
+        self.controller.sync_touch(&self.config, &touch, self.bubble.screen_bounds(ctx.pixels_per_point() as f64));
 
         // 截图覆盖层：过期检查 + 画在最上层。
         self.shots.poll();
@@ -1999,11 +2030,14 @@ impl eframe::App for PhoneHomeApp {
                 self.draw_screen_picker(ctx);
             } else {
                 let state = self.state();
-                match self.computer_library.show(ctx, &mut self.library, screen, state.work.is_some(), state.placed.is_some(), self.preview.is_some()) {
+                match self.computer_library.show(ctx, &mut self.library, screen, state.work.is_some(), &state.borrowed, self.preview.is_some()) {
                     Some(ComputerAction::Focus(window)) if self.preview.is_none() => {
                         self.controller.focus_window(window.key, screen);
                     }
-                    Some(ComputerAction::Focus(_)) => {}
+                    Some(ComputerAction::Return(key)) if self.preview.is_none() => {
+                        self.controller.return_borrowed(self.active_screen.as_deref(), key);
+                    }
+                    Some(ComputerAction::Focus(_) | ComputerAction::Return(_)) => {}
                     Some(ComputerAction::Library(action)) => self.apply_library_action(action, ctx),
                     None => {}
                 }
@@ -2017,9 +2051,7 @@ impl eframe::App for PhoneHomeApp {
         let bar_state = self.state();
         if bar_state.placed.is_some() && !bar_state.list_visible && !self.settings.is_open()
             && self.mobile_sheet.is_none() {
-            self.draw_home_bar(ctx);
-            self.shots.poll();
-            self.shots.show(ctx);
+            if !self.shots.is_open() { self.draw_home_bar(ctx); }
             return;
         }
 
@@ -2114,16 +2146,17 @@ impl PhoneHomeApp {
         let selected_screen = crate::controller::selected_screen_id(
             &self.config, displayed_screen(&self.active_screen, &self.preview),
         );
+        let uu_match = self.preview.is_none().then(|| self.controller.screen_for_current_uu_device()).flatten();
         let response = egui::Modal::new(egui::Id::new("screen-picker")).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 56.0).clamp(180.0, 440.0));
             ui.heading("切换屏幕");
             ui.add_space(12.0);
             for (id, name) in self.controller.enabled_screens() {
                 let selected = selected_screen.as_deref() == Some(&id);
-                if touch_button(
-                    ui,
-                    &format!("{}{}", if selected { "✓  " } else { "" }, name),
-                )
+                let matched = uu_match.as_ref() == Some(&id);
+                let label = format!("{}{}{}", if selected { "✓  " } else { "" }, name,
+                    if matched { " · 当前 UU 设备" } else { "" });
+                if touch_button(ui, &label)
                 .clicked()
                 {
                     chosen = Some(id);
@@ -2173,7 +2206,11 @@ impl PhoneHomeApp {
             crate::info!("预览：只读模式，未执行应用或显示器操作");
             return;
         }
-        let screen = self.active_screen.as_deref();
+        let screen = self.active_screen.clone();
+        self.apply_library_action_for(action, ctx, screen.as_deref());
+    }
+
+    fn apply_library_action_for(&mut self, action: LibraryAction, ctx: &egui::Context, screen: Option<&str>) {
         match action {
             LibraryAction::App(AppAction::Pull(window)) => self.controller.pull(screen, window),
             LibraryAction::App(AppAction::Open(app)) => self.controller.open(screen, app),
@@ -2195,7 +2232,11 @@ impl PhoneHomeApp {
                 self.mobile_sheet = Some(MobileSheet::Screens);
                 self.last_phone_rect = None;
             }
-            LibraryAction::Dismiss => self.dismiss_active_screen(ctx),
+            LibraryAction::Dismiss => {
+                self.mobile_sheet = None;
+                self.reentry_pill_hidden = false;
+                self.controller.dismiss_screen_of(screen);
+            }
             LibraryAction::ClosePreview => self.close_preview(ctx),
         }
         ctx.request_repaint();

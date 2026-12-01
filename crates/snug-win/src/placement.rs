@@ -149,6 +149,15 @@ pub fn matches(hwnd: u64, request: &PlacementRequest, tolerance: f64) -> bool {
 
 /// 把摆放请求应用到真实窗口。句柄无效或 Win32 摆放失败时返回 `false`。
 pub fn apply(hwnd: u64, request: &PlacementRequest) -> bool {
+    apply_window_position(hwnd, request, request.no_activate)
+}
+
+/// Place a sibling without stealing focus while still allowing it to receive keyboard input on click.
+pub fn apply_background(hwnd: u64, request: &PlacementRequest) -> bool {
+    apply_window_position(hwnd, request, !request.focus_if_activated || request.no_activate)
+}
+
+fn apply_window_position(hwnd: u64, request: &PlacementRequest, no_activate_move: bool) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -181,7 +190,7 @@ pub fn apply(hwnd: u64, request: &PlacementRequest) -> bool {
         ) {
             let insert = HWND(insert_after(request.topmost) as usize as *mut core::ffi::c_void);
             let flags = windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
-                set_window_pos_flags(request.no_activate),
+                set_window_pos_flags(no_activate_move),
             );
             if SetWindowPos(
                 window,

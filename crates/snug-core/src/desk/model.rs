@@ -104,6 +104,7 @@ pub struct DeskState {
     pub display_id: Option<u32>,
     pub placed: Option<PlacedWindow>,
     pub list_visible: bool,
+    pub borrowed: HashSet<WindowKey>,
     pub work: Option<DeskWork>,
     pub notice: Option<DeskNotice>,
     pub quitting: Arc<HashSet<i32>>,
@@ -122,6 +123,7 @@ impl Default for DeskState {
             placed: None,
             // C# 默认 `ListVisible = true`。
             list_visible: true,
+            borrowed: HashSet::new(),
             work: None,
             notice: None,
             // C# 每构造一个状态就 `new HashSet`，两个默认状态彼此不相等。
@@ -141,6 +143,7 @@ impl PartialEq for DeskState {
             && self.display_id == other.display_id
             && self.placed == other.placed
             && self.list_visible == other.list_visible
+            && self.borrowed == other.borrowed
             && self.work == other.work
             && self.notice == other.notice
             // 对应 C# record 对 `IReadOnlySet` 属性的引用相等。

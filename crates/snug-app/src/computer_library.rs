@@ -1,7 +1,8 @@
 use eframe::egui;
 use snug_core::Rect;
 use snug_core::apps::AppAction;
-use snug_core::windows::{AppInfo, WindowInfo};
+use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
+use std::collections::HashSet;
 
 use crate::library::Library;
 use crate::mobile_library::LibraryAction;
@@ -15,6 +16,7 @@ pub(crate) struct ComputerLibrary {
 
 pub(crate) enum ComputerAction {
     Focus(WindowInfo),
+    Return(WindowKey),
     Library(LibraryAction),
 }
 
@@ -45,7 +47,7 @@ impl ComputerLibrary {
         library: &mut Library,
         screen: Rect,
         busy: bool,
-        placed: bool,
+        borrowed: &HashSet<WindowKey>,
         preview: bool,
     ) -> Option<ComputerAction> {
         let mut action = None;
@@ -75,9 +77,9 @@ impl ComputerLibrary {
                 if ui.button("切换屏幕").clicked() {
                     action = Some(ComputerAction::Library(LibraryAction::Screens));
                 }
-                if placed
+                if !borrowed.is_empty()
                     && ui
-                        .add_enabled(!busy, egui::Button::new("还原窗口"))
+                        .add_enabled(!busy, egui::Button::new("全部还原"))
                         .clicked()
                 {
                     action = Some(ComputerAction::Library(LibraryAction::RestorePlaced));
@@ -128,6 +130,12 @@ impl ComputerLibrary {
                                 let clicked = ui
                                     .horizontal(|ui| {
                                         let clicked = ui.button(verb).clicked();
+                                        if let Row::Window(window, _) = &row
+                                            && borrowed.contains(&window.key)
+                                            && ui.button("还原").clicked()
+                                        {
+                                            action = Some(ComputerAction::Return(window.key));
+                                        }
                                         ui.add(egui::Label::new(label).truncate());
                                         clicked
                                     })

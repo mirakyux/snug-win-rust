@@ -178,6 +178,12 @@ impl<W: SelectionWindows, K: KeystrokeInjector> SelectionActions<W, K> {
         point: Point,
         action: SelectionBubbleAction,
     ) -> bool {
+        self.perform_selection_action_for(point, action, None)
+    }
+
+    pub fn perform_selection_action_for(
+        &self, point: Point, action: SelectionBubbleAction, expected: Option<WindowKey>,
+    ) -> bool {
         // C# `(int)Math.Round(...)`：银行家舍入。
         let point = Point::new(point.x.round_ties_even(), point.y.round_ties_even());
         let Some(hit) = self.windows.window_at_point(point) else {
@@ -193,12 +199,15 @@ impl<W: SelectionWindows, K: KeystrokeInjector> SelectionActions<W, K> {
             return false;
         };
 
+        if expected.is_some_and(|key| key.handle != root || key.pid != probe.pid) {
+            return false;
+        }
         let keystroke = self.keystroke_for(probe.pid, &probe.class, action);
 
         self.windows.focus(root);
         sleep_for(self.settle);
 
-        if !self.is_foreground(root) {
+        if !self.is_foreground(root) || expected.is_some_and(|key| self.windows.probe(root).is_none_or(|current| current.pid != key.pid)) {
             // 有意偏离 C#：没抢到前台就不发键，宁可这次复制不生效。
             crate::warn(&format!(
                 "selection: 聚焦失败，未发送 {action:?}（pid={}, hwnd=0x{root:X}）",
@@ -432,6 +441,16 @@ mod tests {
             Duration::ZERO,
         );
         (actions, env)
+    }
+
+    #[test]
+    fn replaced_selection_target_receives_neither_focus_nor_keys() {
+        for key in [WindowKey { handle: 0x30, pid: 100 }, WindowKey { handle: 0x20, pid: 200 }] {
+            let (actions, env) = normal_setup();
+            assert!(!actions.perform_selection_action_for(Point::ZERO, SelectionBubbleAction::Copy, Some(key)));
+            let env = env.lock().unwrap();
+            assert!(env.focus_calls.is_empty() && env.keystrokes.is_empty());
+        }
     }
 
     #[test]

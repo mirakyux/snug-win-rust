@@ -11,6 +11,8 @@
 //! 与 C# 的差别只在"异步"的表达：C# 的 `async/await` 在这里是阻塞调用 + 固定等待，
 //! 由 `snug-core` 的串行队列（`SerialLane`）负责不卡界面线程，语义与 C# 一致。
 
+mod recovery;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -387,6 +389,7 @@ fn normalized(name: &str) -> String {
 pub trait DisplayApi: Send {
     /// 当前在线的所有显示器。
     fn active_monitors(&self) -> Vec<MonitorSnapshot>;
+    fn recovery_topology(&self, _target: u32, _present: bool, _owned: &[u32]) -> Option<Vec<String>> { None }
     /// Capture a timed-out display before its owner releases it, if diagnostics are active.
     fn record_monitor_timeout(&self, _display_id: u32) {}
     /// 该设备是否支持这个分辨率（C# `HasDisplayMode`）。
@@ -508,6 +511,8 @@ pub struct Timings {
     pub cleanup_settle: Duration,
     /// 连续向驱动提交建屏或换比例请求时的最短间隔。
     pub modeset_interval: Duration,
+    /// Windows can omit a physical target briefly while publishing a new topology.
+    pub physical_loss_confirmation: Duration,
 }
 
 impl Default for Timings {
@@ -523,6 +528,7 @@ impl Default for Timings {
             resolution_settle: Duration::from_millis(150),
             cleanup_settle: Duration::from_millis(300),
             modeset_interval: Duration::from_secs(2),
+            physical_loss_confirmation: Duration::from_secs(3),
         }
     }
 }
@@ -555,6 +561,8 @@ fn cleanup_log_line(ids: &[u32]) -> String {
 /// 慢操作由调用方另用一把「操作锁」串行，查询不会被它们挡住。
 #[derive(Debug, Default)]
 struct ScreenMaps {
+    phone_safe_area: bool,
+    safe_area_displays: HashSet<u32>,
     fits: HashMap<u32, ScreenFit>,
     device_names: HashMap<u32, String>,
 }
@@ -585,6 +593,7 @@ struct PhoneScreen<A: DisplayApi, V: VirtualDisplays> {
     removals: HashMap<u32, RemoveDisposition>,
     /// Request tokens guard both pending creations and confirmed V2 entries.
     owners: HashMap<u32, String>,
+    recovery: HashMap<u32, recovery::ReadyDisplay>,
     /// 归属记录（C# v1.3.0 `_ownedStore`）：只记本程序建的屏，启动清理只拆这些。
     /// `None` = 不记账（内存版构造函数、单测用）。
     owned: Option<OwnedDisplayStore>,
@@ -612,6 +621,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             maps,
             removals: HashMap::new(),
             owners: HashMap::new(),
+            recovery: HashMap::new(),
             owned,
         }
     }
@@ -623,9 +633,13 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
     }
 
     fn check_physical_displays(&self, before: &[MonitorSnapshot]) -> Result<(), String> {
-        let current = self.api.active_monitors();
-        if let Some(display) = lost_physical_display(before, &current) {
-            return Err(format!("实体屏 {} 已离线或原主屏身份发生变化", display.friendly_name));
+        let deadline = Instant::now() + self.timings.physical_loss_confirmation;
+        while let Some(display) = lost_physical_display(before, &self.api.active_monitors()) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("实体屏 {} 已离线或原主屏身份发生变化", display.friendly_name));
+            }
+            sleep_for(remaining.min(Duration::from_millis(100)));
         }
         Ok(())
     }
@@ -746,7 +760,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             }
             self.wait_for_modeset_cooldown();
             self.check_physical_displays(&before_monitors).map_err(|detail| {
-                PhoneScreenException::with_detail(PhoneScreenErrorKind::CreateFailed, detail)
+                PhoneScreenException::with_detail(PhoneScreenErrorKind::PhysicalDisplayLost, detail)
             })?;
             let mut monitor = VddMonitor {
                 id: candidate,
@@ -862,6 +876,10 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                     crate::warn(&format!(
                         "手机屏 #{candidate} 已由驱动确认创建，但 Windows 尚未上线，保留归属并等待清理"
                     ));
+                    self.check_physical_displays(&before_monitors).map_err(|detail| {
+                        PhoneScreenException::with_detail(PhoneScreenErrorKind::PhysicalDisplayLost, detail)
+                            .with_pending_display(candidate)
+                    })?;
                     return Err(PhoneScreenException::new(PhoneScreenErrorKind::NeverOnline)
                         .with_pending_display(candidate));
                 }
@@ -873,12 +891,13 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                     self.timings.online.as_secs()
                 ));
                 self.check_physical_displays(&before_monitors).map_err(|detail| {
-                    PhoneScreenException::with_detail(PhoneScreenErrorKind::CreateFailed, detail)
+                    PhoneScreenException::with_detail(PhoneScreenErrorKind::PhysicalDisplayLost, detail)
                 })?;
                 continue;
             };
             {
                 let mut maps = lock_maps(&self.maps);
+                if maps.phone_safe_area { maps.safe_area_displays.insert(candidate); }
                 maps.fits.insert(candidate, fit.clone());
                 maps.device_names
                     .insert(candidate, snapshot.device_name.clone());
@@ -895,25 +914,25 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                     .with_pending_display(candidate)
                 })?;
             }
-            let mode = self.check_physical_displays(&before_monitors).and_then(|()| {
+            let physical_error = |detail| PhoneScreenException::with_detail(
+                PhoneScreenErrorKind::PhysicalDisplayLost, detail,
+            );
+            let mode = self.check_physical_displays(&before_monitors).map_err(physical_error).and_then(|()| {
                 if !self.set_width(candidate, fit.base_width()) {
-                    return Err(format!(
-                        "手机屏 #{candidate} 未能应用并确认目标分辨率 {base_width}×{base_height} @ 60 Hz"
+                    return Err(PhoneScreenException::with_detail(
+                        PhoneScreenErrorKind::CreateFailed,
+                        format!("手机屏 #{candidate} 未能应用并确认目标分辨率 {base_width}×{base_height} @ 60 Hz"),
                     ));
                 }
-                self.check_physical_displays(&before_monitors)
+                self.check_physical_displays(&before_monitors).map_err(physical_error)
             });
-            if let Err(detail) = mode {
-                let retired = self.retire(candidate);
-                if !retired {
-                    crate::warn(&format!(
-                        "手机屏 #{candidate} 建屏失败后尚未下线，保留归属以便重试"
-                    ));
+            if let Err(error) = mode {
+                if !self.retire(candidate) {
+                    crate::warn(&format!("手机屏 #{candidate} 建屏失败后尚未下线，保留归属以便重试"));
                 }
-                let error =
-                    PhoneScreenException::with_detail(PhoneScreenErrorKind::CreateFailed, detail);
                 return Err(error.with_pending_display(candidate));
             }
+            self.remember_ready_display(candidate, vdd_name);
             return Ok(candidate);
         }
 
@@ -1157,6 +1176,8 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             self.owners.remove(&display_id);
         }
         let mut maps = lock_maps(&self.maps);
+        self.recovery.remove(&display_id);
+        maps.safe_area_displays.remove(&display_id);
         maps.fits.remove(&display_id);
         maps.device_names.remove(&display_id);
         true
@@ -1341,6 +1362,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             if let Some(observed) = self.refresh_binding(display_id)
                 && resolution_matches(observed.mode, mode)
             {
+                self.remember_ready_mode(display_id, observed.mode);
                 if observed.mode.dpi_scale_percent != mode.dpi_scale_percent {
                     crate::info(&format!(
                         "手机屏 #{display_id} 已确认 {}×{} @ {} Hz；为避免可复用路径写错屏幕，保留 Windows 当前 DPI {}%（建议值 {}%，可在 Windows 显示设置中调整）",
@@ -1425,15 +1447,51 @@ fn width_of_display<A: DisplayApi>(
     Some(width_for_mode(monitor.mode.width, fit.as_ref()))
 }
 
+/// Clip the measured portrait-phone margins against Windows' existing work area.
+/// Keep enough height for both the app and its return bar on very short work areas.
+fn phone_safe_work_area(monitor: &MonitorSnapshot) -> Rect {
+    let bounds = monitor.bounds;
+    let work = monitor.work_area;
+    let top = (bounds.y + (bounds.width * 47.0 / 390.0).clamp(48.0, 260.0).round() - work.y).max(0.0);
+    let bottom = (work.max_y() - bounds.max_y() + (bounds.width * 0.12).clamp(64.0, 136.0).round()).max(0.0);
+    let bar = ScreenFit::home_bar_height_of(snug_core::Size::new(bounds.width, bounds.height));
+    let budget = (work.height - 100.0 - bar).max(0.0);
+    let scale = (budget / (top + bottom).max(1.0)).min(1.0);
+    let top = (top * scale).floor();
+    let bottom = (bottom * scale).floor();
+    Rect::new(work.x, work.y + top, work.width, work.height - top - bottom)
+}
+
+struct PhoneLayout {
+    surface: Rect,
+    app: Rect,
+    bar: Rect,
+    dpi: i32,
+}
+
+fn phone_layout<A: DisplayApi>(api: &A, maps: &Mutex<ScreenMaps>, display_id: u32) -> Option<PhoneLayout> {
+    let mut monitor = find_monitor_of(api, maps, display_id)?;
+    let maps = lock_maps(maps);
+    let fit = maps.fits.get(&display_id);
+    let safe = maps.safe_area_displays.contains(&display_id) && monitor.bounds.height > monitor.bounds.width
+        && fit.is_some_and(|fit| fit.kind() == snug_core::DeviceKind::Phone
+            && fit.orientation() == snug_core::ScreenOrientation::Portrait);
+    let logical_width = width_for_mode(monitor.mode.width, fit);
+    drop(maps);
+    let surface = if safe {
+        monitor.work_area = phone_safe_work_area(&monitor);
+        monitor.work_area
+    } else { monitor.bounds };
+    let app = window_area(&monitor, logical_width);
+    Some(PhoneLayout { surface, app, bar: home_bar_area(&monitor, app), dpi: monitor.mode.dpi_scale_percent })
+}
+
 fn window_area_of_display<A: DisplayApi>(
     api: &A,
     maps: &Mutex<ScreenMaps>,
     display_id: u32,
 ) -> Option<Rect> {
-    let monitor = find_monitor_of(api, maps, display_id)?;
-    let fit = lock_maps(maps).fits.get(&display_id).cloned();
-    let logical_width = width_for_mode(monitor.mode.width, fit.as_ref());
-    Some(window_area(&monitor, logical_width))
+    Some(phone_layout(api, maps, display_id)?.app)
 }
 
 fn home_bar_area_of_display<A: DisplayApi>(
@@ -1458,14 +1516,8 @@ fn phone_layout_and_scale_of_display<A: DisplayApi>(
     maps: &Mutex<ScreenMaps>,
     display_id: u32,
 ) -> Option<(Rect, Rect, i32)> {
-    let monitor = find_monitor_of(api, maps, display_id)?;
-    let fit = lock_maps(maps).fits.get(&display_id).cloned();
-    let area = window_area(&monitor, width_for_mode(monitor.mode.width, fit.as_ref()));
-    Some((
-        monitor.bounds,
-        home_bar_area(&monitor, area),
-        monitor.mode.dpi_scale_percent,
-    ))
+    let layout = phone_layout(api, maps, display_id)?;
+    Some((layout.surface, layout.bar, layout.dpi))
 }
 
 fn main_area_of<A: DisplayApi>(api: &A, maps: &Mutex<ScreenMaps>) -> Option<Rect> {
@@ -2241,6 +2293,10 @@ impl WinDisplay {
 }
 
 impl DisplayApi for WinDisplay {
+    fn recovery_topology(&self, target: u32, present: bool, owned: &[u32]) -> Option<Vec<String>> {
+        recovery::physical_outputs(&self.query_ccd_snapshot()?, target, present, owned)
+    }
+
     fn active_monitors(&self) -> Vec<MonitorSnapshot> {
         self.desktop_monitors(false)
     }
@@ -2741,6 +2797,11 @@ impl WinPhoneDisplays {
         phone_layout_of_display(&self.api, &self.maps, display_id)
     }
 
+    /// Pin this setting the next time a virtual display is created.
+    pub fn set_phone_safe_area(&self, enabled: bool) {
+        lock_maps(&self.maps).phone_safe_area = enabled;
+    }
+
     /// Read the scale used by Windows apps from the same verified display snapshot.
     pub fn phone_layout_and_scale_of(&self, display_id: u32) -> Option<(Rect, Rect, i32)> {
         phone_layout_and_scale_of_display(&self.api, &self.maps, display_id)
@@ -2785,6 +2846,10 @@ impl PhoneDisplays for WinPhoneDisplays {
 
     // TODO(取消)：C# 每个等待循环都带 CancellationToken，这里没有 token，
     // 建屏/换比例/撤屏的轮询最长 8s/4s/10s 不可中断（见 docs/display-parity.md）。
+    fn check_ready_display(&self, display_id: u32, observed: &[(u32, String)]) {
+        self.with_ops(|screen| screen.check_ready_display(display_id, observed, Instant::now()));
+    }
+
     fn is_online(&self, display_id: u32) -> bool {
         is_online_of(&self.api, &self.maps, display_id)
     }
@@ -3602,8 +3667,10 @@ mod tests {
     /// 一个假的世界：显示器列表、驱动侧"哪些候选编号在线"、调用记录。
     #[derive(Default)]
     struct World {
+        recovery_physical: Option<Vec<String>>,
         monitors: Vec<MonitorSnapshot>,
         snapshot_calls: usize,
+        omit_next_snapshot: bool,
         pipe_available: bool,
         restart_ok: bool,
         cursor: Option<Point>,
@@ -3705,9 +3772,19 @@ mod tests {
     struct FakeApi(Arc<Mutex<World>>);
 
     impl DisplayApi for FakeApi {
+        fn recovery_topology(&self, target: u32, present: bool, _owned: &[u32]) -> Option<Vec<String>> {
+            let world = self.0.lock().unwrap();
+            let online = world.monitors.iter().any(|m| m.virtual_display_id == Some(target));
+            if online != present { return None; }
+            world.recovery_physical.clone()
+        }
+
         fn active_monitors(&self) -> Vec<MonitorSnapshot> {
             let mut world = self.0.lock().unwrap();
             world.snapshot_calls += 1;
+            if std::mem::take(&mut world.omit_next_snapshot) {
+                return Vec::new();
+            }
             world.monitors.clone()
         }
 
@@ -4048,6 +4125,7 @@ mod tests {
             resolution_settle: Duration::ZERO,
             cleanup_settle: Duration::ZERO,
             modeset_interval: Duration::ZERO,
+            physical_loss_confirmation: Duration::ZERO,
         }
     }
 
@@ -4181,6 +4259,87 @@ mod tests {
     }
 
     #[test]
+    fn previously_ready_output_recovers_only_with_stable_physical_topology_and_owner() {
+        let mut world = world_with_phone(&[0]);
+        let baseline = Some(vec!["physical A".to_owned()]);
+        world.recovery_physical = baseline.clone();
+        let (mut screen, shared) = screen(world);
+        let id = screen.create(ScreenFit::standard()).unwrap();
+        let start = Instant::now();
+        {
+            let mut world = shared.lock().unwrap();
+            world.driver_offline(id);
+            world.online_ids.clear();
+            world.recovery_physical = None; // only the remote output, or incomplete CCD
+        }
+        for t in [0, 10, 30] {
+            screen.check_ready_display(id, &[], start + Duration::from_secs(t));
+        }
+        shared.lock().unwrap().recovery_physical = Some(vec!["other physical monitor".to_owned()]);
+        screen.check_ready_display(id, &[], start + Duration::from_secs(60));
+        shared.lock().unwrap().recovery_physical = baseline;
+        for t in [70, 73] {
+            screen.check_ready_display(id, &[], start + Duration::from_secs(t));
+        }
+        assert!(shared.lock().unwrap().guarded_mode_requests.is_empty());
+        for t in [75, 86, 87, 185, 600] {
+            screen.check_ready_display(id, &[], start + Duration::from_secs(t));
+        }
+        let world = shared.lock().unwrap();
+        let actions: Vec<_> = world.guarded_mode_requests.iter()
+            .map(|req| (req[0].id, req[0].enabled)).collect();
+        assert_eq!(actions, vec![(id, true), (id, false), (id, true)]);
+        assert!(world.attaches.is_empty());
+        assert!(world.removed.is_empty());
+    }
+
+    #[test]
+    fn confirmed_reconnection_rearms_the_budget_even_when_the_gdi_name_was_recycled() {
+        let mut world = world_with_phone(&[0]);
+        world.recovery_physical = Some(vec!["physical".to_owned()]);
+        let (mut screen, shared) = screen(world);
+        let id = screen.create(ScreenFit::standard()).unwrap();
+        let gdi = shared.lock().unwrap().devices[&id].clone();
+        let start = Instant::now();
+        for cycle in [0, 30] {
+            shared.lock().unwrap().driver_offline(id);
+            // A foreign connector now occupies the same Windows GDI name.
+            let foreign = [(id + 1, gdi.clone())];
+            for elapsed in [cycle, cycle + 5] {
+                screen.check_ready_display(id, &foreign, start + Duration::from_secs(elapsed));
+            }
+            // The driver brought this exact connector back. Wait for sustained
+            // Windows evidence before treating another loss as a separate event.
+            let ours = [(id, gdi.clone())];
+            for elapsed in [cycle + 7, cycle + 13] {
+                screen.check_ready_display(id, &ours, start + Duration::from_secs(elapsed));
+            }
+        }
+        let world = shared.lock().unwrap();
+        assert_eq!(world.guarded_mode_requests.len(), 2);
+        assert!(world.guarded_mode_requests.iter().all(|requests| requests[0].enabled));
+    }
+
+    #[test]
+    fn offline_recovery_never_writes_to_an_output_reclaimed_by_another_owner() {
+        let mut world = world_with_phone(&[0]);
+        world.recovery_physical = Some(vec!["physical A".to_owned()]);
+        let (mut screen, shared) = screen(world);
+        let id = screen.create(ScreenFit::standard()).unwrap();
+        {
+            let mut world = shared.lock().unwrap();
+            world.driver_offline(id);
+            world.driver_owners.insert(id, "other".to_string());
+        }
+        let now = Instant::now();
+        screen.check_ready_display(id, &[], now);
+        screen.check_ready_display(id, &[], now + Duration::from_secs(8));
+        let world = shared.lock().unwrap();
+        assert!(world.guarded_mode_requests.is_empty());
+        assert!(world.attaches.is_empty());
+    }
+
+    #[test]
     fn owned_create_keeps_windows_dpi_after_going_online() {
         let (mut screen, shared) = screen(world_with_phone(&[0]));
         let id = screen.create(ScreenFit::standard()).expect("建屏成功");
@@ -4238,6 +4397,42 @@ mod tests {
             Some(home_bar_area(&monitor, expected_area)),
         );
         assert_eq!(shared.lock().unwrap().snapshot_calls, 1);
+    }
+
+    #[test]
+    fn portrait_safe_area_pins_each_screen_and_keeps_app_bar_and_touch_together() {
+        let (mut screen, shared) = screen(world_with_phone(&[0, 1]));
+        lock_maps(&screen.maps).phone_safe_area = true;
+        let fit = ScreenFit::standard();
+        let first = screen.create(fit.clone()).unwrap();
+        lock_maps(&screen.maps).phone_safe_area = false;
+        let second = screen.create(fit).unwrap();
+        {
+            let mut world = shared.lock().unwrap();
+            for m in world.monitors.iter_mut().filter(|m| m.virtual_display_id.is_some()) {
+                m.bounds = Rect::new(-320.0, -20.0, 320.0, 650.0);
+                m.work_area = Rect::new(-320.0, -15.0, 320.0, 620.0);
+                m.mode = mode(320, 650);
+            }
+        }
+        let safe = phone_layout(&screen.api, &screen.maps, first).unwrap();
+        let normal = phone_layout(&screen.api, &screen.maps, second).unwrap();
+        assert_eq!(safe.surface, Rect::new(-320.0, 28.0, 320.0, 538.0));
+        assert_eq!(safe.app.y, safe.surface.y);
+        assert_eq!(safe.bar.y, safe.app.max_y());
+        assert_eq!(safe.bar.max_y(), safe.surface.max_y());
+        assert_eq!(normal.surface, Rect::new(-320.0, -20.0, 320.0, 650.0));
+        assert_eq!(normal.app.y, -15.0);
+        {
+            let mut world = shared.lock().unwrap();
+            let m = world.monitors.iter_mut().find(|m| m.virtual_display_id == Some(first)).unwrap();
+            m.work_area.height = 90.0;
+        }
+        let tiny = phone_layout(&screen.api, &screen.maps, first).unwrap();
+        assert_eq!(tiny.app.height, 90.0);
+        assert_eq!(tiny.bar.height, 0.0);
+        assert!(screen.retire(first));
+        assert!(!lock_maps(&screen.maps).safe_area_displays.contains(&first));
     }
 
     #[test]
@@ -4360,13 +4555,23 @@ mod tests {
     }
 
     #[test]
+    fn physical_output_check_accepts_a_transient_enumeration_gap() {
+        let (mut display, world) = screen(world_with_phone(&[]));
+        let before = display.api.active_monitors();
+        world.lock().unwrap().omit_next_snapshot = true;
+        display.timings.physical_loss_confirmation = Duration::from_millis(200);
+        assert!(display.check_physical_displays(&before).is_ok());
+        assert_eq!(world.lock().unwrap().snapshot_calls, 3);
+    }
+
+    #[test]
     fn create_retires_the_verified_virtual_display_when_the_physical_primary_disappears() {
         let mut world = world_with_phone(&[0, 1]);
         world.primary_change_on_arrival = Some(PrimaryChange::Remove);
         let (mut screen, shared) = screen(world);
         let error = screen.create(ScreenFit::standard()).unwrap_err();
 
-        assert_eq!(error.kind, PhoneScreenErrorKind::CreateFailed);
+        assert_eq!(error.kind, PhoneScreenErrorKind::PhysicalDisplayLost);
         assert_eq!(error.pending_display_id, Some(0));
         assert!(error.detail.contains("DELL U2720Q"));
         let world = shared.lock().unwrap();

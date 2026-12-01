@@ -18,6 +18,7 @@ pub struct LeftBehindEntry {
     pub record: PhoneRecord,
     /// 记录时间（Unix 毫秒）。
     pub since_ms: i64,
+    pub withdrawn: bool,
 }
 
 /// 落盘形状与 C# `LeftBehindEntry` 一致：`Record` + `Since`。
@@ -29,6 +30,8 @@ pub struct LeftBehindEntry {
 struct LeftBehindEntryWire {
     record: PhoneRecord,
     since: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    withdrawn: bool,
 }
 
 impl Serialize for LeftBehindEntry {
@@ -36,7 +39,7 @@ impl Serialize for LeftBehindEntry {
     where
         S: serde::Serializer,
     {
-        LeftBehindEntryWire { record: self.record.clone(), since: format_iso8601(self.since_ms) }
+        LeftBehindEntryWire { record: self.record.clone(), since: format_iso8601(self.since_ms), withdrawn: self.withdrawn }
             .serialize(serializer)
     }
 }
@@ -50,13 +53,13 @@ impl<'de> Deserialize<'de> for LeftBehindEntry {
         let since_ms = parse_iso8601(&wire.since).ok_or_else(|| {
             serde::de::Error::custom(format!("Since 不是 ISO-8601 时间：{}", wire.since))
         })?;
-        Ok(Self { record: wire.record, since_ms })
+        Ok(Self { record: wire.record, since_ms, withdrawn: wire.withdrawn })
     }
 }
 
 impl LeftBehindEntry {
     pub fn new(record: PhoneRecord, since_ms: i64) -> Self {
-        Self { record, since_ms }
+        Self { record, since_ms, withdrawn: false }
     }
 
     pub fn scope(&self) -> Option<ZoomScope> {
@@ -115,6 +118,11 @@ impl LeftBehindBook {
             .any(|e| same_app(&e.record, app_id) && is_filled(e, size))
     }
 
+    pub fn awaits_window(&self, app_id: &str, key: WindowKey, size: Size) -> bool {
+        self.entries.iter().any(|e| same_app(&e.record, app_id)
+            && if e.withdrawn { e.record.window == key } else { is_filled(e, size) })
+    }
+
     /// 找到与窗口匹配、且尺寸与铺满时一致的记录下标；优先窗口身份，其次标题。
     pub fn match_window(&self, window: &WindowInfo, frame: Rect) -> Option<usize> {
         let candidates: Vec<usize> = self
@@ -127,7 +135,13 @@ impl LeftBehindBook {
                     .as_deref()
                     .map(|id| id.eq_ignore_ascii_case(window.app_id.as_deref().unwrap_or("")))
                     .unwrap_or(false)
-                    && is_filled(e, frame.size())
+                    && if e.withdrawn {
+                        e.record.window == window.key
+                            && (is_filled(e, frame.size())
+                                || e.record.title.as_deref() == Some(window.title.as_str()))
+                    } else {
+                        is_filled(e, frame.size())
+                    }
             })
             .map(|(i, _)| i)
             .collect();

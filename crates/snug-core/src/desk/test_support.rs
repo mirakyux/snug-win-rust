@@ -4,7 +4,7 @@
 
 #![allow(dead_code)] // 测试脚手架：假平台按 C# 接口全实现，分块移植时逐步用到
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::path::PathBuf;
@@ -60,6 +60,7 @@ pub struct FakeDisplays {
     others: Mutex<Vec<OtherDisplay>>,
     fail_creates: AtomicUsize,
     fail_after_online: AtomicBool,
+    pub physical_loss_on_create: AtomicBool,
     fail_reshapes: AtomicUsize,
     reshape_calls: AtomicUsize,
     create_calls: AtomicUsize,
@@ -81,6 +82,7 @@ impl Default for FakeDisplays {
             others: Mutex::new(Vec::new()),
             fail_creates: AtomicUsize::new(0),
             fail_after_online: AtomicBool::new(false),
+            physical_loss_on_create: AtomicBool::new(false),
             fail_reshapes: AtomicUsize::new(0),
             reshape_calls: AtomicUsize::new(0),
             create_calls: AtomicUsize::new(0),
@@ -186,6 +188,9 @@ impl PhoneDisplays for FakeDisplays {
 
     fn create(&self, fit: ScreenFit) -> Result<u32, PhoneScreenException> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
+        if self.physical_loss_on_create.swap(false, Ordering::SeqCst) {
+            return Err(PhoneScreenException::new(PhoneScreenErrorKind::PhysicalDisplayLost));
+        }
         if self.fail_creates.load(Ordering::SeqCst) > 0 {
             self.fail_creates.fetch_sub(1, Ordering::SeqCst);
             return Err(PhoneScreenException::new(
@@ -317,6 +322,7 @@ type LookHook = Arc<dyn Fn(WindowKey) + Send + Sync>;
 /// 假窗口服务，对应 C# `FakeWindows`（并补上 C# 测试里没用到的"列出窗口"能力）。
 pub struct FakeWindows {
     frames: Mutex<HashMap<WindowKey, Rect>>,
+    pub withdrawn: Mutex<HashSet<WindowKey>>,
     infos: Mutex<HashMap<WindowKey, WindowInfo>>,
     asking: Mutex<Option<WindowInfo>>,
     zoom_delta_total: AtomicI32,
@@ -339,6 +345,7 @@ impl Default for FakeWindows {
     fn default() -> Self {
         Self {
             frames: Mutex::new(HashMap::new()),
+            withdrawn: Mutex::new(HashSet::new()),
             infos: Mutex::new(HashMap::new()),
             asking: Mutex::new(None),
             zoom_delta_total: AtomicI32::new(0),
@@ -448,12 +455,19 @@ impl FakeWindows {
 }
 
 impl WindowControl for FakeWindows {
+    fn process_start_stamp(&self, pid: i32) -> Option<u64> { Some(pid as u64) }
+
     fn exists(&self, window: WindowKey) -> bool {
         self.frames.lock().expect("frames").contains_key(&window)
     }
 
     fn is_shown(&self, window: WindowKey) -> bool {
-        self.exists(window)
+        self.exists(window) && !self.is_withdrawn(window)
+            && !self.minimized_state.lock().unwrap().get(&window).copied().unwrap_or(false)
+    }
+
+    fn is_withdrawn(&self, window: WindowKey) -> bool {
+        self.withdrawn.lock().unwrap().contains(&window)
     }
 
     fn look(&self, window: WindowKey) -> Option<WindowLook> {
@@ -461,6 +475,7 @@ impl WindowControl for FakeWindows {
         if let Some(hook) = hook {
             hook(window);
         }
+        if self.is_withdrawn(window) { return None; }
         let frame = self.frame_of(window)?;
         Some(WindowLook {
             frame,
@@ -523,7 +538,8 @@ impl WindowControl for FakeWindows {
             .lock()
             .expect("infos")
             .values()
-            .filter(|info| info.key.pid == pid && frames.contains_key(&info.key))
+            .filter(|info| info.key.pid == pid && frames.contains_key(&info.key)
+                && !self.is_withdrawn(info.key))
             .cloned()
             .collect()
     }

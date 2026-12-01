@@ -105,6 +105,14 @@ impl ScreenResolution {
         }
     }
 
+    pub fn orientation(self) -> ScreenOrientation {
+        if self.width > self.height { ScreenOrientation::Landscape } else { ScreenOrientation::Portrait }
+    }
+
+    pub fn rotated(self) -> Self {
+        Self { width: self.height, height: self.width }
+    }
+
     pub fn is_valid(self) -> bool {
         (320..=8192).contains(&self.width) && (320..=8192).contains(&self.height)
             && self.width % 2 == 0 && self.height % 2 == 0
@@ -120,6 +128,8 @@ pub struct ScreenConfig {
     pub enabled: bool,
     pub name: String,
     pub resolution: Option<ScreenResolution>,
+    /// Last explicitly applied pixel size in the other direction.
+    pub alternate_resolution: Option<ScreenResolution>,
 }
 
 impl ScreenConfig {
@@ -137,7 +147,36 @@ impl ScreenConfig {
             enabled,
             name: PHONE_SCREEN_NAME.to_string(),
             resolution: Some(ScreenResolution::DEFAULT),
+            alternate_resolution: None,
         }
+    }
+
+    pub fn applied_resolution(&self) -> ScreenResolution {
+        self.resolution.unwrap_or_else(|| ScreenResolution::default_for(self.orientation))
+    }
+
+    pub fn resolution_for(&self, orientation: ScreenOrientation) -> ScreenResolution {
+        let current = self.applied_resolution();
+        if current.orientation() == orientation {
+            return current;
+        }
+        self.alternate_resolution.filter(|size| size.orientation() == orientation)
+            .unwrap_or_else(|| current.rotated())
+    }
+
+    pub fn apply_resolution(&mut self, resolution: ScreenResolution) -> bool {
+        if !resolution.is_valid() || self.resolution == Some(resolution) {
+            return false;
+        }
+        let previous = self.applied_resolution();
+        if self.device.kind.is_touch() {
+            if previous.orientation() != resolution.orientation() {
+                self.alternate_resolution = Some(previous);
+            }
+            self.orientation = resolution.orientation();
+        }
+        self.resolution = Some(resolution);
+        true
     }
 
     /// 没填名字时的建议名（C# `SuggestedName`）：
@@ -156,8 +195,8 @@ impl ScreenConfig {
 
     /// 兜底：空 id 生成新的、无效规格回落标准屏、电脑强制横屏、空名字用建议名。
     pub fn sanitize(self) -> Self {
-        let Self { id, orientation, device, enabled, name, resolution } = self;
-        let id = if id.trim().is_empty() { new_guid() } else { id.trim().to_string() };
+        let Self { id, orientation, device, enabled, name, resolution, alternate_resolution } = self;
+        let id = if id.trim().is_empty() { new_guid() } else { crate::paths::safe_screen_id(id.trim()).into_owned() };
         let kind = device.kind;
         let screen = if device.screen.is_valid() {
             device.screen
@@ -176,7 +215,12 @@ impl ScreenConfig {
         } else {
             name.trim().to_string()
         };
-        Self { id, orientation, device, enabled, name, resolution: resolution.filter(|value| value.is_valid()) }
+        let resolution = resolution.filter(|value| value.is_valid());
+        let active_orientation = resolution.map(ScreenResolution::orientation).unwrap_or(orientation);
+        let alternate_resolution = alternate_resolution.filter(|value| {
+            kind.is_touch() && value.is_valid() && value.orientation() != active_orientation
+        });
+        Self { id, orientation, device, enabled, name, resolution, alternate_resolution }
     }
 }
 
@@ -189,6 +233,7 @@ impl Default for ScreenConfig {
             enabled: true,
             name: PHONE_SCREEN_NAME.to_string(),
             resolution: Some(ScreenResolution::DEFAULT),
+            alternate_resolution: None,
         }
     }
 }
@@ -198,7 +243,12 @@ pub struct AppConfig {
     /// 旧版单屏字段，与屏列表中主手机屏的启用状态保持一致。
     pub phone_screen: bool,
     phone_screen_mode: PhoneScreenMode,
+    pub keep_windows_between_sessions: bool,
+    pub simultaneous_screens: bool,
+    pub phone_safe_area: bool,
     pub crossdesk_enabled: bool,
+    pub sunlogin_enabled: bool,
+    pub uu_background_wait: bool,
     pub gestures: bool,
     pub gesture_scroll: bool,
     pub gesture_long_press_right_click: bool,
@@ -221,7 +271,12 @@ impl Default for AppConfig {
         Self {
             phone_screen: true,
             phone_screen_mode: PhoneScreenMode::default(),
+            keep_windows_between_sessions: false,
+            simultaneous_screens: false,
+            phone_safe_area: false,
             crossdesk_enabled: false,
+            sunlogin_enabled: false,
+            uu_background_wait: false,
             gestures: true,
             gesture_scroll: true,
             gesture_long_press_right_click: true,
@@ -258,6 +313,10 @@ impl AppConfig {
 
         let screens = match self.screens.take() {
             Some(raw) => {
+                // A user may already have a literal ID with the same name as a migrated one.
+                let literal_ids: HashSet<_> = raw.iter().map(|screen| screen.id.trim())
+                    .filter(|id| crate::paths::is_safe_screen_id(id))
+                    .map(str::to_lowercase).collect();
                 let mut seen: HashSet<String> = HashSet::new();
                 let mut cleaned = Vec::new();
                 for entry in raw {
@@ -265,7 +324,13 @@ impl AppConfig {
                     if !entry.device.screen.is_valid() {
                         continue;
                     }
-                    let clean = entry.sanitize();
+                    let original = entry.id.trim().to_owned();
+                    let mut clean = entry.sanitize();
+                    if original != clean.id && literal_ids.contains(&clean.id.to_lowercase()) {
+                        let base = clean.id;
+                        clean.id = (1..).map(|n| format!("{base}-{n}"))
+                            .find(|candidate| !literal_ids.contains(&candidate.to_lowercase())).unwrap();
+                    }
                     if !seen.insert(clean.id.to_lowercase()) {
                         continue;
                     }
@@ -348,6 +413,7 @@ impl AppConfig {
             enabled: true,
             name: clean_name,
             resolution: Some(ScreenResolution::default_for(clean_orientation)),
+            alternate_resolution: None,
         }
         .sanitize();
         list.push(screen);
@@ -405,7 +471,12 @@ impl AppConfig {
         };
         let legacy_phone_screen = get_bool(obj, "phonescreen");
         cfg.phone_screen = legacy_phone_screen.unwrap_or(cfg.phone_screen);
+        cfg.keep_windows_between_sessions = get_bool(obj, "keepwindowsbetweensessions").unwrap_or(false);
+        cfg.phone_safe_area = get_bool(obj, "phonesafearea").unwrap_or(false);
+        cfg.simultaneous_screens = get_bool(obj, "simultaneousscreens").unwrap_or(false);
         cfg.crossdesk_enabled = get_bool(obj, "crossdeskenabled").unwrap_or(false);
+        cfg.sunlogin_enabled = get_bool(obj, "sunloginenabled").unwrap_or(false);
+        cfg.uu_background_wait = get_bool(obj, "uubackgroundwait").unwrap_or(false);
         cfg.gestures = get_bool(obj, "gestures").unwrap_or(cfg.gestures);
         cfg.gesture_scroll = get_bool(obj, "gesturescroll").unwrap_or(cfg.gesture_scroll);
         cfg.gesture_long_press_right_click = get_bool(obj, "gesturelongpressrightclick")
@@ -480,13 +551,23 @@ impl AppConfig {
                 value["resolution"] = serde_json::json!({
                     "width": resolution.width, "height": resolution.height,
                 });
+                if let Some(other) = screen.alternate_resolution {
+                    value["alternateResolution"] = serde_json::json!({
+                        "width": other.width, "height": other.height,
+                    });
+                }
                 value
             })
             .collect();
         serde_json::json!({
             "PhoneScreen": self.phone_screen,
             "PhoneScreenMode": self.phone_screen_mode.config_value(),
+            "KeepWindowsBetweenSessions": self.keep_windows_between_sessions,
+            "SimultaneousScreens": self.simultaneous_screens,
+            "PhoneSafeArea": self.phone_safe_area,
             "CrossDeskEnabled": self.crossdesk_enabled,
+            "SunloginEnabled": self.sunlogin_enabled,
+            "UuBackgroundWait": self.uu_background_wait,
             "Gestures": self.gestures,
             "GestureScroll": self.gesture_scroll,
             "GestureLongPressRightClick": self.gesture_long_press_right_click,
@@ -604,13 +685,15 @@ fn parse_screen_config(value: &Value) -> Option<ScreenConfig> {
     let device = get_value(obj, "device").and_then(parse_phone_choice).unwrap_or(fallback.device);
     let enabled = get_bool(obj, "enabled").unwrap_or(fallback.enabled);
     let name = get_string(obj, "name").unwrap_or(fallback.name);
-    let resolution = get_value(obj, "resolution").and_then(Value::as_object).and_then(|value| {
+    let read_resolution = |key| get_value(obj, key).and_then(Value::as_object).and_then(|value| {
         Some(ScreenResolution {
             width: i32::try_from(get_i64(value, "width")?).ok()?,
             height: i32::try_from(get_i64(value, "height")?).ok()?,
         })
     }).filter(|resolution| resolution.is_valid());
-    let mut screen = ScreenConfig { id, orientation, device, enabled, name, resolution };
+    let resolution = read_resolution("resolution");
+    let alternate_resolution = read_resolution("alternateResolution");
+    let mut screen = ScreenConfig { id, orientation, device, enabled, name, resolution, alternate_resolution };
     if get_value(obj, "resolution").is_none() {
         // 按清理后的旧规格求精确像素，迁移后不再跟着机型库变动。
         let normalized = screen.clone().sanitize();
@@ -665,6 +748,35 @@ fn parse_orientation(value: &Value) -> Option<ScreenOrientation> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn physical_resolution_migrates_unchanged_and_remembers_both_directions() {
+        let mut config = AppConfig::from_json_or_default(r#"{"Screens":[{"id":"s","orientation":"Portrait","resolution":{"width":1900,"height":1080}}]}"#);
+        let portrait = ScreenResolution { width: 900, height: 1600 };
+        let legacy = ScreenResolution { width: 1900, height: 1080 };
+        let landscape = ScreenResolution { width: 2560, height: 1440 };
+        let screen = &mut config.screens.as_mut().unwrap()[0];
+        assert_eq!(screen.applied_resolution(), legacy);
+        assert_eq!(screen.resolution_for(ScreenOrientation::Portrait), legacy.rotated());
+        assert!(screen.apply_resolution(portrait));
+        assert_eq!(screen.resolution_for(ScreenOrientation::Landscape), legacy);
+        assert!(screen.apply_resolution(landscape));
+        let second = AppConfig::from_json_or_default(&config.to_json());
+        let screen = &second.screens.as_ref().unwrap()[0];
+        assert_eq!(screen.resolution_for(ScreenOrientation::Portrait), portrait);
+        assert_eq!(screen.applied_resolution(), landscape);
+        assert_eq!(screen.orientation, ScreenOrientation::Landscape);
+    }
+
+    #[test]
+    fn malformed_or_same_orientation_history_is_ignored() {
+        for alternate in [r#"{"width":1921,"height":1080}"#, r#"{"width":800,"height":1600}"#] {
+            let json = format!(r#"{{"Screens":[{{"id":"s","resolution":{{"width":720,"height":1280}},"alternateResolution":{alternate}}}]}}"#);
+            let screen = AppConfig::from_json_or_default(&json).effective_screens().remove(0);
+            assert_eq!(screen.alternate_resolution, None);
+            assert_eq!(screen.applied_resolution(), ScreenResolution { width: 720, height: 1280 });
+        }
+    }
+
     #[test]
     fn explicit_invalid_resolution_keeps_its_fallback_after_saving() {
         for resolution in [
@@ -761,15 +873,18 @@ mod tests {
 
     #[test]
     fn phone_screen_mode_survives_edits_and_save() {
+        assert!(!AppConfig::from_json_or_default("{}").keep_windows_between_sessions);
         for mode in [PhoneScreenMode::Off, PhoneScreenMode::WhileConnected, PhoneScreenMode::Always] {
             let mut config = AppConfig::default().sanitize();
             config.set_phone_screen_mode(mode);
+            config.keep_windows_between_sessions = true;
             let updated = config.with_screen_updated(ScreenConfig::LEGACY_PHONE_ID, |mut screen| {
                 screen.enabled = false;
                 screen
             });
             let restored = AppConfig::from_json_or_default(&updated.to_json());
             assert_eq!(restored.phone_screen_mode(), mode);
+            assert!(restored.keep_windows_between_sessions);
             assert!(!restored.effective_screens()[0].enabled);
         }
     }
@@ -974,6 +1089,7 @@ mod tests {
             enabled: true,
             name: "   ".into(),
             resolution: None,
+            alternate_resolution: None,
         };
         let clean = screen.sanitize();
         assert_eq!(clean.device.screen, PhoneChoice::standard().screen, "坏规格回落标准屏");
@@ -996,6 +1112,23 @@ mod tests {
         let cfg = AppConfig::from_json_or_default(json);
         assert!(cfg.effective_screens().is_empty(), "坏规格的屏要被丢掉，不是修好");
         assert_eq!(cfg.phone, PhoneChoice::standard(), "旧字段回落到标准机型");
+    }
+
+    #[test]
+    fn unsafe_screen_ids_round_trip_without_aliasing_an_existing_literal_id() {
+        let supplied = "phone/tablet";
+        let literal = crate::paths::safe_screen_id(supplied).to_string();
+        let raw = serde_json::json!({"Screens": [{"id": supplied}, {"id": literal}, {"id": "desk:A"}, {"id": "x".repeat(500)}]});
+        let config = AppConfig::from_json_or_default(&raw.to_string());
+        let screens = config.effective_screens();
+        assert_eq!(screens.len(), 4);
+        assert_eq!(screens[1].id, literal);
+        assert_ne!(screens[0].id, screens[1].id);
+        for screen in &screens {
+            assert!(matches!(crate::paths::safe_screen_id(&screen.id), std::borrow::Cow::Borrowed(_)));
+        }
+        assert_eq!(config, AppConfig::from_json_or_default(&raw.to_string()));
+        assert_eq!(config, AppConfig::from_json_or_default(&config.to_json()));
     }
 
     #[test]

@@ -40,7 +40,7 @@ use super::model::{
 };
 use super::services::{
     AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
-    WindowControl, WindowLook, ZoomOutcome,
+    SavedWindowPlacement, WindowControl, WindowLook, ZoomOutcome,
 };
 
 /// C# `PhoneScreenSpec.MinimumLifetime`：手机屏建出来至少存在 2.5 秒，
@@ -292,6 +292,16 @@ impl RestoreGuards {
 }
 
 /// 跨线程共享的部分：状态快照、watch 表、重试句柄、平台接口与存储。
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct BorrowedWindow {
+    window: WindowKey,
+    process_start: u64,
+    original: Rect,
+    was_minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placement: Option<SavedWindowPlacement>,
+}
+
 struct DeskShared {
     state: Mutex<DeskState>,
     watches: Mutex<HashMap<WatchedKey, CancelToken>>,
@@ -311,6 +321,7 @@ struct DeskShared {
     timeline: Arc<dyn Timeline>,
     /// 每块屏一份还原记录（`phone-screen.json` / `screen-<id>.json`）。
     ledger: RestoreRecordStore<PhoneRecord>,
+    borrowed: JsonFileStore<Vec<BorrowedWindow>>,
     books: Arc<SharedDeskBooks>,
     /// 屏身份（C# `PhoneDesk` 的 `_screenId` / `_screenName` / `_behavior`）。
     screen_id: String,
@@ -361,6 +372,11 @@ impl DeskHub {
                 Ok(None) => {}
                 Err(_) => { guards.unreadable.insert(id.clone()); }
             }
+            match core.shared.borrowed.try_load_strict() {
+                Ok(Some(records)) => guards.placed.extend(records.into_iter().map(|r| r.window)),
+                Ok(None) => {}
+                Err(_) => { guards.unreadable.insert(id.clone()); }
+            }
             if let Some(record) = &core.record_rewrite {
                 guards.pending.entry(id).or_default().push(record.clone());
             }
@@ -406,11 +422,23 @@ impl DeskHub {
             core.flush_record_rewrite();
             let restoring = !active.contains(&Self::key(core.screen_id()));
             if restoring {
+                core.return_borrowed_windows(None);
                 let _ = core.put_back_leftover();
             }
             core.retiring.is_some() || core.persist_owed || (restoring && core.has_pending_record())
         });
         self.refresh_restore_guards();
+    }
+
+    pub(crate) fn check_ready_displays(&self, observed: &[(u32, String)]) {
+        for core in self.desks.values() {
+            let state = core.state();
+            if let Some(display) = core.display
+                && core.wanted() && !state.dismissed && state.screen_phase == PhoneScreenPhase::Ready
+            {
+                core.shared.displays.check_ready_display(display.id, observed);
+            }
+        }
     }
 
     pub(crate) fn ids(&self) -> Vec<String> {
@@ -464,8 +492,24 @@ impl DeskHub {
             .iter()
             .find(|(id, core)| **id != target && core.placed_window_key() == Some(window.key))
             .map(|(id, _)| id.clone());
+        for (id, core) in &mut self.desks {
+            if id != &target && core.state().borrowed.contains(&window.key)
+                && !core.return_borrowed_windows(Some(window.key)) { return; }
+        }
+        self.refresh_restore_guards();
+        if self.desks[&target].behavior() == ScreenBehavior::Computer
+            && let Some(source) = source.as_ref()
+        {
+            let core = self.desks.get_mut(source).expect("source desk");
+            let placement = core.placement.clone().expect("source placement");
+            if core.return_to_original(&placement, true) {
+                self.refresh_restore_guards();
+                self.desks.get_mut(&target).expect("target desk").pull_from_library(window);
+            }
+            return;
+        }
         let Some(source) = source else {
-            self.desks.get_mut(&target).expect("target desk").pull_with(window, None);
+            self.desks.get_mut(&target).expect("target desk").pull_from_library(window);
             return;
         };
         if self.desks.get_mut(&target).expect("target desk").zoom_operation_blocked() {
@@ -593,6 +637,7 @@ struct DeskHandle {
     /// 用户在等待期间再点几次，原先会排成好几条同样的动作，一条比一条更晚，
     /// 表现就是"点了半天没反应，然后突然连着动几下"。
     pull_pending: Arc<Mutex<Option<WindowKey>>>,
+    verify_queued: Arc<AtomicBool>,
     /// 共享队列的拥有者；字段本身不读，靠它的 `Drop` 在工作线程用完时退出。
     _owner: Option<Arc<HubOwner>>,
 }
@@ -617,7 +662,8 @@ pub(crate) struct DeskCore {
     /// A failed zoom must restore its debt even when the compensating write is locked.
     record_rewrite: Option<PhoneRecord>,
     recheck_generation: u64,
-    verifying: bool,
+    unshown_since: Option<f64>,
+    pending_borrowed_returns: HashSet<WindowKey>,
     checking_returns: bool,
     close_button_generation: Cell<u64>,
     close_button_inflight: Option<CloseButtonQuery>,
@@ -711,6 +757,7 @@ impl Desk {
             apps,
             timeline,
             ledger,
+            borrowed: JsonFileStore::new(paths.borrowed_file_for_screen(&screen_id)),
             books,
             screen_id: screen_id.clone(),
             screen_name: Mutex::new(screen_name),
@@ -733,7 +780,8 @@ impl Desk {
                 placement: None,
                 record_rewrite: None,
                 recheck_generation: 0,
-                verifying: false,
+                unshown_since: None,
+                pending_borrowed_returns: HashSet::new(),
                 checking_returns: false,
                 close_button_generation: Cell::new(0),
                 close_button_inflight: None,
@@ -748,6 +796,7 @@ impl Desk {
                 shared,
                 check_pending: Arc::new(AtomicBool::new(false)),
                 pull_pending: Arc::new(Mutex::new(None)),
+                verify_queued: Arc::new(AtomicBool::new(false)),
                 _owner: owner,
             }),
         }
@@ -845,28 +894,41 @@ impl Desk {
             return;
         }
         self.inner.slot.run(move |core: &mut DeskCore| {
-            core.pull_with(window, None);
+            core.begin(DeskWork::with_label(DeskWorkKind::Placing, window.label()));
+            core.place(window, true, None);
+            core.set_state(core.state().with_work(None));
         });
     }
 
     /// 对应 C# `PutBack`：把手机屏上的窗口放回原位。
     pub fn put_back(&self) {
-        self.inner.slot.run(DeskCore::put_back_placement);
+        self.inner.slot.run(|core| {
+            core.return_borrowed_windows(None);
+            core.put_back_placement();
+        });
+    }
+
+    pub(crate) fn return_borrowed(&self, key: WindowKey) {
+        self.inner.slot.run(move |core| { core.return_borrowed_windows(Some(key)); });
     }
 
     pub(crate) fn reset_retained_screen_session(&self, restore_windows: bool) {
         if restore_windows {
-            // 正在等待 App 窗口的操作也在串行队列中，先通知它结束等待。
-            self.inner.shared.session_generation.fetch_add(1, Ordering::SeqCst);
+            self.finish_retained_screen_session(false);
+        } else {
+            self.inner.slot.run(DeskCore::reenter_dismissed_screen);
         }
+    }
+
+    pub(crate) fn finish_retained_screen_session(&self, keep_windows: bool) {
+        self.inner.shared.session_generation.fetch_add(1, Ordering::SeqCst);
         self.inner.slot.run(move |core| {
-            if restore_windows {
-                core.cancel_watches();
-                core.replaced = None;
-                core.set_state(
-                    core.state().with_notice(None).with_quitting_cleared().with_closing_cleared(),
-                );
+            core.cancel_watches();
+            core.replaced = None;
+            core.set_state(core.state().with_notice(None).with_quitting_cleared().with_closing_cleared());
+            if !keep_windows {
                 core.put_back_placement();
+                core.return_borrowed_windows(None);
             }
             // 收起动作可能仍在队列里，在这里读取它提交后的状态。
             core.reenter_dismissed_screen();
@@ -1028,7 +1090,17 @@ impl Desk {
 
     /// 对应 C# `VerifyPlacement`：确认手机屏上的窗口还在。
     pub fn verify_placement(&self) {
-        self.inner.slot.run(|core: &mut DeskCore| core.verify_placement());
+        let queued = &self.inner.verify_queued;
+        if self.inner.shared.state.lock().expect("desk state").placed.is_none()
+            || queued.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let queued = Arc::clone(queued);
+        self.inner.slot.run(move |core: &mut DeskCore| {
+            core.verify_placement();
+            queued.store(false, Ordering::Release);
+        });
     }
 
     /// 对应 C# `DisplaysChanged`。
@@ -1037,8 +1109,13 @@ impl Desk {
     }
 
     /// 对应 C# `Recover`：启动时把上次没还回去的窗口还回去。
+    pub(crate) fn recover_borrowed_windows(&self) {
+        self.inner.slot.run(|core| { core.return_borrowed_windows(None); });
+    }
+
     pub fn recover(&self) {
         self.inner.slot.run(|core: &mut DeskCore| {
+            core.return_borrowed_windows(None);
             let _ = core.put_back_leftover();
         });
     }
@@ -1398,6 +1475,7 @@ impl DeskCore {
             // 善后和定时器都能触发核对。等已安排的重试到期，耗尽后等用户操作。
             if self.display.is_none()
                 && self.failures <= RETRY_DELAYS.len()
+                && !self.state().screen_retry_exhausted
                 && self.shared.pending_retry.lock().expect("retry").is_none()
             {
                 self.add_screen();
@@ -1469,6 +1547,7 @@ impl DeskCore {
     /// 对应 C# `RemoveScreenAsync`。
     fn remove_screen(&mut self) {
         self.log("撤屏：开始");
+        self.return_borrowed_windows(None);
         if let Some(placement) = self.placement.clone() {
             let mut record = placement.record;
             self.put_back(&mut record, true);
@@ -1588,7 +1667,8 @@ impl DeskCore {
     fn fail_screen(&mut self, failure: Option<PhoneScreenErrorKind>) {
         self.cancel_retry_keeping_failures();
         self.failures += 1;
-        let delay = RETRY_DELAYS.get(self.failures - 1).copied();
+        let delay = RETRY_DELAYS.get(self.failures - 1).copied()
+            .filter(|_| failure != Some(PhoneScreenErrorKind::PhysicalDisplayLost));
         let mut state = self
             .state()
             .with_screen_phase(PhoneScreenPhase::Failed)
@@ -2221,9 +2301,9 @@ impl DeskCore {
     }
 
     /// 对应 C# `Pull`：入队前的 Begin + PlaceAsync + 清 work。
-    pub(crate) fn pull_with(&mut self, window: WindowInfo, transfer: Option<PhoneRecord>) -> bool {
+    pub(crate) fn pull_from_library(&mut self, window: WindowInfo) -> bool {
         self.begin(DeskWork::with_label(DeskWorkKind::Placing, window.label()));
-        let accepted = self.place(window, true, transfer);
+        let accepted = self.place_from_library(window);
         self.set_state(self.state().with_work(None));
         accepted
     }
@@ -2274,6 +2354,130 @@ impl DeskCore {
         self.reach(window)
     }
 
+    fn borrowed_records(&self) -> Option<Vec<BorrowedWindow>> {
+        match self.shared.borrowed.try_load_strict() {
+            Ok(records) => Some(records.unwrap_or_default()),
+            Err(error) => {
+                self.warn(format!("读不到电脑屏借窗记录：{error}"));
+                self.set_state(self.state().with_notice(Some(DeskNotice::RecordUnwritable)));
+                None
+            }
+        }
+    }
+
+    fn save_borrowed(&self, records: &Vec<BorrowedWindow>) -> bool {
+        let result = if records.is_empty() {
+            self.shared.borrowed.try_delete()
+        } else {
+            self.shared.borrowed.save(records)
+        };
+        if let Err(error) = result {
+            self.warn(format!("无法保存电脑屏借窗记录：{error}"));
+            self.set_state(self.state().with_notice(Some(DeskNotice::RecordUnwritable)));
+            return false;
+        }
+        let mut state = self.state();
+        state.borrowed = records.iter().map(|r| r.window).collect();
+        self.set_state(state);
+        true
+    }
+
+    fn borrow_window(&mut self, window: &WindowInfo) -> bool {
+        let Some(id) = self.ready_display("移入电脑屏") else { return false };
+        let Some(area) = self.shared.displays.bounds_of(id) else { return false };
+        let Some(mut records) = self.borrowed_records() else { return false };
+        let Some(look) = self.shared.windows.look(window.key) else { return false };
+        if !look.minimized && area.contains(look.frame.center()) {
+            self.shared.windows.focus(window.key);
+            return true;
+        }
+        let guards = self.restore_guards();
+        let Some(stamp) = self.shared.windows.process_start_stamp(window.key.pid) else { return false };
+        if !records.iter().any(|r| r.window == window.key && r.process_start == stamp) {
+            if guards.blocked() || guards.placed.contains(&window.key)
+                || guards.pending.values().flatten().any(|r| r.window == window.key)
+            {
+                self.set_state(self.state().with_notice(Some(DeskNotice::RecordUnwritable)));
+                return false;
+            }
+            records.push(BorrowedWindow {
+                window: window.key, process_start: stamp,
+                original: look.frame, was_minimized: look.minimized,
+                placement: self.shared.windows.saved_placement(window.key),
+            });
+            if !self.save_borrowed(&records) { return false; }
+        }
+        let width = look.frame.width.min(area.width);
+        let height = look.frame.height.min(area.height);
+        let offset = ((records.len().saturating_sub(1) % 5) as f64) * 24.0;
+        let target = Rect::new(
+            area.x + ((area.width - width) / 2.0 + offset).min(area.width - width),
+            area.y + ((area.height - height) / 2.0 + offset).min(area.height - height),
+            width, height,
+        );
+        if self.shared.windows.move_window(window.key, target)
+            .is_some_and(|got| area.contains(got.center()))
+        {
+            self.shared.windows.focus(window.key);
+            return true;
+        }
+        self.return_borrowed_windows(Some(window.key));
+        self.set_state(self.state().with_notice(Some(DeskNotice::WindowUnresponsive {
+            app: window.app_name.clone(),
+        })));
+        false
+    }
+
+    pub(crate) fn return_borrowed_for_pid(&mut self, pid: i32) -> bool {
+        let keys: Vec<_> = self.state().borrowed.into_iter().filter(|w| w.pid == pid).collect();
+        keys.into_iter().all(|key| self.return_borrowed_windows(Some(key)))
+    }
+
+    /// Persist successful returns together. Any unsuccessful entry remains available
+    /// after shutdown or crash. A write failure can only repeat an idempotent move.
+    pub(crate) fn return_borrowed_windows(&mut self, only: Option<WindowKey>) -> bool {
+        let Some(mut records) = self.borrowed_records() else { return false };
+        // Publish records recovered from a previous process even when every move fails.
+        let mut state = self.state();
+        state.borrowed = records.iter().map(|record| record.window).collect();
+        self.set_state(state);
+        if records.is_empty() {
+            self.pending_borrowed_returns.clear();
+            return true;
+        }
+        let before = records.len();
+        let requested: Vec<_> = records.iter().filter(|r| only.is_none_or(|key| r.window == key))
+            .map(|r| r.window).collect();
+        self.pending_borrowed_returns.extend(requested.iter().copied());
+        records.retain(|r| {
+            if only.is_some_and(|key| r.window != key) { return true; }
+            if !self.shared.windows.exists(r.window) { return false; }
+            let Some(stamp) = self.shared.windows.process_start_stamp(r.window.pid) else {
+                return true;
+            };
+            if stamp != r.process_start { return false; }
+            if let Some(placement) = r.placement {
+                return !self.shared.windows.restore_placement(r.window, placement);
+            }
+            let restored = self.shared.windows.move_window(r.window, r.original)
+                .is_some_and(|frame| frame.matches(r.original, 4.0));
+            if restored && r.was_minimized {
+                self.shared.windows.set_minimized(r.window, true);
+            }
+            !restored
+        });
+        if before != records.len() && !self.save_borrowed(&records) { return false; }
+        self.pending_borrowed_returns.retain(|key| records.iter().any(|r| r.window == *key));
+        requested.iter().all(|key| !self.pending_borrowed_returns.contains(key))
+    }
+
+    fn place_from_library(&mut self, window: WindowInfo) -> bool {
+        match self.behavior() {
+            ScreenBehavior::Computer => self.borrow_window(&window),
+            ScreenBehavior::TouchScreen => self.place(window, true, None),
+        }
+    }
+
     /// 对应 C# `PlaceAsync`；跨屏转移沿用来源的原始还原坐标。
     fn place(&mut self, window: WindowInfo, zoom: bool, transfer: Option<PhoneRecord>) -> bool {
         self.place_prepared(window, zoom, transfer, None)
@@ -2321,6 +2525,7 @@ impl DeskCore {
 
         // Returning the previous source may have settled its handoff in this action.
         let guards = self.restore_guards();
+        let new_window_record = transfer.is_none();
         let (owed_index, record) = {
             let book = self.left_behind();
             // 跨屏转移时不查 left-behind：记录直接沿用来源屏的。
@@ -2383,7 +2588,9 @@ impl DeskCore {
         }
         if look.full_screen {
             self.shared.windows.set_full_screen(window.key, false);
-            if let Some(windowed) = self.shared.windows.look(window.key) {
+        }
+        if (look.full_screen || look.minimized) && new_window_record && owed_index.is_none() {
+            if let Some(windowed) = self.shared.windows.look(window.key).filter(|look| !look.minimized && !look.full_screen) {
                 next.record.original = self.original_frame(windowed.frame, id);
                 self.write_record(&next.record);
             }
@@ -2461,6 +2668,12 @@ impl DeskCore {
             self.set_state(self.state().with_notice(Some(DeskNotice::RecordUnwritable)));
             return Some(record.clone());
         }
+        if self.shared.windows.is_withdrawn(record.window) {
+            return self.handoff_to_book(record, true);
+        }
+        if self.shared.windows.look(record.window).is_some_and(|look| look.full_screen) {
+            self.shared.windows.set_full_screen(record.window, false);
+        }
         let zoom = record.zoom;
         if zoom != 0 {
             // Reserve the repayment before changing the window, just as change_zoom
@@ -2522,6 +2735,9 @@ impl DeskCore {
 
     /// 对应 C# `StuckOrGoneAsync`。
     fn stuck_or_gone(&mut self, record: &PhoneRecord, what: &str) -> Option<PhoneRecord> {
+        if self.shared.windows.is_withdrawn(record.window) {
+            return self.handoff_to_book(record, true);
+        }
         if self.shared.windows.exists(record.window) {
             self.warn(format!(
                 "{} 还在，但{what}，还原记录留着，稍后再放回",
@@ -2535,6 +2751,10 @@ impl DeskCore {
 
     /// 对应 C# `LeaveBehindAsync`：窗口已经不在了，把"回来的样子"记下来。
     fn leave_behind(&mut self, record: &PhoneRecord) -> Option<PhoneRecord> {
+        self.handoff_to_book(record, false)
+    }
+
+    fn handoff_to_book(&mut self, record: &PhoneRecord, withdrawn: bool) -> Option<PhoneRecord> {
         if self.zoom_operation_blocked() { return Some(record.clone()); }
         if !self.flush_record_rewrite() {
             return Some(record.clone());
@@ -2559,7 +2779,9 @@ impl DeskCore {
                     };
                     next.entries.remove(index);
                 }
-                next.add(LeftBehindEntry::new(record.clone(), now));
+                let mut entry = LeftBehindEntry::new(record.clone(), now);
+                entry.withdrawn = withdrawn;
+                next.add(entry);
             }
             match self.shared.books.left_behind_file.save(&next) {
                 Ok(()) => {
@@ -2659,6 +2881,9 @@ impl DeskCore {
     fn set_placement(&mut self, placement: Option<Placement>) {
         let signature = |placement: &Placement| (placement.window.key, placement.settled, placement.asking);
         let changed = self.placement.as_ref().map(signature) != placement.as_ref().map(signature);
+        if self.placement.as_ref().map(|p| p.window.key) != placement.as_ref().map(|p| p.window.key) {
+            self.unshown_since = None;
+        }
         if changed {
             self.close_button_generation.set(self.close_button_generation.get().wrapping_add(1));
         }
@@ -2846,6 +3071,7 @@ impl DeskCore {
 
     fn has_pending_record(&self) -> bool {
         self.record_rewrite.is_some()
+            || self.shared.borrowed.try_load_strict().map(|r| r.is_some_and(|v| !v.is_empty())).unwrap_or(true)
             || self.shared.ledger.try_pending().map(|record| record.is_some()).unwrap_or(true)
     }
 
@@ -2900,46 +3126,47 @@ impl DeskCore {
 
     /// 对应 C# `VerifyPlacement`。
     fn verify_placement(&mut self) {
-        if self.placement.is_none() || self.state().work.is_some() || self.verifying {
+        let Some(placement) = self.placement.clone() else { return };
+        if self.state().work.is_some() {
             return;
         }
-        self.verifying = true;
-        if let Some(placement) = self.placement.clone() {
-            if !self.shared.windows.exists(placement.window.key) {
-                if let Some(record) = self.leave_behind(&placement.record) {
-                    let mut pending = placement;
-                    pending.record = record;
-                    self.set_placement(Some(pending));
+        let key = placement.window.key;
+        let exists = self.shared.windows.exists(key);
+        if exists && self.shared.windows.is_shown(key) {
+            self.unshown_since = None;
+            return;
+        }
+        if exists {
+            let now = self.now();
+            let since = self.unshown_since.get_or_insert(now);
+            if now - *since < 1.0 {
+                return;
+            }
+            if !self.shared.windows.is_withdrawn(key) {
+                if !self.state().list_visible {
                     self.set_state(self.state().with_list_visible(true));
-                    self.verifying = false;
-                    return;
+                    self.match_width();
                 }
-                self.log(format!(
-                    "手机屏上的 {} 在外部关闭，回到 App 资源库",
-                    placement.window.label()
-                ));
-                self.set_placement(None);
-                self.set_state(self.state().with_list_visible(true));
-                let mut known = placement.known.clone();
-                known.insert(placement.window.key);
-                self.replaced = Some(Replaced {
-                    pid: placement.window.key.pid,
-                    known,
-                    until: self.now() + REPLACE_WAIT,
-                });
-                self.match_width();
-            } else if !self.state().list_visible
-                && !self.shared.windows.is_shown(placement.window.key)
-            {
-                self.log(format!(
-                    "手机屏上的 {} 不在屏上了，回到 App 资源库",
-                    placement.window.label()
-                ));
-                self.set_state(self.state().with_list_visible(true));
-                self.match_width();
+                return;
             }
         }
-        self.verifying = false;
+
+        if let Some(record) = self.handoff_to_book(&placement.record, exists) {
+            let mut pending = placement;
+            pending.record = record;
+            self.set_placement(Some(pending));
+            self.set_state(self.state().with_list_visible(true));
+            return;
+        }
+        self.log(format!("{} 已关闭或收进托盘，保留归还记录", placement.window.label()));
+        self.set_placement(None);
+        self.set_state(self.state().with_list_visible(true));
+        if !exists {
+            let mut known = placement.known;
+            known.insert(key);
+            self.replaced = Some(Replaced { pid: key.pid, known, until: self.now() + REPLACE_WAIT });
+        }
+        self.match_width();
     }
 
     /// 对应 C# `DisplaysChanged`：显示器配置变了，等一下再重查。
@@ -3063,7 +3290,7 @@ impl DeskCore {
                     self.state()
                         .with_work(Some(DeskWork::with_label(DeskWorkKind::Placing, target.label()))),
                 );
-                self.place(target.clone(), true, None);
+                self.place_from_library(target.clone());
                 return;
             }
             if launcher_exited && app_windows.is_empty() {
@@ -3085,6 +3312,7 @@ impl DeskCore {
     /// 对应 C# `Quit` 里排进队列的那段。
     pub(crate) fn quit_app(&mut self, app: RunningApp) {
         let pid = app.pid;
+        if !self.return_borrowed_for_pid(pid) { return; }
         self.set_state(self.state().with_notice(None).with_quitting_added(pid));
 
         if let Some(placement) = self.placement.clone()
@@ -3117,6 +3345,7 @@ impl DeskCore {
     /// 对应 C# `Close` 里排进队列的那段。
     fn close_window(&mut self, window: WindowInfo) {
         let key = window.key;
+        if self.state().borrowed.contains(&key) && !self.return_borrowed_windows(Some(key)) { return; }
         let watch_key = WatchedKey::for_close(key);
         if self.shared.watches.lock().expect("watches").contains_key(&watch_key) {
             return;
@@ -3225,6 +3454,9 @@ impl DeskCore {
 
     /// 对应 C# `CheckReturns`。
     pub(crate) fn check_returns(&mut self) {
+        for key in self.pending_borrowed_returns.clone() {
+            self.return_borrowed_windows(Some(key));
+        }
         if (self.replaced.is_none() && self.left_behind().entries.is_empty())
             || self.state().work.is_some()
             || self.checking_returns
@@ -3350,7 +3582,7 @@ impl DeskCore {
                     .frames(pid)
                     .into_iter()
                     .filter(|(key, frame)| {
-                        !skip.contains(key) && self.left_behind().awaits(&app_id, frame.size())
+                        !skip.contains(key) && self.left_behind().awaits_window(&app_id, *key, frame.size())
                     })
                     .collect();
                 if candidates.is_empty() {
@@ -3379,7 +3611,7 @@ impl DeskCore {
         let entry = self.left_behind().entries[index].clone();
         // App-wide debt must be repaid before returned_as drops its zoom value.
         if entry.scope() == Some(ZoomScope::App) && entry.record.zoom != 0 { return; }
-        if self.wanted() && self.placement.is_none() {
+        if !entry.withdrawn && self.wanted() && self.placement.is_none() {
             if let Some(display) = self.display
                 && self
                     .shared
@@ -3399,6 +3631,9 @@ impl DeskCore {
             let mut after = before.clone();
             after.zoom = 0;
             if !self.execute_zoom(ZoomSource::Shared, &before, &after, window.key, -owed.zoom) { return; }
+        }
+        if self.shared.windows.look(window.key).is_some_and(|look| look.full_screen) {
+            self.shared.windows.set_full_screen(window.key, false);
         }
         if self.shared.windows.move_window(window.key, owed.original).is_none() {
             return;
@@ -3425,11 +3660,22 @@ impl DeskCore {
             {
                 continue;
             }
-            if self.shared.apps.is_running(entry.record.window.pid)
-                && !self.shared.windows.shown_windows(entry.record.window.pid).is_empty()
-                && !self.repay_app_zoom(&entry.record)
-            {
-                continue;
+            if self.shared.apps.is_running(entry.record.window.pid) {
+                let shown = self.shared.windows.shown_windows(entry.record.window.pid);
+                if entry.withdrawn {
+                    // A tray application can live with no visible sibling. Its global
+                    // zoom remains owed until a window from this application is visible.
+                    let Some(target) = shown.iter().find(|w| {
+                        w.app_id.as_deref().zip(entry.record.app_id.as_deref())
+                            .is_some_and(|(actual, saved)| actual.eq_ignore_ascii_case(saved))
+                    }) else { continue };
+                    let mut after = entry.record.clone();
+                    after.zoom = 0;
+                    if !self.execute_zoom(ZoomSource::Shared, &entry.record, &after,
+                        target.key, -entry.record.zoom) { continue; }
+                } else if !shown.is_empty() && !self.repay_app_zoom(&entry.record) {
+                    continue;
+                }
             }
             self.left_behind().entries[index].record.zoom = 0;
             changed = true;
@@ -3839,6 +4085,21 @@ mod tests {
             state.screen_phase != PhoneScreenPhase::Preparing
                 || (state.screen_failure.is_none() && !state.screen_retry_exhausted)
         }));
+    }
+
+    #[test]
+    fn persistent_physical_loss_waits_for_explicit_retry() {
+        let harness = Harness::new();
+        harness.displays.physical_loss_on_create.store(true, Ordering::SeqCst);
+        harness.desk.set_wanted(true);
+        harness.desk.idle();
+        assert!(harness.desk.state().screen_retry_exhausted);
+        harness.desk.inner.slot.call(|core| core.reconcile());
+        assert_eq!(harness.displays.create_calls(), 1);
+        harness.desk.retry_exhausted_screen();
+        harness.desk.idle();
+        assert_eq!(harness.displays.create_calls(), 2);
+        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
     }
 
     #[test]
@@ -5848,6 +6109,50 @@ mod tests {
             Some(fresh_key),
             "新窗口应该被放上手机屏"
         );
+    }
+
+    #[test]
+    fn transient_hiding_keeps_the_window_and_confirmed_tray_returns_it_on_reopen() {
+        let harness = Harness::new();
+        let key = WindowKey::new(71, 0x702);
+        let info = window(key, Some("zed.exe"), "document");
+        let original = Rect::new(80.0, 85.0, 800.0, 600.0);
+        harness.windows.insert_window(info.clone(), original);
+        harness.apps.set_pids("zed.exe", vec![key.pid]);
+        ready_screen(&harness);
+        harness.desk.pull(info);
+        harness.desk.idle();
+
+        harness.windows.withdrawn.lock().unwrap().insert(key);
+        harness.desk.verify_placement();
+        harness.desk.idle();
+        assert!(!harness.desk.state().list_visible);
+        harness.timeline.advance(0.5);
+        harness.windows.withdrawn.lock().unwrap().remove(&key);
+        harness.desk.verify_placement();
+        harness.desk.idle();
+        assert!(!harness.desk.state().list_visible);
+
+        harness.windows.withdrawn.lock().unwrap().insert(key);
+        harness.desk.verify_placement();
+        harness.desk.idle();
+        harness.timeline.advance(1.1);
+        harness.desk.verify_placement();
+        harness.desk.idle();
+        assert!(harness.desk.state().placed.is_none());
+        assert!(harness.desk.state().list_visible);
+        assert_eq!(harness.desk.left_behind_len(), 1);
+        harness.desk.check_returns();
+        harness.desk.idle();
+        assert!(harness.windows.zoom_delta_total() > 0, "隐藏窗口的字号债务还需保留");
+
+        harness.windows.withdrawn.lock().unwrap().remove(&key);
+        harness.windows.insert(key, Rect::new(700.0, 700.0, 700.0, 700.0));
+        harness.desk.check_returns();
+        harness.desk.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
+        assert_eq!(harness.windows.zoom_delta_total(), 0);
+        assert_eq!(harness.desk.left_behind_len(), 0);
     }
 
     #[test]

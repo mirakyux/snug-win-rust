@@ -7,6 +7,7 @@
 
 mod bubble;
 mod controller;
+mod sunlogin_session;
 mod desktop_settings;
 mod display_layout;
 mod driver;
@@ -17,6 +18,7 @@ mod logging;
 mod mobile_library;
 mod privileged;
 mod projection;
+mod remote_check;
 mod settings;
 mod theme;
 mod shots;
@@ -32,6 +34,9 @@ use snug_core::PhoneCatalog;
 
 fn main() -> eframe::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "--check-remote") {
+        std::process::exit(remote_check::run(&arguments));
+    }
     let preview_settings = arguments.iter().find_map(|argument| {
         argument
             .strip_prefix("--preview-settings=")

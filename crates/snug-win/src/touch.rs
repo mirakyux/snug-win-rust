@@ -281,14 +281,12 @@ impl HookEngine {
         self.regions = regions;
         if self.regions.is_empty() {
             self.reset_gesture();
-        } else if self.active_region.is_some() {
-            let held = self.held_press_point.unwrap_or(Point::ZERO);
-            self.active_region = self
-                .regions
-                .iter()
-                .find(|region| region.frame.contains(held))
-                .copied()
-                .or_else(|| self.regions.first().copied());
+        } else if let Some(previous) = self.active_region {
+            // A vanished screen cannot hand a pending drag or click to its neighbour.
+            self.active_region = self.regions.iter().find(|region| region.frame == previous.frame).copied();
+            if self.active_region.is_none() {
+                self.reset_gesture();
+            }
         }
     }
 
@@ -935,8 +933,12 @@ impl TouchHook {
                 Ok(engine) => engine,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            // Cancel pending replays when their physical destination leaves the topology.
+            let removed = engine.regions().iter().any(|old| {
+                !regions.iter().any(|current| current.frame == old.frame)
+            });
             engine.set_regions(regions.clone());
-            if regions.is_empty() {
+            if removed || regions.is_empty() {
                 self.input_route.fetch_add(NEXT_GENERATION, Ordering::AcqRel);
             }
         }
@@ -1775,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn changing_regions_while_pressed_repicks_by_the_press_point() {
+    fn changing_regions_preserves_the_screen_and_cancels_a_removed_origin() {
         let a = region_at(0.0, 1.0);
         let b = region_at(600.0, 1.0);
         let c = region_at(600.0, 3.0); // 与 b 同位置，scale 不同，便于区分
@@ -1791,13 +1793,15 @@ mod tests {
         );
         assert_eq!(engine.region(), Some(b));
 
-        // 按住没松时换区域列表：用按下的那个点在新列表里重选。
+        // 相同矩形上的 DPI 变化保留当前手势。
         engine.set_regions(vec![a, c]);
         assert_eq!(engine.region(), Some(c));
 
-        // 新列表谁都不覆盖按下的点 → 退回第一块。
+        // The default region remains available for the next press, and this press is cancelled.
         engine.set_regions(vec![a]);
         assert_eq!(engine.region(), Some(a));
+        let release = engine.on_event(TouchInputKind::Release, Point::new(700.0, 300.0), 0.2, true, false, no_bubble);
+        assert!(release.pass_original && release.commands.is_empty());
     }
 
     #[test]

@@ -190,6 +190,7 @@ mod tests {
             enabled: true,
             name: "副屏".into(),
             resolution: None,
+            alternate_resolution: None,
         };
         let fit = ScreenPlan::fit_of(&screen);
         assert_eq!(fit.kind(), DeviceKind::Computer);

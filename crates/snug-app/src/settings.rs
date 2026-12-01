@@ -26,6 +26,7 @@ use snug_core::desk::PhoneScreenErrorKind;
 use snug_core::{AppConfig, AppThemeMode, PhoneChoice, PhoneScreenMode, PhoneScreenSpec, ScreenConfig};
 
 mod desktop;
+mod resolution;
 
 fn screen_spec_text(screen: &ScreenConfig) -> String {
     let fit = snug_core::ScreenPlan::fit_of(screen);
@@ -313,7 +314,13 @@ pub enum ChangeImpact {
 
 /// 对比两份配置，得出影响面。判定顺序从“最重”到“最轻”。
 pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
-    if before.screens != after.screens || before.crossdesk_enabled != after.crossdesk_enabled {
+    if before.screens != after.screens || before.crossdesk_enabled != after.crossdesk_enabled
+        || before.simultaneous_screens != after.simultaneous_screens
+        || before.phone_safe_area != after.phone_safe_area
+        || before.keep_windows_between_sessions != after.keep_windows_between_sessions
+        || before.sunlogin_enabled != after.sunlogin_enabled
+        || before.uu_background_wait != after.uu_background_wait
+    {
         return ChangeImpact::Screens;
     }
     if before.phone != after.phone || before.zoom_steps != after.zoom_steps {
@@ -430,6 +437,8 @@ struct ResolutionDraft {
     width: String,
     height: String,
     custom: bool,
+    // Keep the same ratio while successive slider updates round to driver-compatible pixels.
+    scale_basis: Option<(ScreenResolution, ScreenResolution)>,
 }
 
 impl ResolutionDraft {
@@ -441,6 +450,7 @@ impl ResolutionDraft {
 
     fn from_resolution(resolution: ScreenResolution) -> Self {
         Self {
+            scale_basis: None,
             width: resolution.width.to_string(),
             height: resolution.height.to_string(),
             custom: !RESOLUTION_PRESETS
@@ -473,11 +483,7 @@ impl ResolutionDraft {
         let Some(resolution) = self.resolution() else {
             return false;
         };
-        if screen.resolution == Some(resolution) {
-            return false;
-        }
-        screen.resolution = Some(resolution);
-        true
+        screen.apply_resolution(resolution)
     }
 }
 
@@ -659,7 +665,8 @@ impl SettingsWindow {
         self.resolution_drafts.retain(|id, _| {
             let old = previous.iter().find(|screen| screen.id == *id);
             let new = current.iter().find(|screen| screen.id == *id);
-            old.zip(new).is_some_and(|(old, new)| old.resolution == new.resolution)
+            old.zip(new).is_some_and(|(old, new)| old.resolution == new.resolution
+                && old.alternate_resolution == new.alternate_resolution && old.device == new.device)
         });
         if let Some(id) = &self.screen_detail
             && let Some(screen) = current.iter().find(|screen| screen.id == *id)
@@ -1020,12 +1027,16 @@ impl SettingsWindow {
         });
         ui.add_space(8.0);
         Self::card(ui, "远控", |ui| {
+            Self::labeled_checkbox(ui, &mut cfg.uu_background_wait, "UU 切后台时保留手机屏",
+                "已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。");
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.crossdesk_enabled,
                 "启用 CrossDesk（实验性）",
                 "尚未经过真机远控测试。手机端请使用绝对鼠标。",
             );
+            Self::labeled_checkbox(ui, &mut cfg.sunlogin_enabled, "启用向日葵（实验性）",
+                "检测本机被控桌面会话，按手机屏设置建屏或收屏。");
         });
         ui.add_space(8.0);
         if ui
@@ -1132,6 +1143,12 @@ impl SettingsWindow {
             }
         });
         ui.add_space(8.0);
+        if cfg.phone_screen_mode() == PhoneScreenMode::Always {
+            ui.checkbox(&mut cfg.keep_windows_between_sessions, "远控断开后，将窗口留在当前虚拟屏");
+        }
+        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
+        ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
+            .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
         self.show_windows_display_scale(ui);
 
         let screens = cfg.effective_screens();
@@ -1194,7 +1211,7 @@ impl SettingsWindow {
         }
         ui.label(
             egui::RichText::new(format!(
-                "最多 {} 块，同一时间使用当前选中的一块。",
+                "最多可保存 {} 块屏幕。",
                 ScreenConfig::LIMIT
             ))
             .small()
@@ -1284,6 +1301,7 @@ impl SettingsWindow {
             .entry(screen.id.clone())
             .or_insert_with(|| ResolutionDraft::from_screen(&screen));
         resolution_fields(ui, draft, &screen.id);
+        resolution::clarity_controls(ui, draft, &screen);
         ui.label(
             egui::RichText::new("选择预设或编辑宽高后，点击应用才会改屏。")
                 .small()
@@ -1449,6 +1467,7 @@ impl SettingsWindow {
                         name.to_string()
                     },
                     resolution: Some(resolution),
+                    alternate_resolution: None,
                 }
                 .sanitize(),
             );
@@ -1610,6 +1629,7 @@ impl SettingsWindow {
             let message = match (failure, self.status.screen_retry_exhausted) {
                 (PhoneScreenErrorKind::NeverOnline, false) => "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
                 (PhoneScreenErrorKind::NeverOnline, true) => "虚拟屏未上线，已停止自动重试。",
+                (PhoneScreenErrorKind::PhysicalDisplayLost, _) => "实体屏持续离线或主屏已改变。请核对显示设置后手动重试。",
                 (PhoneScreenErrorKind::CreateFailed, false) => "虚拟屏创建失败，Snug 将自动重试。",
                 (PhoneScreenErrorKind::CreateFailed, true) => "虚拟屏创建失败，已停止自动重试。",
             };
@@ -2090,6 +2110,60 @@ mod tests {
         click_settings_label(&ctx, &output, "确认删除", &mut window, &mut cfg);
         assert!(cfg.effective_screens().is_empty());
         assert!(window.is_open(), "deletion returns to the screen list");
+    }
+
+    #[test]
+    fn desktop_and_narrow_phone_apply_the_preview_only_after_confirmation() {
+        for desktop in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, false);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let width = if desktop { 760.0 } else { 320.0 };
+            let mut cfg = standard().sanitize();
+            let before = cfg.clone();
+            let mut window = SettingsWindow::new();
+            window.open();
+            window.screen_detail = Some(cfg.effective_screens()[0].id.clone());
+            let mut frame = |cfg: &mut AppConfig, events: Vec<egui::Event>| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1800.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+                    },
+                )
+            };
+            let mut click = |cfg: &mut AppConfig, label: &str| {
+                let _ = frame(cfg, vec![]);
+                let output = frame(cfg, vec![]);
+                let overflow = output.shapes.iter()
+                    .map(|shape| drawn_bounds(&shape.shape).right()).fold(0.0_f32, f32::max);
+                assert!(overflow <= width + 1.0, "{label} drew to {overflow} at {width}");
+                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(drawn_bounds(&shape.shape).center()),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing visible {label} on {}-point surface", width));
+                for pressed in [true, false] {
+                    let _ = frame(cfg, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            };
+            click(&mut cfg, "调整清晰度");
+            click(&mut cfg, "横屏");
+            click(&mut cfg, "最清晰 · 2346 × 1320（按机型）");
+            assert_eq!(cfg, before, "preview must keep the active display untouched");
+            click(&mut cfg, "应用分辨率");
+            let screen = cfg.effective_screens().remove(0);
+            assert_eq!(screen.applied_resolution(), ScreenResolution { width: 2346, height: 1320 });
+            assert_eq!(screen.alternate_resolution, Some(ScreenResolution::DEFAULT));
+            click(&mut cfg, "竖屏");
+            click(&mut cfg, "应用分辨率");
+            assert_eq!(cfg.effective_screens()[0].applied_resolution(), ScreenResolution::DEFAULT);
+        }
     }
 
     #[test]
@@ -2666,6 +2740,26 @@ mod tests {
     }
 
     #[test]
+    fn uu_background_wait_is_opt_in_and_applies_immediately() {
+        let before = AppConfig::from_json_or_default("{}");
+        assert!(!before.uu_background_wait);
+        let mut after = before.clone();
+        after.uu_background_wait = true;
+        assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
+        assert!(AppConfig::from_json_or_default(&after.to_json()).uu_background_wait);
+    }
+
+    #[test]
+    fn sunlogin_setting_is_opt_in_and_applies_immediately() {
+        let before = AppConfig::from_json_or_default("{}");
+        assert!(!before.sunlogin_enabled);
+        let mut after = before.clone();
+        after.sunlogin_enabled = true;
+        assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
+        assert!(AppConfig::from_json_or_default(&after.to_json()).sunlogin_enabled);
+    }
+
+    #[test]
     fn theme_change_only_recolors() {
         let before = standard();
         let mut after = before.clone();
@@ -2673,6 +2767,25 @@ mod tests {
         assert_eq!(classify_change(&before, &after), ChangeImpact::Theme);
         // 换主题不该弹"需要重来"的提示。
         assert_eq!(change_hint(ChangeImpact::Theme), None);
+    }
+
+    #[test]
+    fn portrait_safe_area_is_opt_in_and_notifies_the_display_policy() {
+        let before = AppConfig::from_json_or_default("{}");
+        assert!(!before.phone_safe_area);
+        let mut after = before.clone();
+        after.phone_safe_area = true;
+        assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
+        assert!(AppConfig::from_json_or_default(&after.to_json()).phone_safe_area);
+    }
+
+    #[test]
+    fn toggling_simultaneous_screens_reapplies_the_display_policy() {
+        let before = standard();
+        let mut after = before.clone();
+        after.simultaneous_screens = !before.simultaneous_screens;
+        assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
+        assert_eq!(classify_change(&after, &before), ChangeImpact::Screens);
     }
 
     #[test]

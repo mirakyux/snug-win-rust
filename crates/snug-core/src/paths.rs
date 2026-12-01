@@ -6,6 +6,19 @@ use std::path::{Path, PathBuf};
 
 pub const DATA_FOLDER: &str = "SnugWin";
 
+/// Reserve room in one NTFS component for the record prefix and atomic-write suffix.
+pub(crate) fn is_safe_screen_id(id: &str) -> bool {
+    !id.is_empty() && id != "." && id != ".." && id.encode_utf16().take(201).count() <= 200
+        && !id.chars().any(|ch| ch < ' ' || r#"<>:"/\\|?*"#.contains(ch))
+}
+
+pub(crate) fn safe_screen_id(id: &str) -> std::borrow::Cow<'_, str> {
+    if is_safe_screen_id(id) {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    std::borrow::Cow::Owned(format!("id-{}", crate::update::sha256_hex(id.as_bytes())))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     data_dir: PathBuf,
@@ -68,10 +81,14 @@ impl Paths {
                 if !id.trim().is_empty()
                     && !id.eq_ignore_ascii_case(crate::config::ScreenConfig::LEGACY_PHONE_ID) =>
             {
-                self.data_dir.join(format!("screen-{id}.json"))
+                self.data_dir.join(format!("screen-{}.json", safe_screen_id(id)))
             }
             _ => self.phone_record_file(),
         }
+    }
+
+    pub(crate) fn borrowed_file_for_screen(&self, id: &str) -> PathBuf {
+        self.data_dir.join(format!("borrowed-{}.json", safe_screen_id(id)))
     }
 
     pub fn zoom_book_file(&self) -> PathBuf {
@@ -142,6 +159,24 @@ mod tests {
             p.owned_displays_file(),
             Path::new(r"C:\Users\test\AppData\Local\SnugWin\owned-displays.json")
         );
+    }
+
+    #[test]
+    fn unsafe_and_long_ids_stay_in_one_component_and_are_recoverable_by_filename() {
+        let paths = sample();
+        let long = "屏幕".repeat(200);
+        let mut names = std::collections::HashSet::new();
+        for id in ["phone/main", r"phone\main", "..", "phone:main", &long] {
+            let record = paths.record_file_for_screen(Some(id));
+            let borrowed = paths.borrowed_file_for_screen(id);
+            assert_eq!(record.parent(), Some(paths.data_dir()));
+            assert_eq!(borrowed.parent(), Some(paths.data_dir()));
+            let name = record.file_stem().unwrap().to_str().unwrap().strip_prefix("screen-").unwrap();
+            assert!(names.insert(name.to_owned()));
+            assert_eq!(record, paths.record_file_for_screen(Some(name)));
+            assert_eq!(borrowed, paths.borrowed_file_for_screen(name));
+        }
+        assert_eq!(paths.borrowed_file_for_screen("desk.A 1"), paths.data_dir().join("borrowed-desk.A 1.json"));
     }
 
     #[test]

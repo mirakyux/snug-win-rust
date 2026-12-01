@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use snug_core::desk::services::ZoomOutcome;
+use snug_core::desk::services::{SavedWindowPlacement, ZoomOutcome};
 use snug_core::desk::{WindowControl, WindowLook};
 use snug_core::{Rect, WindowInfo, WindowKey};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
@@ -39,7 +39,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextW, WINDOWPLACEMENT,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
     SetForegroundWindow, SetWindowPos, ShowWindow, WindowFromPoint, GA_ROOT, GWL_EXSTYLE,
     GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
@@ -86,7 +86,7 @@ pub struct WindowProbe {
     pub visible: bool,
     pub minimized: bool,
     pub maximized: bool,
-    pub cloaked: bool,
+    pub cloak_flags: u32,
     /// `GWL_EXSTYLE`
     pub ex_style: u32,
     /// `GWL_STYLE`
@@ -108,7 +108,7 @@ impl WindowProbe {
             visible: true,
             minimized: false,
             maximized: false,
-            cloaked: false,
+            cloak_flags: 0,
             ex_style: 0,
             style: 0,
             has_owner: false,
@@ -233,7 +233,10 @@ pub fn enumerate_standard(
     let mut cache: HashMap<i32, ProcessMeta> = HashMap::new();
 
     for probe in probes {
-        if !probe.visible || probe.cloaked {
+        // A minimized UWP frame may have only the DWM shell cloak bit set.
+        let minimized_uwp = include_minimized && probe.minimized
+            && probe.class == "ApplicationFrameWindow" && probe.cloak_flags == 2;
+        if !probe.visible || (probe.cloak_flags != 0 && !minimized_uwp) {
             continue;
         }
         if probe.pid == self_pid {
@@ -338,6 +341,8 @@ pub trait WindowApi: Send + Sync {
     }
     /// 单个窗口的状态；窗口已经没了（或不是窗口）返回 `None`。
     fn probe(&self, handle: u64) -> Option<WindowProbe>;
+    fn saved_placement(&self, _handle: u64) -> Option<SavedWindowPlacement> { None }
+    fn restore_placement(&self, _handle: u64, _saved: SavedWindowPlacement) -> bool { false }
     fn process_meta(&self, pid: i32) -> ProcessMeta;
     /// 看得见的边框（DWM 扩展边框优先）。
     fn visible_bounds(&self, handle: u64) -> Option<Rect>;
@@ -478,6 +483,20 @@ impl<A: WindowApi> Windows<A> {
 }
 
 impl<A: WindowApi> WindowControl for Windows<A> {
+    fn process_start_stamp(&self, pid: i32) -> Option<u64> {
+        use windows::Win32::Foundation::{CloseHandle, FILETIME};
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32) }.ok()?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let result = unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) };
+        let _ = unsafe { CloseHandle(process) };
+        result.ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
     fn exists(&self, window: WindowKey) -> bool {
         // C#：先 IsWindow，再核对 PID，防止句柄被系统复用。
         self.api
@@ -485,18 +504,38 @@ impl<A: WindowApi> WindowControl for Windows<A> {
             .is_some_and(|probe| probe.pid == window.pid)
     }
 
+    fn saved_placement(&self, window: WindowKey) -> Option<SavedWindowPlacement> {
+        self.exists(window).then(|| self.api.saved_placement(window.handle)).flatten()
+    }
+
+    fn restore_placement(&self, window: WindowKey, saved: SavedWindowPlacement) -> bool {
+        self.api.probe(window.handle).is_some_and(|probe| {
+            probe.pid == window.pid && (probe.visible || probe.minimized) && probe.cloak_flags == 0
+        }) && self.api.restore_placement(window.handle, saved)
+    }
+
     fn is_shown(&self, window: WindowKey) -> bool {
         self.api.probe(window.handle).is_some_and(|probe| {
-            probe.pid == window.pid && probe.visible && !probe.minimized && !probe.cloaked
+            probe.pid == window.pid && probe.visible && !probe.minimized && probe.cloak_flags == 0
+        })
+    }
+
+    fn is_withdrawn(&self, window: WindowKey) -> bool {
+        self.api.probe(window.handle).is_some_and(|probe| {
+            probe.pid == window.pid && !probe.visible && !probe.minimized && probe.cloak_flags == 0
         })
     }
 
     fn look(&self, window: WindowKey) -> Option<WindowLook> {
         let probe = self.api.probe(window.handle)?;
-        if probe.pid != window.pid {
+        if probe.pid != window.pid || (!probe.minimized && !probe.visible) {
             return None;
         }
-        let frame = self.api.visible_bounds(window.handle)?;
+        let frame = if probe.minimized {
+            (probe.rect.width > 0.0 && probe.rect.height > 0.0).then_some(probe.rect)?
+        } else {
+            self.api.visible_bounds(window.handle)?
+        };
         let full_screen = self.api.monitor_rect_of(window.handle).is_some_and(|monitor| {
             is_likely_full_screen(frame, monitor, probe.style & WS_CAPTION == WS_CAPTION)
         });
@@ -505,6 +544,9 @@ impl<A: WindowApi> WindowControl for Windows<A> {
 
     fn move_window(&self, window: WindowKey, target: Rect) -> Option<Rect> {
         let probe = self.api.probe(window.handle)?;
+        if probe.pid != window.pid || (!probe.minimized && !probe.visible) {
+            return None;
+        }
         if probe.minimized || probe.maximized {
             self.api.show(window.handle, ShowCommand::Restore);
         }
@@ -535,14 +577,14 @@ impl<A: WindowApi> WindowControl for Windows<A> {
         let Some(probe) = self.api.probe(window.handle) else {
             return;
         };
-        if probe.maximized {
+        if probe.pid == window.pid && probe.maximized {
             self.api.show(window.handle, ShowCommand::Restore);
             sleep_for(self.timings.restore_settle);
         }
     }
 
     fn set_minimized(&self, window: WindowKey, on: bool) {
-        if self.api.probe(window.handle).is_none() {
+        if !self.exists(window) {
             return;
         }
         self.api.show(
@@ -710,7 +752,30 @@ impl WinDesktop {
         Some(rect_of(rect))
     }
 
-    fn is_cloaked(window: HWND) -> bool {
+    fn minimized_normal_rect(window: HWND, ex_style: u32) -> Option<Rect> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(window, &mut placement) }.ok()?;
+        let mut frame = rect_of(placement.rcNormalPosition);
+        if ex_style & WS_EX_TOOLWINDOW == 0 {
+            // WINDOWPLACEMENT gives workspace coordinates for ordinary top-level windows.
+            let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                return None;
+            }
+            frame.x += f64::from(info.rcWork.left - info.rcMonitor.left);
+            frame.y += f64::from(info.rcWork.top - info.rcMonitor.top);
+        }
+        Some(frame)
+    }
+
+    fn cloak_flags(window: HWND) -> u32 {
         let mut cloaked = 0i32;
         let status = unsafe {
             DwmGetWindowAttribute(
@@ -720,7 +785,7 @@ impl WinDesktop {
                 std::mem::size_of::<i32>() as u32,
             )
         };
-        status.is_ok() && cloaked != 0
+        if status.is_ok() { cloaked as u32 } else { 0 }
     }
 
     fn class_name(window: HWND) -> String {
@@ -773,17 +838,24 @@ impl WinDesktop {
             // 自己的窗口不读标题：快照（`probes`）只为恢复别人的窗口，而读自己的标题
             // 要跨线程发 `WM_GETTEXT`，收尾时 UI 线程正阻塞等 desk 线程，白白多等一个超时。
             let title = if pid == self_pid { String::new() } else { Self::window_title(window) };
+            let minimized = IsIconic(window).as_bool();
+            let ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            let rect = if minimized {
+                Self::minimized_normal_rect(window, ex_style)
+            } else {
+                Self::window_rect(window)
+            };
             Some(WindowProbe {
                 handle,
                 pid: pid as i32,
                 visible: IsWindowVisible(window).as_bool(),
-                minimized: IsIconic(window).as_bool(),
+                minimized,
                 maximized: IsZoomed(window).as_bool(),
-                cloaked: Self::is_cloaked(window),
-                ex_style: GetWindowLongPtrW(window, GWL_EXSTYLE) as u32,
+                cloak_flags: Self::cloak_flags(window),
+                ex_style,
                 style: GetWindowLongPtrW(window, GWL_STYLE) as u32,
                 has_owner,
-                rect: Self::window_rect(window).unwrap_or(Rect::ZERO),
+                rect: rect.unwrap_or(Rect::ZERO),
                 class: Self::class_name(window),
                 title,
             })
@@ -945,6 +1017,42 @@ impl WindowApi for WinDesktop {
 
     fn probe(&self, handle: u64) -> Option<WindowProbe> {
         Self::probe_window(handle)
+    }
+
+    fn saved_placement(&self, handle: u64) -> Option<SavedWindowPlacement> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(hwnd(handle), &mut placement) }.ok()?;
+        let frame = placement.rcNormalPosition;
+        Some(SavedWindowPlacement {
+            normal: [frame.left, frame.top, frame.right, frame.bottom],
+            minimized_at: [placement.ptMinPosition.x, placement.ptMinPosition.y],
+            maximized_at: [placement.ptMaxPosition.x, placement.ptMaxPosition.y],
+            show: placement.showCmd,
+            flags: placement.flags.0,
+        })
+    }
+
+    fn restore_placement(&self, handle: u64, saved: SavedWindowPlacement) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPlacement, WINDOWPLACEMENT_FLAGS};
+        // GetWindowPlacement returns SW_SHOWNORMAL, SW_SHOWMINIMIZED or SW_SHOWMAXIMIZED.
+        if !(1..=3).contains(&saved.show) { return false; }
+        let [left, top, right, bottom] = saved.normal;
+        let placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            flags: WINDOWPLACEMENT_FLAGS(saved.flags & 3),
+            showCmd: saved.show,
+            ptMinPosition: POINT { x: saved.minimized_at[0], y: saved.minimized_at[1] },
+            ptMaxPosition: POINT { x: saved.maximized_at[0], y: saved.maximized_at[1] },
+            rcNormalPosition: RECT { left, top, right, bottom },
+        };
+        unsafe { SetWindowPlacement(hwnd(handle), &placement) }.is_ok()
+            && self.saved_placement(handle).is_some_and(|got| {
+                got.show == saved.show && got.normal.iter().zip(saved.normal)
+                    .all(|(got, wanted)| got.abs_diff(wanted) <= 4)
+            })
     }
 
     fn process_meta(&self, pid: i32) -> ProcessMeta {
@@ -1198,6 +1306,32 @@ mod tests {
         assert!(!position_own_window(handle, bounds));
     }
 
+    #[test]
+    fn native_placement_round_trips_maximized_and_minimized_restore_bounds() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_SHOWMAXIMIZED, WS_CHILD,
+        };
+        // Child windows on an invisible parent exercise Win32 without showing UI.
+        unsafe {
+            let parent = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(),
+                0, 0, 800, 650, None, None, None, None).unwrap();
+            let child = CreateWindowExW(Default::default(), w!("STATIC"), None, WS_CHILD,
+                40, 55, 300, 200, Some(parent), None, None, None).unwrap();
+            let handle = child.0 as usize as u64;
+            for cmd in [SW_SHOWMAXIMIZED, SW_MINIMIZE] {
+                let _ = ShowWindow(child, cmd);
+                let original = WinDesktop.saved_placement(handle).unwrap();
+                let _ = ShowWindow(child, SW_RESTORE);
+                let _ = SetWindowPos(child, None, 70, 80, 180, 100, SWP_NOACTIVATE | SWP_NOZORDER);
+                assert!(WinDesktop.restore_placement(handle, original));
+                let restored = WinDesktop.saved_placement(handle).unwrap();
+                assert_eq!(restored.show, original.show);
+                assert_eq!(restored.normal, original.normal);
+            }
+            DestroyWindow(parent).unwrap();
+        }
+    }
+
     // ----- 纯函数 -----
 
     #[test]
@@ -1318,7 +1452,7 @@ mod tests {
 
         let mut cloaked = normal.clone();
         cloaked.handle = 0x12;
-        cloaked.cloaked = true;
+        cloaked.cloak_flags = 2;
 
         let mut minimized = normal.clone();
         minimized.handle = 0x13;
@@ -1577,6 +1711,26 @@ mod tests {
         let state = Arc::new(Mutex::new(FakeState { windows, ..FakeState::default() }));
         let service = Windows::with_api(FakeApi(state.clone()), fast_timings());
         (service, state)
+    }
+
+    #[test]
+    fn shell_cloaked_minimized_uwp_is_listed_with_normal_bounds() {
+        let key = WindowKey::new(100, 0x10);
+        let normal = Rect::new(-1200.0, 160.0, 655.0, 450.0);
+        let mut window = fake_window(key.handle, key.pid, Rect::new(-32000.0, -32000.0, 8.0, 8.0));
+        window.probe.rect = normal;
+        window.probe.minimized = true;
+        window.probe.cloak_flags = 2;
+        window.probe.class = "ApplicationFrameWindow".to_string();
+        let probes = [window.probe.clone()];
+        assert_eq!(enumerate_standard(&probes, 0, None, true, |_| ProcessMeta::default()).len(), 1);
+        assert!(enumerate_standard(&probes, 0, None, false, |_| ProcessMeta::default()).is_empty());
+        let mut other_desktop = probes[0].clone();
+        other_desktop.minimized = false;
+        assert!(enumerate_standard(&[other_desktop], 0, None, true, |_| ProcessMeta::default()).is_empty());
+        let (service, _) = make(vec![window]);
+        assert_eq!(service.look(key).unwrap().frame, normal);
+        assert!(!service.is_withdrawn(key));
     }
 
     #[test]

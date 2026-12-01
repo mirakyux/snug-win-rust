@@ -14,6 +14,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, Predefin
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::settings::{PHONE_SCREEN_MODES, SettingsTab, phone_screen_mode_label};
+use crate::controller::ReconnectTicket;
 
 const ICON_SIZE: u32 = 32;
 const ICON_BYTES: usize = (ICON_SIZE * ICON_SIZE * 4) as usize;
@@ -23,7 +24,7 @@ const IDLE_ICON: &[u8; ICON_BYTES] = include_bytes!("../assets/snugwin-idle-32x3
 const CONNECTED_ICON: &[u8; ICON_BYTES] = include_bytes!("../assets/snugwin-connected-32x32.rgba");
 
 /// 托盘上的一次用户操作。副作用由调用方落地（和 `settings` 的动作队列同风格）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TrayCommand {
     /// 打开设置窗并切到指定页（C# 的 `ShowSettings(index)`）。
     OpenSettings(usize),
@@ -32,6 +33,7 @@ pub enum TrayCommand {
     OpenPreview,
     /// 重新进入手机屏：撤销"收起"（C# `ReenterScreen`）。
     Reenter,
+    EndInterruptedRemote(ReconnectTicket),
     /// 选择手机屏的显示模式。
     SetPhoneScreenMode(PhoneScreenMode),
     /// 退出（先还原窗口）。
@@ -44,6 +46,8 @@ pub struct Tray {
     status_item: MenuItem,
     mode_items: [(PhoneScreenMode, CheckMenuItem); 3],
     reentry_item: MenuItem,
+    end_remote_item: MenuItem,
+    reconnect_ticket: Option<ReconnectTicket>,
     settings_id: MenuId,
     update_id: MenuId,
     diagnostics_id: MenuId,
@@ -66,6 +70,7 @@ impl Tray {
         let projection = MenuItem::new("虚拟屏投影...", true, None);
         // C# 里这一项默认 `Visible = false`，只在"手机屏被收起且还在会话里"时出现。
         let reentry = MenuItem::new("重新进入手机屏", false, None);
+        let end_remote_item = MenuItem::new("立即结束本次远程", false, None);
         let mode_items = PHONE_SCREEN_MODES.map(|option| {
             let item = CheckMenuItem::new(
                 phone_screen_mode_label(option),
@@ -91,6 +96,7 @@ impl Tray {
             &diagnostics,
             &update,
             &reentry,
+            &end_remote_item,
             &modes,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -118,6 +124,8 @@ impl Tray {
             mode_items,
             reentry_id: reentry.id().clone(),
             reentry_item: reentry,
+            end_remote_item,
+            reconnect_ticket: None,
             settings_id: settings.id().clone(),
             preview_id: preview.id().clone(),
             update_id: update.id().clone(),
@@ -149,6 +157,10 @@ impl Tray {
                 }
             } else if event.id == self.quit_id {
                 out.push(TrayCommand::Quit);
+            } else if &event.id == self.end_remote_item.id() {
+                if let Some(ticket) = self.reconnect_ticket {
+                    out.push(TrayCommand::EndInterruptedRemote(ticket));
+                }
             } else if let Some((mode, _)) = self
                 .mode_items
                 .iter()
@@ -172,6 +184,13 @@ impl Tray {
         if self.reentry_item.is_enabled() != available {
             self.reentry_item.set_enabled(available);
         }
+    }
+
+    pub(crate) fn set_reconnect_ticket(&mut self, ticket: Option<ReconnectTicket>) {
+        if self.reconnect_ticket.is_some() != ticket.is_some() {
+            self.end_remote_item.set_enabled(ticket.is_some());
+        }
+        self.reconnect_ticket = ticket;
     }
 
     /// 刷新状态行、提示文字与图标（对应 C# `RefreshTray`）。

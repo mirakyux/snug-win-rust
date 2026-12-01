@@ -6,7 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, SYSTEMTIME};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, SYSTEMTIME};
 use windows::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -40,6 +40,12 @@ pub enum CrossDeskActivity {
     Unknown,
 }
 
+/// Process presence is independent of whether its desktop log says it is sharing.
+pub struct CrossDeskReading {
+    pub host: Option<(u32, String)>,
+    pub activity: CrossDeskActivity,
+}
+
 #[derive(Default)]
 pub struct CrossDeskSensor {
     observation: Mutex<Observation>,
@@ -60,19 +66,24 @@ impl CrossDeskSensor {
     /// power-request list requires elevation, whereas the desktop log is read-only and
     /// available in the interactive session. Missing or ambiguous logs yield Unknown.
     pub fn sample(&self) -> CrossDeskActivity {
+        self.read().activity
+    }
+
+    pub fn read(&self) -> CrossDeskReading {
+        let unknown = CrossDeskReading { host: None, activity: CrossDeskActivity::Unknown };
         let Ok(mut observation) = self.observation.lock() else {
-            return CrossDeskActivity::Unknown;
+            return unknown;
         };
         let process = match crossdesk_process() {
             Ok(Some(process)) => process,
             Ok(None) => {
                 *observation = Observation::default();
-                return CrossDeskActivity::Inactive;
+                return CrossDeskReading { host: None, activity: CrossDeskActivity::Inactive };
             }
-            Err(_) => return CrossDeskActivity::Unknown,
+            Err(_) => return unknown,
         };
         let Some((executable, started_at)) = process_identity(process) else {
-            return CrossDeskActivity::Unknown;
+            return unknown;
         };
 
         let generation = (process, started_at);
@@ -87,10 +98,17 @@ impl CrossDeskSensor {
                 .collect();
             observation.process = Some(generation.clone());
         }
-        let mut readings = observation
+        let activity = observation.activity(&generation.1);
+        CrossDeskReading { host: Some(generation), activity }
+    }
+}
+
+impl Observation {
+    fn activity(&mut self, started_at: &str) -> CrossDeskActivity {
+        let mut readings = self
             .logs
             .iter_mut()
-            .filter_map(|log| log.activity(&generation.1));
+            .filter_map(|log| log.activity(started_at));
         let Some(mut latest) = readings.next() else {
             return CrossDeskActivity::Unknown;
         };
@@ -133,8 +151,8 @@ fn crossdesk_process() -> windows::core::Result<Option<u32>> {
                     ));
                 }
             }
-            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
-                return Ok(candidate);
+            if let Err(error) = unsafe { Process32NextW(snapshot, &mut entry) } {
+                return if error.code() == ERROR_NO_MORE_FILES.to_hresult() { Ok(candidate) } else { Err(error) };
             }
         }
     })();
@@ -173,6 +191,17 @@ fn process_identity(process_id: u32) -> Option<(PathBuf, String)> {
         }
         use std::os::windows::ffi::OsStringExt;
         let executable = PathBuf::from(std::ffi::OsString::from_wide(&image[..len as usize]));
+        // The snapshot PID could have been reused before OpenProcess. Recheck the
+        // image and the session while its process handle is still open.
+        let mut session = 0;
+        let mut ours = 0;
+        unsafe {
+            ProcessIdToSessionId(process_id, &mut session).ok()?;
+            ProcessIdToSessionId(GetCurrentProcessId(), &mut ours).ok()?;
+        }
+        if session != ours || !executable.file_name()?.to_str()?.eq_ignore_ascii_case("CrossDesk.exe") {
+            return None;
+        }
         let stamp = format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
             local.wYear,

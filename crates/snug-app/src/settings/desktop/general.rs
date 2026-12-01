@@ -80,8 +80,12 @@ impl SettingsWindow {
         ui.weak(self.autostart_description());
         self.show_autostart_error(ui);
         ui.add_space(6.0);
+        ui.checkbox(&mut cfg.uu_background_wait, "UU 切后台时保留手机屏");
+        ui.weak("已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。");
         ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
         ui.weak("尚未经过真机远控测试。手机端请使用绝对鼠标。");
+        ui.checkbox(&mut cfg.sunlogin_enabled, "启用向日葵（实验性）");
+        ui.weak("检测本机被控桌面会话，按手机屏设置建屏或收屏。");
     }
 
     fn desktop_diagnostics(&mut self, ui: &mut egui::Ui) {

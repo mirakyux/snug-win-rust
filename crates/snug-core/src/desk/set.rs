@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::paths::Paths;
 use crate::screen_plan::{ScreenBehavior, ScreenWish};
-use crate::windows::{AppInfo, RunningApp, WindowInfo};
+use crate::windows::{AppInfo, RunningApp, WindowInfo, WindowKey};
 
 use super::engine::{Desk, DeskEvents, DeskHub, HubOwner, SharedDeskBooks};
 use super::lane::SerialLane;
@@ -166,6 +166,7 @@ impl DeskSet {
                 self.forwarded_events(),
                 None,
             );
+            desk.recover_borrowed_windows();
             desk.set_remote(self.remote);
             desk.set_wanted(true);
             self.desks.insert(key, desk);
@@ -195,6 +196,9 @@ impl DeskSet {
                 let lower = name.to_ascii_lowercase();
                 let id = if lower == "phone-screen.json" {
                     crate::config::ScreenConfig::LEGACY_PHONE_ID.to_string()
+                } else if let Some(id) = lower.strip_prefix("borrowed-").and_then(|n| n.strip_suffix(".json")) {
+                    if id.is_empty() { continue; }
+                    name["borrowed-".len()..name.len() - ".json".len()].to_owned()
                 } else if let Some(id) = lower.strip_prefix("screen-").and_then(|name| name.strip_suffix(".json")) {
                     if id.is_empty() || id.eq_ignore_ascii_case(crate::config::ScreenConfig::LEGACY_PHONE_ID) {
                         continue;
@@ -205,7 +209,7 @@ impl DeskSet {
                 };
                 // Matching paths must also guard unreadable directories or links.
                 // The existing ledger reader decides whether recovery is possible.
-                ids.push(id);
+                if !ids.contains(&id) { ids.push(id); }
             }
             Ok(ids)
         })();
@@ -335,6 +339,15 @@ impl DeskSet {
         }
     }
 
+    pub fn check_ready_displays(&self, observed: Vec<(u32, String)>) {
+        let sampled = std::time::Instant::now();
+        self.lane.run(move |hub| {
+            if sampled.elapsed() <= std::time::Duration::from_secs(4) {
+                hub.check_ready_displays(&observed);
+            }
+        });
+    }
+
     pub fn settle_displays(&self) {
         self.discover_restore_files();
         for desk in self.desks.values() {
@@ -431,6 +444,12 @@ impl DeskSet {
         }
     }
 
+    pub fn finish_retained_screen_session(&self, keep_windows: bool) {
+        for desk in self.desks.values() {
+            desk.finish_retained_screen_session(keep_windows);
+        }
+    }
+
     /// 把一行日志送进 set 级的 log 通道（`DeskSetEvents::log`）。
     fn log(&self, message: impl Into<String>) {
         if let Some(sink) = &self.events.log {
@@ -438,12 +457,18 @@ impl DeskSet {
         }
     }
 
-    /// 对应 C# `Pull`：把窗口放到目标屏；若它正铺在别的屏上，先摘出那条还原记录，
-    /// 新屏沿用**原始的还原坐标**（而不是把它放回原位再重新记一次）。
+    /// 将电脑副屏借入的单个窗口归还到原位置。
+    pub fn return_borrowed(&self, screen_id: &str, window: WindowKey) {
+        if let Some(desk) = self.desks.get(&DeskHub::key(screen_id)) {
+            desk.return_borrowed(window);
+        }
+    }
+
+    /// 将窗口放到指定的资源库屏，转移时保留原始位置。
     pub fn pull(&self, target_screen_id: &str, window: WindowInfo) {
         // 静默返回是调试黑洞：真机上出现过"点了 App 什么都不发生、日志只有一行铺开"，
         // 就是因为这里找不到屏或行为不对。两个分支都留一条日志，代价是一行。
-        let Some(target) = self.desk_for_screen(Some(target_screen_id)) else {
+        let Some(target) = self.desks.get(&DeskHub::key(target_screen_id)) else {
             self.log(format!(
                 "放 {}：找不到屏 {target_screen_id}（现有 {:?}）",
                 window.label(),
@@ -452,14 +477,6 @@ impl DeskSet {
             return;
         };
         // 这两条与 C# `PhoneDesk.Pull` 入队前的判断一致。
-        if target.behavior() != ScreenBehavior::TouchScreen {
-            self.log(format!(
-                "放 {}：屏 {target_screen_id} 不是触屏（{:?}）",
-                window.label(),
-                target.behavior()
-            ));
-            return;
-        }
         if target.state().quitting.contains(&window.key.pid) {
             let (label, app) = (window.label(), window.app_name.clone());
             target.log(format!("{app} 正在退出，不放 {label}"));
@@ -491,7 +508,7 @@ impl DeskSet {
                 hub.pull_with_transfer(&target_key, window);
             } else {
                 match hub.core_mut(&target_key) {
-                    Some(core) => { core.pull_with(window, None); }
+                    Some(core) => { core.pull_from_library(window); }
                     None => {
                         if let Some(log) = &log {
                             log(&format!("放 {label}：桌面队列里没有屏 {key_label}"));
@@ -517,10 +534,9 @@ impl DeskSet {
                 if id == target_key {
                     continue;
                 }
-                if let Some(core) = hub.core_mut(&id)
-                    && core.placed_pid() == Some(pid)
-                {
-                    core.return_window_if_placed(pid);
+                if let Some(core) = hub.core_mut(&id) {
+                    if !core.return_borrowed_for_pid(pid) { return; }
+                    if core.placed_pid() == Some(pid) { core.return_window_if_placed(pid); }
                 }
             }
             if let Some(core) = hub.core_mut(&target_key) {
@@ -1490,6 +1506,38 @@ mod tests {
     }
 
     #[test]
+    fn retained_screen_can_keep_a_window_between_sessions_and_return_it_when_disabled() {
+        let mut harness = DeskSetHarness::new();
+        let wishes = vec![harness.wish("a")];
+        harness.set.set_remote(true);
+        harness.set.set_wishes(wishes);
+        harness.set.idle();
+        let key = WindowKey::new(45, 0x103);
+        let original = Rect::new(10.0, 20.0, 900.0, 600.0);
+        harness.windows.insert(key, original);
+        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness.set.idle();
+        let retained = harness.windows.frame_of(key);
+        assert_ne!(retained, Some(original));
+
+        harness.set.set_remote(false);
+        harness.set.finish_retained_screen_session(true);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), retained);
+        assert!(harness.set.state_of("a").unwrap().placed.is_some());
+        harness.set.set_remote(true);
+        harness.set.reset_retained_screen_session(false);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), retained);
+        harness.set.set_remote(false);
+        harness.set.finish_retained_screen_session(false);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
+        assert_eq!(harness.displays.create_calls().len(), 1);
+        assert_eq!(harness.displays.retire_calls(), 0);
+    }
+
+    #[test]
     fn state_is_isolated_between_screens() {
         let harness = ready_two_screens();
         let b_before = harness.set.state_of("b").unwrap();
@@ -1898,6 +1946,125 @@ mod tests {
 
         assert_eq!(harness.windows.frame_of(key), Some(original), "先还回原位");
         assert!(harness.set.state_of("a").unwrap().placed.is_none());
+    }
+
+    #[test]
+    fn computer_screen_keeps_independent_window_origins_and_returns_the_rest_on_exit() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_remote(true);
+        harness.set.set_wishes(vec![harness.computer_wish("desk")]);
+        harness.set.idle();
+        let first = WindowKey::new(71, 0x371);
+        let second = WindowKey::new(72, 0x372);
+        let a = Rect::new(80.0, 90.0, 600.0, 400.0);
+        let b = Rect::new(200.0, 210.0, 600.0, 400.0);
+        harness.windows.insert(first, a);
+        harness.windows.insert(second, b);
+        for key in [first, second] {
+            harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+            harness.set.idle();
+        }
+        let state = harness.set.state_of("desk").unwrap();
+        assert_eq!(state.borrowed.len(), 2);
+        assert!(state.placed.is_none());
+        let area = harness.displays.bounds_of(state.display_id.unwrap()).unwrap();
+        assert!(area.contains(harness.windows.frame_of(first).unwrap().center()));
+        assert!(area.contains(harness.windows.frame_of(second).unwrap().center()));
+        harness.set.return_borrowed("desk", first);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(first), Some(a));
+        assert!(harness.set.state_of("desk").unwrap().borrowed.contains(&second));
+        harness.set.shutdown();
+        assert_eq!(harness.windows.frame_of(second), Some(b));
+        assert!(!harness.paths.data_dir().join("borrowed-desk.json").exists());
+    }
+
+    #[test]
+    fn missing_or_unwritable_computer_restore_records_do_not_move_the_wrong_window() {
+        let mut harness = DeskSetHarness::new();
+        let key = WindowKey::new(73, 0x373);
+        let frame = Rect::new(11.0, 21.0, 500.0, 425.0);
+        harness.windows.insert(key, frame);
+        let path = harness.paths.data_dir().join("borrowed-desk.json");
+        std::fs::create_dir_all(&path).unwrap();
+        harness.set.set_wishes(vec![harness.computer_wish("desk")]);
+        harness.set.idle();
+        harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(frame));
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn a_failed_individual_computer_return_retries_without_returning_its_neighbour() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_wishes(vec![harness.computer_wish("desk")]);
+        harness.set.idle();
+        let first = WindowKey::new(80, 0x380);
+        let second = WindowKey::new(81, 0x381);
+        let original = Rect::new(150.0, 100.0, 550.0, 425.0);
+        for key in [first, second] {
+            harness.windows.insert(key, original);
+            harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+            harness.set.idle();
+        }
+        harness.windows.misplace_moves(1);
+        harness.set.return_borrowed("desk", first);
+        harness.set.idle();
+        assert_eq!(harness.set.state_of("desk").unwrap().borrowed.len(), 2);
+        harness.set.check_returns();
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(first), Some(original));
+        assert_eq!(harness.set.state_of("desk").unwrap().borrowed, [second].into());
+    }
+
+    #[test]
+    fn moving_between_a_computer_screen_and_a_phone_preserves_the_physical_origin() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
+        harness.set.idle();
+        let key = WindowKey::new(82, 0x382);
+        let original = Rect::new(150.0, 100.0, 550.0, 425.0);
+        harness.windows.insert(key, original);
+        let info = window(key, Some("editor.exe"), "Document");
+        for target in ["desk", "phone", "desk"] {
+            harness.set.pull(target, info.clone());
+            harness.set.idle();
+            let desk = harness.set.state_of("desk").unwrap();
+            let phone = harness.set.state_of("phone").unwrap();
+            assert_eq!(desk.borrowed.contains(&key), target == "desk");
+            assert_eq!(phone.placed.is_some(), target == "phone");
+        }
+        harness.set.return_borrowed("desk", key);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
+    }
+
+    #[test]
+    fn recovery_returns_borrowed_windows_for_a_removed_computer_screen() {
+        let harness = DeskSetHarness::new();
+        let key = WindowKey::new(75, 0x375);
+        let other = WindowKey::new(74, 0x374);
+        let original = Rect::new(11.0, 21.0, 500.0, 425.0);
+        let current = Rect::new(2400.0, 30.0, 500.0, 425.0);
+        harness.windows.insert(key, current);
+        harness.windows.insert(other, current);
+        let path = harness.paths.borrowed_file_for_screen("removed/旧电脑屏");
+        std::fs::create_dir_all(harness.paths.data_dir()).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!([
+            {"window": key, "process_start": 75, "original": original, "was_minimized": false},
+            {"window": other, "process_start": 1, "original": original, "was_minimized": false},
+        ])).unwrap()).unwrap();
+        harness.windows.misplace_moves(1);
+        harness.set.recover();
+        harness.set.idle();
+        // Recovery for the first item failed. The recycled PID must be skipped.
+        assert!(path.exists());
+        assert_eq!(harness.windows.frame_of(other), Some(current));
+        harness.set.settle_displays();
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
+        assert!(!path.exists());
     }
 
     #[test]

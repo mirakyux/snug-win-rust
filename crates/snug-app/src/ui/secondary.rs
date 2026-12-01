@@ -1,0 +1,194 @@
+use super::*;
+use crate::controller::TouchPane;
+use snug_core::{DeviceKind, ScreenConfig};
+
+pub(super) struct SecondaryPane {
+    mobile: MobileLibraryUi,
+    computer: ComputerLibrary,
+    shots: crate::shots::Shots,
+}
+
+impl Default for SecondaryPane {
+    fn default() -> Self {
+        Self {
+            mobile: MobileLibraryUi::default(),
+            computer: ComputerLibrary::default(),
+            shots: crate::shots::Shots::new(Arc::new(|| {})),
+        }
+    }
+}
+
+fn viewport_for(screen_id: &str) -> (egui::ViewportId, String, egui::ViewportBuilder) {
+    let viewport = egui::ViewportId::from_hash_of(("snug-secondary", screen_id));
+    let title = format!("Snug 屏幕 {:016x}", viewport.0.value());
+    let builder = egui::ViewportBuilder::default()
+        .with_title(&title)
+        .with_taskbar(false)
+        .with_active(false)
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_position([-30_000.0, -30_000.0])
+        .with_inner_size([80.0, 80.0]);
+    (viewport, title, builder)
+}
+
+impl PhoneHomeApp {
+    pub(super) fn secondary_screens(&self) -> Vec<(ScreenConfig, DeskState)> {
+        if !self.config.simultaneous_screens || self.finished || self.request_exit {
+            return Vec::new();
+        }
+        let selected =
+            crate::controller::selected_screen_id(&self.config, self.active_screen.as_deref());
+        self.config
+            .effective_screens()
+            .into_iter()
+            .filter(|screen| screen.enabled)
+            .take(ScreenConfig::LIMIT)
+            .filter(|screen| selected.as_ref() != Some(&screen.id))
+            .filter_map(|screen| {
+                let state = self.controller.state_of(Some(&screen.id));
+                (state.screen_phase == PhoneScreenPhase::Ready && state.display_id.is_some())
+                    .then_some((screen, state))
+            })
+            .collect()
+    }
+
+    pub(super) fn show_secondary_screens(
+        &mut self,
+        ctx: &egui::Context,
+        screens: &[(ScreenConfig, DeskState)],
+    ) -> Vec<TouchPane> {
+        let mut touch = Vec::new();
+        self.secondary
+            .retain(|id, _| screens.iter().any(|(screen, _)| &screen.id == id));
+        for (screen, state) in screens {
+            let Some((full, bar)) = state
+                .display_id
+                .and_then(|id| self.display_layout.phone_bounds(id))
+            else {
+                continue;
+            };
+            let (viewport, title, builder) = viewport_for(&screen.id);
+            let pane = self.secondary.entry(screen.id.clone()).or_default();
+            let mut action = None;
+            let mut show_library = false;
+            let computer = screen.device.kind == DeviceKind::Computer;
+            ctx.show_viewport_immediate(viewport, builder, |child, class| {
+                if class == egui::ViewportClass::Embedded {
+                    return;
+                }
+                if child.input(|input| input.viewport().close_requested()) {
+                    action = Some(ComputerAction::Library(LibraryAction::Dismiss));
+                    return;
+                }
+                pane.shots.poll();
+                let showing_bar =
+                    state.placed.is_some() && !state.list_visible && !pane.shots.is_open();
+                let bounds = if computer {
+                    pane.computer.bounds(full, child.pixels_per_point() as f64)
+                } else if showing_bar {
+                    bar
+                } else {
+                    full
+                };
+                let mut request = snug_win::PlacementRequest::new(bounds);
+                request.no_activate = if computer {
+                    !pane.computer.expanded
+                } else {
+                    showing_bar
+                };
+                request.focus_if_activated =
+                    computer && pane.computer.expanded && pane.computer.request_focus();
+                let Some(window) = snug_win::find_own_window(&title) else {
+                    return;
+                };
+                if !snug_win::placement_matches(window, &request, 2.0)
+                    && !snug_win::placement::apply_background(window, &request)
+                {
+                    return;
+                }
+                if computer {
+                    action = pane.computer.show(
+                        child,
+                        &mut self.library,
+                        full,
+                        state.work.is_some(),
+                        &state.borrowed,
+                        false,
+                    );
+                    return;
+                }
+                if let Some(region) = TouchPane::for_display(state, full, bounds) {
+                    touch.push(region);
+                }
+                if pane.shots.is_open() {
+                    pane.shots.show(child);
+                } else if showing_bar {
+                    let constrained = matches!(
+                        state.notice,
+                        Some(snug_core::desk::DeskNotice::WindowTooLarge { .. })
+                    );
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::default()
+                                .fill(self.palette.home_bar)
+                                .inner_margin(egui::Margin::symmetric(8, 6)),
+                        )
+                        .show(child, |ui| {
+                            ui.add_enabled_ui(state.work.is_none(), |ui| {
+                                match return_bar(
+                                    ui,
+                                    self.config.screenshot,
+                                    constrained,
+                                    self.palette,
+                                ) {
+                                    Some(ReturnBarAction::Library) => show_library = true,
+                                    Some(ReturnBarAction::Capture) => {
+                                        if let Some(placed) = &state.placed {
+                                            pane.shots.take(&placed.window);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            });
+                        });
+                } else {
+                    action = pane
+                        .mobile
+                        .show(
+                            child,
+                            &mut self.library,
+                            state,
+                            self.palette,
+                            false,
+                            &screen.name,
+                        )
+                        .map(ComputerAction::Library);
+                }
+            });
+            if show_library {
+                self.controller.show_list_of(Some(&screen.id));
+            }
+            match action {
+                Some(ComputerAction::Focus(window)) => {
+                    self.controller.focus_window(window.key, full)
+                }
+                Some(ComputerAction::Return(key)) => {
+                    self.controller.return_borrowed(Some(&screen.id), key)
+                }
+                Some(ComputerAction::Library(action)) => {
+                    if matches!(action, LibraryAction::Screens | LibraryAction::Settings) {
+                        self.active_screen = Some(screen.id.clone());
+                        self.controller
+                            .set_active_screen(self.active_screen.clone());
+                        self.preview = None;
+                        self.last_phone_rect = None;
+                    }
+                    self.apply_library_action_for(action, ctx, Some(&screen.id));
+                }
+                None => {}
+            }
+        }
+        touch
+    }
+}

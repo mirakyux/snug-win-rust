@@ -118,6 +118,12 @@ impl SettingsWindow {
         if mode != current_mode {
             cfg.set_phone_screen_mode(mode);
         }
+        if mode == snug_core::PhoneScreenMode::Always {
+            ui.checkbox(&mut cfg.keep_windows_between_sessions, "远控断开后，将窗口留在当前虚拟屏");
+        }
+        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
+        ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
+            .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
         self.show_windows_display_scale(ui);
     }
 
@@ -155,6 +161,7 @@ impl SettingsWindow {
                 .entry(id.clone())
                 .or_insert_with(|| ResolutionDraft::from_screen(&screen));
             desktop_resolution(ui, draft);
+            super::super::resolution::clarity_controls(ui, draft, &screen);
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
@@ -268,6 +275,7 @@ impl SettingsWindow {
                             name.to_string()
                         },
                         resolution: Some(resolution),
+                        alternate_resolution: None,
                     }
                     .sanitize(),
                 );

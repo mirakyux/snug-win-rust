@@ -18,6 +18,17 @@ use crate::geometry::Rect;
 use crate::screen_fit::ScreenFit;
 use crate::windows::{AppInfo, DisplayModeInfo, OtherDisplay, WindowInfo, WindowKey};
 
+/// Win32 workspace coordinates must round-trip through WINDOWPLACEMENT, including
+/// the normal size to use when a maximized window is later restored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedWindowPlacement {
+    pub normal: [i32; 4],
+    pub minimized_at: [i32; 2],
+    pub maximized_at: [i32; 2],
+    pub show: u32,
+    pub flags: u32,
+}
+
 /// 窗口当前的位置与状态（对应 C# `WindowLook`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLook {
@@ -60,6 +71,7 @@ impl CancelToken {
 pub enum PhoneScreenErrorKind {
     CreateFailed,
     NeverOnline,
+    PhysicalDisplayLost,
 }
 
 /// 加手机屏失败（对应 C# `PhoneScreenException`）。
@@ -79,6 +91,7 @@ impl PhoneScreenException {
                 "虚拟显示器创建失败，请检查 virtual-display-rs 驱动是否已安装并运行"
             }
             PhoneScreenErrorKind::NeverOnline => "手机屏已创建但系统未将其上线",
+            PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体显示器持续离线或主屏身份发生变化",
         };
         Self {
             kind,
@@ -130,6 +143,8 @@ pub trait PhoneDisplays: Send + Sync {
     /// 平台可以继续保留未获驱动确认的归属记录，并避免复用这些编号。
     fn retire(&self, display_id: u32) -> bool;
     fn is_online(&self, display_id: u32) -> bool;
+    /// Periodic maintenance only for a previously ready, still wanted display.
+    fn check_ready_display(&self, _display_id: u32, _observed: &[(u32, String)]) {}
     fn width_of(&self, display_id: u32) -> Option<i32>;
     fn set_width(&self, display_id: u32, width: i32);
     fn bounds_of(&self, display_id: u32) -> Option<Rect>;
@@ -151,7 +166,13 @@ pub enum ZoomOutcome {
 /// 窗口控制（对应 C# `IWindowControl`）。
 pub trait WindowControl: Send + Sync {
     fn exists(&self, window: WindowKey) -> bool;
+    /// OS process creation time distinguishes recycled PIDs across recovery.
+    fn process_start_stamp(&self, pid: i32) -> Option<u64>;
+    fn saved_placement(&self, _window: WindowKey) -> Option<SavedWindowPlacement> { None }
+    fn restore_placement(&self, _window: WindowKey, _saved: SavedWindowPlacement) -> bool { false }
     fn is_shown(&self, window: WindowKey) -> bool;
+    /// The application hid this live window (e.g. closed it to the tray).
+    fn is_withdrawn(&self, window: WindowKey) -> bool;
     fn look(&self, window: WindowKey) -> Option<WindowLook>;
     /// 把窗口挪到指定位置，返回系统实际给的位置。
     fn move_window(&self, window: WindowKey, frame: Rect) -> Option<Rect>;
