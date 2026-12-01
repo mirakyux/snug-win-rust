@@ -797,6 +797,16 @@ impl Controller {
         }
     }
 
+    pub fn retry_exhausted_screen(&self, screen_id: Option<&str>) {
+        if let Some(id) = self.resolve_screen(screen_id) {
+            self.enqueue(move |desks| {
+                if let Some(desk) = desks.desk_for_screen(Some(&id)) {
+                    desk.retry_exhausted_screen();
+                }
+            });
+        }
+    }
+
     pub fn retry_resolution(&self, screen_id: String) {
         self.enqueue(move |desks| {
             if let Some(desk) = desks.desk_for_screen(Some(&screen_id)) {

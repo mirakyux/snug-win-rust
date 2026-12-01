@@ -1376,6 +1376,8 @@ impl PhoneHomeApp {
             driver_broker_connected,
             driver_reconnecting: self.driver_retry.is_some(),
             driver_connection_result,
+            screen_failure: state.screen_failure,
+            screen_retry_exhausted: state.screen_retry_exhausted,
             failed_resolution_screen,
             elevated: self.elevated,
             protected_login_copy: self.protected_login_copy,
@@ -1625,6 +1627,9 @@ impl PhoneHomeApp {
                 }
             }
             SettingsAction::StartDisplayDiagnostics => self.start_display_diagnostics(ctx),
+            SettingsAction::RetryPhoneScreen => {
+                self.controller.retry_exhausted_screen(self.active_screen.as_deref());
+            }
             SettingsAction::OpenWindowsDisplaySettings => {
                 if let Err(error) = snug_win::apps::open_display_settings() {
                     crate::warn!("打开 Windows 显示设置失败：{error}");

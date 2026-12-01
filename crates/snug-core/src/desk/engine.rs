@@ -39,7 +39,8 @@ use super::model::{
     DeskGone, DeskNotice, DeskState, DeskWork, DeskWorkKind, PhoneScreenPhase, PlacedWindow,
 };
 use super::services::{
-    AppControl, CancelToken, PhoneDisplays, SystemTimeline, Timeline, WindowControl, WindowLook, ZoomOutcome,
+    AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
+    WindowControl, WindowLook, ZoomOutcome,
 };
 
 /// C# `PhoneScreenSpec.MinimumLifetime`：手机屏建出来至少存在 2.5 秒，
@@ -158,6 +159,8 @@ struct Retiring {
     before: Surroundings,
     permanently: bool,
     retry_after: f64,
+    /// Allow one early cleanup after the desktop first reports the output offline.
+    retry_on_offline: bool,
 }
 
 /// 此刻摆在手机屏上的窗口（对应 C# 私有类 `Placement`）。
@@ -973,10 +976,21 @@ impl Desk {
 
     /// Retry a failed creation after the user reconnects the driver.
     pub fn retry_failed_screen(&self) {
-        self.inner.slot.run(|core: &mut DeskCore| {
+        self.retry_creation(false);
+    }
+
+    /// Retry after automatic creation attempts have been exhausted.
+    pub fn retry_exhausted_screen(&self) {
+        self.retry_creation(true);
+    }
+
+    fn retry_creation(&self, require_exhausted: bool) {
+        self.inner.slot.run(move |core: &mut DeskCore| {
+            let state = core.state();
             if core.wanted()
-                && !core.state().dismissed
-                && core.state().screen_phase == PhoneScreenPhase::Failed
+                && !state.dismissed
+                && state.screen_phase == PhoneScreenPhase::Failed
+                && (!require_exhausted || state.screen_retry_exhausted)
                 && core.display.is_none()
             {
                 core.cancel_retry();
@@ -1441,14 +1455,12 @@ impl DeskCore {
                         before,
                         permanently: !self.remote(),
                         retry_after: self.now() + RETIRE_RETRY_DELAY,
+                        retry_on_offline: true,
                     });
                     self.warn(format!("加屏失败的手机屏 #{id} 需确认撤屏并恢复布局，保留自动善后状态"));
                 }
-                let state =
-                    self.state().with_screen_phase(PhoneScreenPhase::Failed).with_display(None);
-                self.set_state(state);
                 self.error(format!("加手机屏失败：{error}"));
-                self.schedule_retry();
+                self.fail_screen(Some(error.kind));
             }
         }
         self.log("加屏：结束");
@@ -1494,6 +1506,7 @@ impl DeskCore {
         let gone_bounds = self.shared.displays.bounds_of(display.id);
         let mut before = self.capture_surroundings("撤屏");
         self.topology_changing();
+        let was_online = self.shared.displays.is_online(display.id);
         let offline = self.shared.displays.retire(display.id);
         self.display = None;
 
@@ -1510,6 +1523,7 @@ impl DeskCore {
             before,
             permanently: !self.remote(),
             retry_after: self.now() + RETIRE_RETRY_DELAY,
+            retry_on_offline: was_online,
         };
         if offline {
             self.settle(pending.before.clone(), "撤屏", pending.permanently);
@@ -1570,11 +1584,23 @@ impl DeskCore {
         let except = self.placement.as_ref().map(|placement| placement.window.key);
         self.shared.windows.restore(&before.windows, except);    }
 
-    /// 对应 C# `ScheduleRetry`。
-    fn schedule_retry(&mut self) {
+    /// 记录失败，并在仍需要虚拟屏时按现有间隔重试。
+    fn fail_screen(&mut self, failure: Option<PhoneScreenErrorKind>) {
         self.cancel_retry_keeping_failures();
         self.failures += 1;
-        let Some(&delay) = RETRY_DELAYS.get(self.failures - 1) else {
+        let delay = RETRY_DELAYS.get(self.failures - 1).copied();
+        let mut state = self
+            .state()
+            .with_screen_phase(PhoneScreenPhase::Failed)
+            .with_display(None);
+        let retry_wanted = self.wanted() && !state.dismissed;
+        state.screen_failure = failure;
+        state.screen_retry_exhausted = retry_wanted && delay.is_none();
+        self.set_state(state);
+        if !retry_wanted {
+            return;
+        }
+        let Some(delay) = delay else {
             self.error(format!(
                 "加手机屏连续失败 {} 次，停止自动重试",
                 self.failures
@@ -1614,6 +1640,11 @@ impl DeskCore {
     fn cancel_retry(&mut self) {
         self.cancel_retry_keeping_failures();
         self.failures = 0;
+        let mut state = self.state();
+        if state.screen_retry_exhausted {
+            state.screen_retry_exhausted = false;
+            self.set_state(state);
+        }
     }
 
     /// 对应 C# `CancelRetry(resetFailures: false)`。
@@ -1638,20 +1669,18 @@ impl DeskCore {
 
     fn settle_displays_inner(&mut self) {
         if let Some(mut retiring) = self.retiring.clone() {
-            if self.shared.displays.is_online(retiring.id) {
-                if self.now() < retiring.retry_after {
-                    return;
-                }
+            let online = self.shared.displays.is_online(retiring.id);
+            // 首次看到下线时立即让平台处理映射。离线善后仍失败时，也按间隔重试。
+            if self.now() < retiring.retry_after && (online || !retiring.retry_on_offline) {
+                return;
+            }
+            if online {
                 self.topology_changing();
-                let offline = self.shared.displays.retire(retiring.id);
+            }
+            if !self.shared.displays.retire(retiring.id) {
                 retiring.retry_after = self.now() + RETIRE_RETRY_DELAY;
-                self.retiring = Some(retiring.clone());
-                if !offline {
-                    return;
-                }
-            } else if !self.shared.displays.retire(retiring.id) {
-                // 下线可能发生在上次轮询超时后；让平台完成本地映射收尾。
-                // 尚未确认的驱动归属可以由平台保留，不应阻塞桌面会话重入。
+                retiring.retry_on_offline = online;
+                self.retiring = Some(retiring);
                 return;
             }
             self.retiring = None;
@@ -2115,10 +2144,7 @@ impl DeskCore {
                 // Legacy Remove -> Add and its rollback can both fail. Retire the
                 // old binding before rebuilding, retaining any pending cleanup.
                 self.remove_screen();
-                self.set_state(self.state().with_screen_phase(PhoneScreenPhase::Failed));
-                if self.wanted() && !self.state().dismissed {
-                    self.schedule_retry();
-                }
+                self.fail_screen(None);
             }
             self.set_state(self.state().with_notice(Some(DeskNotice::ReshapeFailed)));
             return;
@@ -3760,10 +3786,20 @@ mod tests {
         harness.desk.set_wanted(true);
         harness.desk.idle();
 
-        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
+        let state = harness.desk.state();
+        assert_eq!(state.screen_phase, PhoneScreenPhase::Failed);
+        assert_eq!(state.screen_failure, Some(PhoneScreenErrorKind::CreateFailed));
+        assert!(state.screen_retry_exhausted);
         assert_eq!(harness.displays.create_calls(), 4, "首次 + 三次重试");
         // 放弃后不再挂着重试任务。
         assert!(harness.desk.pending_retry_is_none());
+
+        harness.desk.set_wanted(false);
+        harness.desk.idle();
+        let state = harness.desk.state();
+        assert_eq!(state.screen_phase, PhoneScreenPhase::Off);
+        assert_eq!(state.screen_failure, None);
+        assert!(!state.screen_retry_exhausted);
     }
 
     #[test]
@@ -3786,13 +3822,42 @@ mod tests {
         assert!(!harness.desk.retiring());
         assert_eq!(harness.displays.retire_calls(), 1);
         assert_eq!(harness.displays.create_calls(), 4);
-        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
+        let state = harness.desk.state();
+        assert_eq!(state.screen_phase, PhoneScreenPhase::Failed);
+        assert_eq!(state.screen_failure, Some(PhoneScreenErrorKind::NeverOnline));
+        assert!(state.screen_retry_exhausted);
         assert!(harness.desk.pending_retry_is_none());
 
-        harness.desk.retry_failed_screen();
+        harness.desk.retry_exhausted_screen();
         harness.desk.idle();
         assert_eq!(harness.displays.create_calls(), 5);
-        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+        let state = harness.desk.state();
+        assert_eq!(state.screen_phase, PhoneScreenPhase::Ready);
+        assert_eq!(state.screen_failure, None);
+        assert!(!state.screen_retry_exhausted);
+        assert!(harness.states().iter().all(|state| {
+            state.screen_phase != PhoneScreenPhase::Preparing
+                || (state.screen_failure.is_none() && !state.screen_retry_exhausted)
+        }));
+    }
+
+    #[test]
+    fn queued_manual_retries_restart_the_exhausted_budget_once() {
+        let harness = Harness::new();
+        harness.displays.fail_creates(8);
+        harness.desk.set_wanted(true);
+        harness.desk.idle();
+        assert_eq!(harness.displays.create_calls(), 4);
+
+        let desk = harness.desk.clone();
+        harness.desk.inner.slot.call(move |_| {
+            desk.retry_exhausted_screen();
+            desk.retry_exhausted_screen();
+        });
+        harness.desk.idle();
+
+        assert_eq!(harness.displays.create_calls(), 8);
+        assert!(harness.desk.state().screen_retry_exhausted);
     }
 
     #[test]
@@ -3913,6 +3978,7 @@ mod tests {
         harness.desk.set_wanted(true);
         harness.desk.idle();
         assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
+        assert!(!harness.desk.state().screen_retry_exhausted);
         assert!(harness.desk.retiring());
         assert_eq!(harness.displays.create_calls(), 1);
 
@@ -3931,6 +3997,37 @@ mod tests {
         assert!(!harness.desk.retiring());
         assert_eq!(harness.displays.create_calls(), 2);
         assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+    }
+
+    #[test]
+    fn failed_offline_cleanup_is_throttled_after_the_first_attempt() {
+        let harness = Harness::new();
+        harness.displays.fail_creates(3);
+        harness.displays.fail_after_online();
+        harness.desk.set_wanted(true);
+        harness.desk.idle();
+
+        harness.displays.bring_offline();
+        harness.displays.fail_offline_retire(true);
+        harness.desk.settle_displays();
+        harness.desk.idle();
+        assert_eq!(harness.displays.retire_calls(), 1, "the first cleanup is immediate");
+        assert!(harness.desk.retiring());
+
+        harness.timeline.advance(RETIRE_RETRY_DELAY - 1.0);
+        harness.desk.displays_changed();
+        harness.desk.settle_displays();
+        harness.desk.idle();
+        assert_eq!(harness.displays.retire_calls(), 1);
+        assert!(harness.desk.retiring());
+
+        harness.timeline.advance(1.0);
+        harness.displays.fail_offline_retire(false);
+        harness.desk.settle_displays();
+        harness.desk.idle();
+        assert_eq!(harness.displays.retire_calls(), 2);
+        assert!(!harness.desk.retiring());
+        assert_eq!(harness.displays.create_calls(), 4);
     }
 
     #[test]
@@ -5381,6 +5478,7 @@ mod tests {
         harness.desk.idle();
         assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
         assert!(harness.desk.state().display_id.is_none());
+        assert!(harness.desk.state().screen_retry_exhausted);
         assert_eq!(harness.displays.create_calls(), 4);
 
         harness.desk.update_wish(

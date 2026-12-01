@@ -22,6 +22,7 @@
 
 use eframe::egui;
 use snug_core::config::ScreenResolution;
+use snug_core::desk::PhoneScreenErrorKind;
 use snug_core::{AppConfig, AppThemeMode, PhoneChoice, PhoneScreenMode, PhoneScreenSpec, ScreenConfig};
 
 mod desktop;
@@ -131,6 +132,7 @@ pub enum SettingsAction {
     /// 打开日志目录（C# `OnOpenLogDir`，资源管理器）。
     OpenLogDirectory,
     StartDisplayDiagnostics,
+    RetryPhoneScreen,
     OpenWindowsDisplaySettings,
     /// 安装 / 修复虚拟显示器驱动（C# `OnInstallDriver`）。
     InstallDriver,
@@ -173,6 +175,8 @@ pub struct StatusInfo {
     pub driver_broker_connected: bool,
     pub driver_reconnecting: bool,
     pub driver_connection_result: Option<String>,
+    pub screen_failure: Option<PhoneScreenErrorKind>,
+    pub screen_retry_exhausted: bool,
     pub failed_resolution_screen: Option<String>,
     /// 当前进程是否管理员。
     pub elevated: bool,
@@ -201,6 +205,8 @@ impl Default for StatusInfo {
             driver_broker_connected: false,
             driver_reconnecting: false,
             driver_connection_result: None,
+            screen_failure: None,
+            screen_retry_exhausted: false,
             failed_resolution_screen: None,
             elevated: false,
             protected_login_copy: false,
@@ -1598,7 +1604,19 @@ impl SettingsWindow {
     }
 
     fn show_display_diagnostics(&mut self, ui: &mut egui::Ui) {
+        if let Some(failure) = self.status.screen_failure {
+            let message = match (failure, self.status.screen_retry_exhausted) {
+                (PhoneScreenErrorKind::NeverOnline, false) => "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
+                (PhoneScreenErrorKind::NeverOnline, true) => "虚拟屏未上线，已停止自动重试。",
+                (PhoneScreenErrorKind::CreateFailed, false) => "虚拟屏创建失败，Snug 将自动重试。",
+                (PhoneScreenErrorKind::CreateFailed, true) => "虚拟屏创建失败，已停止自动重试。",
+            };
+            ui.add(egui::Label::new(message).wrap());
+        }
         ui.horizontal_wrapped(|ui| {
+            if self.status.screen_retry_exhausted && ui.button("重试建屏").clicked() {
+                self.actions.push(SettingsAction::RetryPhoneScreen);
+            }
             if ui.button("打开日志目录").clicked() {
                 self.actions.push(SettingsAction::OpenLogDirectory);
             }
@@ -1616,7 +1634,7 @@ impl SettingsWindow {
             DisplayDiagnosticsStatus::Idle => {
                 let seconds = snug_win::display_diagnostics::CAPTURE_DURATION.as_secs();
                 egui::RichText::new(format!(
-                    "点击后请在 {seconds} 秒内复现问题。报告仅保存到本机的日志目录。"
+                    "点击后请复现问题。采集持续 {seconds} 秒，报告保存在本机日志目录。"
                 ))
                 .weak()
             }
@@ -1781,7 +1799,7 @@ mod tests {
         for (status, message, actions) in [
             (
                 DisplayDiagnosticsStatus::Idle,
-                "30 秒内复现问题",
+                "采集持续 120 秒",
                 vec![SettingsAction::StartDisplayDiagnostics],
             ),
             (DisplayDiagnosticsStatus::Capturing, "正在采集显示诊断", vec![]),
@@ -1808,6 +1826,31 @@ mod tests {
             click_settings_label(&ctx, &output, "采集显示诊断", &mut window, &mut cfg);
             assert_eq!(window.take_actions(), actions);
         }
+    }
+
+    #[test]
+    fn display_diagnostics_offers_manual_creation_after_automatic_retries_stop() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut window = SettingsWindow::new();
+        window.select_tab(SettingsTab::Diagnostics);
+        window.open();
+        let mut cfg = standard().sanitize();
+
+        window.set_status(StatusInfo {
+            screen_failure: Some(PhoneScreenErrorKind::NeverOnline),
+            ..StatusInfo::default()
+        });
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "重试建屏")));
+
+        window.status.screen_retry_exhausted = true;
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "虚拟屏未上线，已停止自动重试。")));
+        click_settings_label(&ctx, &output, "重试建屏", &mut window, &mut cfg);
+        assert_eq!(window.take_actions(), vec![SettingsAction::RetryPhoneScreen]);
     }
 
     #[test]

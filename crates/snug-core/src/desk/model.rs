@@ -10,6 +10,8 @@ use std::sync::Arc;
 use crate::touch::CloseButton;
 use crate::windows::{WindowInfo, WindowKey};
 
+use super::services::PhoneScreenErrorKind;
+
 /// 手机屏本身的生命周期。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PhoneScreenPhase {
@@ -96,6 +98,9 @@ impl PlacedWindow {
 #[derive(Debug, Clone)]
 pub struct DeskState {
     pub screen_phase: PhoneScreenPhase,
+    /// 建屏失败的分类。重设分辨率导致的离线由 `DeskNotice::ReshapeFailed` 表示。
+    pub screen_failure: Option<PhoneScreenErrorKind>,
+    pub screen_retry_exhausted: bool,
     pub display_id: Option<u32>,
     pub placed: Option<PlacedWindow>,
     pub list_visible: bool,
@@ -111,6 +116,8 @@ impl Default for DeskState {
     fn default() -> Self {
         Self {
             screen_phase: PhoneScreenPhase::Off,
+            screen_failure: None,
+            screen_retry_exhausted: false,
             display_id: None,
             placed: None,
             // C# 默认 `ListVisible = true`。
@@ -129,6 +136,8 @@ impl Default for DeskState {
 impl PartialEq for DeskState {
     fn eq(&self, other: &Self) -> bool {
         self.screen_phase == other.screen_phase
+            && self.screen_failure == other.screen_failure
+            && self.screen_retry_exhausted == other.screen_retry_exhausted
             && self.display_id == other.display_id
             && self.placed == other.placed
             && self.list_visible == other.list_visible
@@ -156,6 +165,10 @@ impl DeskState {
 
     pub fn with_screen_phase(mut self, phase: PhoneScreenPhase) -> Self {
         self.screen_phase = phase;
+        if phase != PhoneScreenPhase::Failed {
+            self.screen_failure = None;
+            self.screen_retry_exhausted = false;
+        }
         self
     }
 

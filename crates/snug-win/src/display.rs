@@ -35,7 +35,8 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     DISPLAYCONFIG_TARGET_BASE_TYPE, DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
     DisplayConfigGetDeviceInfo, DisplayConfigSetDeviceInfo, GetDisplayConfigBufferSizes,
-    QueryDisplayConfig, SetDisplayConfig, QDC_ONLY_ACTIVE_PATHS, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
+    QueryDisplayConfig, SetDisplayConfig, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+    QUERY_DISPLAY_CONFIG_FLAGS, SDC_APPLY, SDC_TOPOLOGY_EXTEND,
 };
 use windows::Win32::Foundation::{LPARAM, LUID, POINT, POINTL, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -78,7 +79,7 @@ pub const TARGET_DPI_PERCENT: i32 = 200;
 pub const DPI_SCALE_TABLE: [i32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
 
 /// 显卡适配器 + 输出编号（C# `AdapterLuid`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
 pub struct AdapterLuid {
     pub low_part: u32,
     pub high_part: i32,
@@ -386,6 +387,8 @@ fn normalized(name: &str) -> String {
 pub trait DisplayApi: Send {
     /// 当前在线的所有显示器。
     fn active_monitors(&self) -> Vec<MonitorSnapshot>;
+    /// Capture a timed-out display before its owner releases it, if diagnostics are active.
+    fn record_monitor_timeout(&self, _display_id: u32) {}
     /// 该设备是否支持这个分辨率（C# `HasDisplayMode`）。
     fn has_display_mode(&self, device_name: &str, width: i32, height: i32) -> bool;
     /// 改分辨率（C# `SetResolution`）。
@@ -854,6 +857,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 candidate,
             )
             else {
+                self.api.record_monitor_timeout(candidate);
                 if disposition == NotifyDisposition::Confirmed {
                     crate::warn(&format!(
                         "手机屏 #{candidate} 已由驱动确认创建，但 Windows 尚未上线，保留归属并等待清理"
@@ -1573,17 +1577,18 @@ fn query_with_topology_retry<T>(
     unreachable!("the retry loop always returns or propagates an error")
 }
 
-/// Query the complete active-path and mode records in one CCD read, retrying
+/// Query path and mode records in one CCD read, retrying
 /// the documented buffer-sizing race. Mode records distinguish target timing
 /// from the desktop source mode.
-fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), u32> {
+fn query_display_config(
+    flags: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), u32> {
     query_with_topology_retry(
         || {
             let mut path_count = 0u32;
             let mut mode_count = 0u32;
-            let status = unsafe {
-                GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
-            };
+            let status =
+                unsafe { GetDisplayConfigBufferSizes(flags, &mut path_count, &mut mode_count) };
             if status.0 == 0 {
                 Ok((path_count as usize, mode_count as usize))
             } else {
@@ -1597,7 +1602,7 @@ fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCON
             let mut mode_count = mode_capacity as u32;
             let status = unsafe {
                 QueryDisplayConfig(
-                    QDC_ONLY_ACTIVE_PATHS,
+                    flags,
                     &mut path_count,
                     paths.as_mut_ptr(),
                     &mut mode_count,
@@ -1616,7 +1621,9 @@ fn query_active_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCON
 }
 
 fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    query_active_config().ok().map(|(paths, _)| paths)
+    query_display_config(QDC_ONLY_ACTIVE_PATHS)
+        .ok()
+        .map(|(paths, _)| paths)
 }
 
 fn ccd_snapshot_from_native_records(
@@ -1903,9 +1910,23 @@ impl WinDisplay {
     /// Target names are resolved after the CCD read and may already be stale.
     /// Neither metadata nor a successful query authorizes a later display write.
     pub fn query_ccd_snapshot_result(&self) -> Result<CcdSnapshot, u32> {
-        let (native_paths, native_modes) = query_active_config()?;
+        self.query_ccd_snapshot_for(QDC_ONLY_ACTIVE_PATHS)
+    }
+
+    fn query_ccd_snapshot_for(&self, flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<CcdSnapshot, u32> {
+        let (native_paths, native_modes) = query_display_config(flags)?;
         let mut target_identities = Vec::with_capacity(native_paths.len());
+        let mut targets_seen = HashSet::new();
         for path in &native_paths {
+            let adapter = AdapterLuid::new(
+                path.targetInfo.adapterId.LowPart,
+                path.targetInfo.adapterId.HighPart,
+            );
+            let target_id = path.targetInfo.id;
+            // QDC_ALL_PATHS can repeat a target for multiple possible sources.
+            if !targets_seen.insert((adapter, target_id)) {
+                continue;
+            }
             let mut target_info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
             target_info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
             target_info.header.size =
@@ -1931,11 +1952,8 @@ impl WinDisplay {
                 CcdTargetKind::Unknown
             };
             target_identities.push(CcdTargetIdentity {
-                adapter: AdapterLuid::new(
-                    path.targetInfo.adapterId.LowPart,
-                    path.targetInfo.adapterId.HighPart,
-                ),
-                target_id: path.targetInfo.id,
+                adapter,
+                target_id,
                 device_path,
                 device_info_status: Some(target_info_status),
                 virtual_display_id,
@@ -2225,6 +2243,12 @@ impl WinDisplay {
 impl DisplayApi for WinDisplay {
     fn active_monitors(&self) -> Vec<MonitorSnapshot> {
         self.desktop_monitors(false)
+    }
+
+    fn record_monitor_timeout(&self, display_id: u32) {
+        crate::display_diagnostics::record_never_online(display_id, || {
+            self.query_ccd_snapshot_for(QDC_ALL_PATHS)
+        });
     }
 
     fn has_display_mode(&self, device_name: &str, width: i32, height: i32) -> bool {

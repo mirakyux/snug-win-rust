@@ -65,6 +65,7 @@ pub struct FakeDisplays {
     create_calls: AtomicUsize,
     create_names: Mutex<Vec<String>>,
     retire_calls: AtomicUsize,
+    fail_offline_retire: AtomicBool,
     keep_online_after_retire: AtomicBool,
     mode_sets: Mutex<Vec<(u32, DisplayModeInfo, bool)>>,
     drift_on_create: Mutex<Option<(u32, DisplayModeInfo)>>,
@@ -85,6 +86,7 @@ impl Default for FakeDisplays {
             create_calls: AtomicUsize::new(0),
             create_names: Mutex::new(Vec::new()),
             retire_calls: AtomicUsize::new(0),
+            fail_offline_retire: AtomicBool::new(false),
             keep_online_after_retire: AtomicBool::new(false),
             mode_sets: Mutex::new(Vec::new()),
             drift_on_create: Mutex::new(None),
@@ -124,6 +126,10 @@ impl FakeDisplays {
 
     pub fn retire_calls(&self) -> usize {
         self.retire_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn fail_offline_retire(&self, on: bool) {
+        self.fail_offline_retire.store(on, Ordering::SeqCst);
     }
 
     pub fn keep_online_after_retire(&self) {
@@ -192,7 +198,7 @@ impl PhoneDisplays for FakeDisplays {
 
         if self.fail_after_online.swap(false, Ordering::SeqCst) {
             return Err(
-                PhoneScreenException::new(PhoneScreenErrorKind::CreateFailed)
+                PhoneScreenException::new(PhoneScreenErrorKind::NeverOnline)
                     .with_pending_display(1001),
             );
         }
@@ -236,7 +242,7 @@ impl PhoneDisplays for FakeDisplays {
     fn retire(&self, display_id: u32) -> bool {
         self.retire_calls.fetch_add(1, Ordering::SeqCst);
         if self.active.lock().expect("active").as_ref() != Some(&display_id) {
-            return true;
+            return !self.fail_offline_retire.load(Ordering::SeqCst);
         }
         if self.keep_online_after_retire.load(Ordering::SeqCst) {
             return false;
