@@ -34,6 +34,7 @@ pwsh -File scripts/preflight.ps1 -Exe target/release-check/release/snug.exe -Rel
 | `snug.exe` | 用户直接下载运行的 Windows x64 单文件 |
 | `Snug-v<版本>-win-x64-selfcontained.zip` | 应用内更新包，根目录只含同一份 `snug.exe` |
 | `checksums.txt` | EXE 和 ZIP 的 SHA-256 |
+| `snug.blocks.json` | 已签名 EXE 的分块索引，供更新器复用本地内容 |
 
 自签发行版需公开说明 EXE 和内嵌驱动所用证书、证书的 SHA-256 和已验证的 Windows 环境，并附上公开 `.cer`。给 EXE 签名后再生成 ZIP 和校验和。Windows 根据证书信任和驱动签名策略决定能否安装驱动。 [Microsoft 测试证书说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates)
 

@@ -1,24 +1,24 @@
 # macOS 原版功能跟进清单
 
-2026 年 12 月 1 日核对 macOS Snug v2.11.1 与 Windows `dev` 的 1.4.2 开发构建。macOS 的 `main` 在该版本之后有 4 个维护记录提交，产品代码与发布版一致。Windows v1.4.2 正式版默认只显示选中的一块屏幕。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.1) · [发布后的改动](https://github.com/zephyr4123/snug/compare/v2.11.1...662b606d)
+本页对照 macOS Snug v2.11.1 与 Snug for Windows v1.5.0，记录原版各项功能首次出现的版本和 Windows 的验收情况。核对时间为 2026 年 12 月 1 日，macOS 发布后截至 `662b606d` 的 4 个提交只更新维护记录。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.1) · [发布后的改动](https://github.com/zephyr4123/snug/compare/v2.11.1...662b606d)
 
-## 本轮功能跟进
+## Windows v1.5.0 功能跟进
 
-| macOS 版本 | 操作 | Windows 当前表现 |
+| macOS 版本 | 操作 | Windows v1.5.0 的实现与验收 |
 | --- | --- | --- |
 | [v2.11.1](https://github.com/zephyr4123/snug/releases/tag/v2.11.1) | 用 iPhone Duo 内屏按原生比例显示 | 已按内屏原生比例生成分辨率。「最清晰」横屏为 2670 × 1878。旧配置识别原版默认尺寸后迁移，用户自己选的分辨率继续保留。 |
 | [v2.4.0](https://github.com/zephyr4123/snug/releases/tag/v2.4.0) / [v2.7.3](https://github.com/zephyr4123/snug/releases/tag/v2.7.3) | 选机型、为同一设备添加另一方向 | 桌面与手机端的屏幕设置均可按品牌选型号，也可为已有机型添加另一方向。已通过桌面与 320 点宽布局的点击回归，覆盖新建、换型与横竖屏配置。 |
 | [v2.8.0](https://github.com/zephyr4123/snug/releases/tag/v2.8.0) | 在 CrossDesk 连接中退出一块屏，再切回来 | 连接期间退出单屏会归还窗口并保留显示器。被控端有完整登记记录时，按登记的显示槽位和当前屏幕判断是否提示重连或重启。控制端重新选屏仍需真实连接验收。 |
 | [v2.8.2](https://github.com/zephyr4123/snug/releases/tag/v2.8.2) | 跟随 UU 客户端实际观看的屏幕 | 已接入 Windows 桌面复制事件。完整观察到 UU 服务的采集过程、仅有一块可能的显示适配器且显示源和拓扑持续匹配时，主面板跟随已在线的目标屏。多适配器、监视启动较晚或采集方式不提供目标时显示未知。本机普通权限启动事件采集返回拒绝访问，已授权代理读取真实手机推流仍待验收。 |
 | [v2.7.0](https://github.com/zephyr4123/snug/releases/tag/v2.7.0) | 会话中设定或取消主屏 | 托盘和手机资源库可取消系统主屏指定并保留当前屏。铺设、借入窗口的归还记录保存来源屏幕与原点，切换前核对记录，归还时按新原点换算。已覆盖记录兼容和坐标平移。 |
-| [v2.7.1](https://github.com/zephyr4123/snug/releases/tag/v2.7.1) | 在断线重连等待期间找回鼠标 | 进入断线宽限期时检查指针，指针位于即将收回的非主屏虚拟屏上时移回主屏；指针已在其他屏时保留原位。 |
-| [v2.7.4](https://github.com/zephyr4123/snug/releases/tag/v2.7.4) | 保留已有复制显示关系并切换主屏 | 活动路径能唯一确认、虚拟目标独立时保留物理屏的复制组，只平移桌面原点。复制组的平移与还原已通过构造拓扑测试。此前本机扩展布局通过 Windows 只校验模式，本轮复查时没有在线的 Snug 副屏。真实复制屏切换与还原仍待验收。 |
-| [v2.0.0](https://github.com/zephyr4123/snug/releases/tag/v2.0.0) | 从资源库找到其他系统桌面上的窗口 | 资源库通过 Windows 虚拟桌面接口确认其他桌面上的普通窗口，继续过滤系统、工具和应用自行隐藏的窗口。窗口筛选已覆盖回归；实际跨桌面的完整交互仍待验收。 |
-| [v2.1.0](https://github.com/zephyr4123/snug/releases/tag/v2.1.0) | 启动时查更新、选择下载源、跨版本升级 | Windows 使用本项目的 GitHub Releases。启用自动检查后，普通启动会查询新版本；跳过多个稳定版本时可查看其发行说明。发布包提供分块索引时可复用旧 EXE，索引无效或重组校验失败会回退到完整 ZIP，并核验 SHA-256。已实测 GitHub 发布附件支持分段下载。 |
+| [v2.7.1](https://github.com/zephyr4123/snug/releases/tag/v2.7.1) | 在断线重连等待期间找回鼠标 | 进入断线宽限期时检查指针，指针位于即将收回的非主屏虚拟屏上时移回主屏。指针已在其他屏时保留原位。 |
+| [v2.7.4](https://github.com/zephyr4123/snug/releases/tag/v2.7.4) | 保留已有复制显示关系并切换主屏 | 活动路径能唯一确认、虚拟目标独立时保留物理屏的复制组，只平移桌面原点。复制组的平移与还原已通过构造拓扑测试。此前本机扩展布局通过 Windows 配置校验。真实复制屏切换与还原仍待验收。 |
+| [v2.0.0](https://github.com/zephyr4123/snug/releases/tag/v2.0.0) | 从资源库找到其他系统桌面上的窗口 | 资源库通过 Windows 虚拟桌面接口确认其他桌面上的普通窗口，继续过滤系统、工具和应用自行隐藏的窗口。窗口筛选已覆盖回归。实际跨桌面的完整交互仍待验收。 |
+| [v2.1.0](https://github.com/zephyr4123/snug/releases/tag/v2.1.0) | 启动时查更新、选择下载源、跨版本升级 | Windows 使用本项目的 GitHub Releases。启用自动检查后，普通启动会查询新版本。跳过多个稳定版本时可查看其发行说明。发布包提供分块索引时可复用旧 EXE，索引无效或重组校验失败会回退到完整 ZIP，并核验 SHA-256。已实测 GitHub 发布附件支持分段下载。 |
 | [v2.11.0](https://github.com/zephyr4123/snug/releases/tag/v2.11.0) | 连连控自动建撤屏、新屏重连提示与手势 | 在远控设置中手动启用实验性连连控支持。通过被控端可见的会话浮窗识别连接，接入建撤屏、断线宽限、新屏提示与触控手势。本机没有连连控被控端，真实连入、断开及手机手势待验收。 |
 | [v2.11.1 自检实现](https://github.com/zephyr4123/snug/blob/v2.11.1/Sources/Remotes/UU/Logic/UUCheck.swift) | 排查一次已经结束的远控会话 | 远控自检按客户端回看最近 72 小时。能读到的连接、推流目标与 Snug 记录配对，证据不足时显示未知。已验证范围与本机检测到的版本分别列出。 |
 
-## 此前已实现的功能
+## 其他功能与验收情况
 
 | 对照版本 | 功能 | Windows 实现与验收边界 |
 | --- | --- | --- |
