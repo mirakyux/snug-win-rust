@@ -105,10 +105,8 @@ impl SettingsWindow {
             if ui.button("安装或修复驱动").clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
-            if ui.button("打开日志目录").clicked() {
-                self.actions.push(SettingsAction::OpenLogDirectory);
-            }
         });
+        self.show_display_diagnostics(ui);
 
         if !self.status.elevated {
             ui.collapsing("高级与权限", |ui| {
@@ -260,6 +258,7 @@ mod tests {
         let output = frame(&mut settings, Vec::new());
         assert!(button_pos(&output, "Windows 设备异常，可尝试修复").is_some());
         assert!(button_pos(&output, "安装或修复驱动").is_some());
+        assert!(button_pos(&output, "采集显示诊断").is_some());
         assert!(button_pos(&output, "运行日志").is_some());
         assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text().contains("0.4.0.13"))));

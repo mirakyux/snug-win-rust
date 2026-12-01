@@ -130,6 +130,7 @@ pub enum SettingsAction {
     InstallUpdate,
     /// 打开日志目录（C# `OnOpenLogDir`，资源管理器）。
     OpenLogDirectory,
+    StartDisplayDiagnostics,
     OpenWindowsDisplaySettings,
     /// 安装 / 修复虚拟显示器驱动（C# `OnInstallDriver`）。
     InstallDriver,
@@ -149,6 +150,15 @@ pub enum SettingsAction {
     OpenProjection,
     /// 用户明确确认后收起本次手机屏，不关闭应用或修改自动开屏配置。
     DismissScreen,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum DisplayDiagnosticsStatus {
+    #[default]
+    Idle,
+    Capturing,
+    Saved { file_name: String, partial: bool },
+    Failed(String),
 }
 
 /// 运行态快照：由 app 层喂进来，界面只读（对应 C# 里从 `_controller` 读的那些字段）。
@@ -518,6 +528,7 @@ pub struct SettingsWindow {
     /// 计划任务状态（由 `StartupService` 查询后喂进来，不在 `AppConfig` 里）。
     /// 诊断页的日志文本（app 层追加）。
     logs: String,
+    display_diagnostics_status: DisplayDiagnosticsStatus,
     /// 待执行动作队列。
     actions: Vec<SettingsAction>,
     /// 打开窗口时的配置快照，用来算“改了什么”。
@@ -554,6 +565,7 @@ impl SettingsWindow {
             status: StatusInfo::default(),
             update: UpdateUiState::Idle,
             logs: String::new(),
+            display_diagnostics_status: DisplayDiagnosticsStatus::default(),
             actions: Vec::new(),
             baseline: None,
             last_hint: None,
@@ -623,6 +635,8 @@ impl SettingsWindow {
         self.status = source.status.clone();
         self.update = source.update.clone();
         self.config_save_error.clone_from(&source.config_save_error);
+        self.display_diagnostics_status
+            .clone_from(&source.display_diagnostics_status);
         if self.needs_logs() && self.logs != source.logs {
             self.logs.clone_from(&source.logs);
         }
@@ -671,6 +685,10 @@ impl SettingsWindow {
 
     pub fn set_logs(&mut self, logs: impl Into<String>) {
         self.logs = logs.into();
+    }
+
+    pub(crate) fn set_display_diagnostics_status(&mut self, status: DisplayDiagnosticsStatus) {
+        self.display_diagnostics_status = status;
     }
 
     /// 追加一行日志（对应 C# `LogAppended` 事件）。
@@ -1558,10 +1576,8 @@ impl SettingsWindow {
             if ui.button("安装 / 修复驱动").clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
-            if ui.button("打开日志目录").clicked() {
-                self.actions.push(SettingsAction::OpenLogDirectory);
-            }
         });
+        self.show_display_diagnostics(ui);
         ui.collapsing("高级与权限", |ui| {
             ui.label(elevation_text(self.status.elevated));
             if !self.status.elevated && ui.button("以管理员身份重启").clicked() {
@@ -1579,6 +1595,48 @@ impl SettingsWindow {
                     .desired_width(ui.available_width()),
             );
         });
+    }
+
+    fn show_display_diagnostics(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("打开日志目录").clicked() {
+                self.actions.push(SettingsAction::OpenLogDirectory);
+            }
+            if ui
+                .add_enabled(
+                    self.display_diagnostics_status != DisplayDiagnosticsStatus::Capturing,
+                    egui::Button::new("采集显示诊断"),
+                )
+                .clicked()
+            {
+                self.actions.push(SettingsAction::StartDisplayDiagnostics);
+            }
+        });
+        let message = match &self.display_diagnostics_status {
+            DisplayDiagnosticsStatus::Idle => {
+                let seconds = snug_win::display_diagnostics::CAPTURE_DURATION.as_secs();
+                egui::RichText::new(format!(
+                    "点击后请在 {seconds} 秒内复现问题。报告仅保存到本机的日志目录。"
+                ))
+                .weak()
+            }
+            DisplayDiagnosticsStatus::Capturing => {
+                egui::RichText::new("正在采集显示诊断。请现在复现问题。")
+            }
+            DisplayDiagnosticsStatus::Saved { file_name, partial } => {
+                let summary = if *partial {
+                    "部分数据未能采集。报告已保存到日志目录。"
+                } else {
+                    "显示诊断已保存到日志目录。"
+                };
+                egui::RichText::new(format!("{summary}\n{file_name}"))
+            }
+            DisplayDiagnosticsStatus::Failed(reason) => {
+                egui::RichText::new(format!("显示诊断采集失败。{reason}"))
+                    .color(ui.visuals().error_fg_color)
+            }
+        };
+        ui.add(egui::Label::new(message).wrap());
     }
 
     fn show_virtual_display_status(&self, ui: &mut egui::Ui) {
@@ -1710,6 +1768,47 @@ impl SettingsWindow {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn display_diagnostics_button_starts_capture_only_when_idle_or_finished() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut window = SettingsWindow::new();
+        window.select_tab(SettingsTab::Diagnostics);
+        window.open();
+        let mut cfg = standard().sanitize();
+
+        for (status, message, actions) in [
+            (
+                DisplayDiagnosticsStatus::Idle,
+                "30 秒内复现问题",
+                vec![SettingsAction::StartDisplayDiagnostics],
+            ),
+            (DisplayDiagnosticsStatus::Capturing, "正在采集显示诊断", vec![]),
+            (
+                DisplayDiagnosticsStatus::Saved {
+                    file_name: "display-diagnostics.json".into(),
+                    partial: true,
+                },
+                "部分数据未能采集",
+                vec![SettingsAction::StartDisplayDiagnostics],
+            ),
+            (
+                DisplayDiagnosticsStatus::Failed("无法写入日志目录".into()),
+                "无法写入日志目录",
+                vec![SettingsAction::StartDisplayDiagnostics],
+            ),
+        ] {
+            let mut source = SettingsWindow::new();
+            source.set_display_diagnostics_status(status);
+            window.sync_runtime_from(&source);
+            let output = settle_settings(&ctx, &mut window, &mut cfg);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains(message))));
+            click_settings_label(&ctx, &output, "采集显示诊断", &mut window, &mut cfg);
+            assert_eq!(window.take_actions(), actions);
+        }
+    }
 
     #[test]
     fn config_save_errors_survive_close_and_sync_between_windows() {

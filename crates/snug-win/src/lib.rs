@@ -16,6 +16,8 @@
 pub mod crossdesk;
 pub mod ccd_plan;
 pub mod display;
+pub mod display_diagnostics;
+pub mod driver_events;
 pub mod driver_health;
 pub mod touch;
 pub mod uia;

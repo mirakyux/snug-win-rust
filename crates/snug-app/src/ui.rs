@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 
 use snug_core::desk::PhoneScreenPhase;
 use snug_core::{AppConfig, Paths, PhoneScreenMode};
+use snug_win::display_diagnostics::{SavedReport, capture_display_diagnostics};
 
 use crate::computer_library::{ComputerAction, ComputerLibrary};
 use crate::controller::{Controller, TouchEvent};
@@ -17,6 +18,7 @@ use crate::desktop_settings::DesktopSettings;
 use crate::library::Library;
 use crate::mobile_library::{LibraryAction, MobileLibraryUi};
 use crate::settings::{ChangeImpact, SettingsAction, SettingsOutcome, SettingsTab, SettingsWindow, StatusInfo};
+use crate::settings::DisplayDiagnosticsStatus;
 use crate::tray::{Tray, TrayCommand};
 
 use snug_core::apps::AppAction;
@@ -345,6 +347,7 @@ pub struct PhoneHomeApp {
     driver_health_checked: Option<std::time::Instant>,
     driver_retry: Option<std::sync::mpsc::Receiver<Result<snug_win::VddProtocol, String>>>,
     driver_connection_result: Option<String>,
+    display_diagnostics: Option<std::sync::mpsc::Receiver<std::io::Result<SavedReport>>>,
     autostart: Option<bool>,
     autostart_checked: Option<std::time::Instant>,
     autostart_job: Option<AutostartJob>,
@@ -546,6 +549,7 @@ impl PhoneHomeApp {
             driver_health_checked: None,
             driver_retry: None,
             driver_connection_result: None,
+            display_diagnostics: None,
             autostart: None,
             autostart_checked: None,
             autostart_job: None,
@@ -1560,6 +1564,43 @@ impl PhoneHomeApp {
         }
     }
 
+    fn start_display_diagnostics(&mut self, ctx: &egui::Context) {
+        if self.display_diagnostics.is_some() {
+            return;
+        }
+        let log_directory = self.paths.log_directory();
+        let status = match start_settings_probe(ctx, "snug-display-diagnostics", move || {
+            capture_display_diagnostics(&log_directory)
+        }) {
+            Ok(receiver) => {
+                self.display_diagnostics = Some(receiver);
+                DisplayDiagnosticsStatus::Capturing
+            }
+            Err(error) => DisplayDiagnosticsStatus::Failed(error.to_string()),
+        };
+        self.settings.set_display_diagnostics_status(status);
+    }
+
+    fn poll_display_diagnostics(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+
+        let Some(receiver) = &self.display_diagnostics else {
+            return;
+        };
+        let status = match receiver.try_recv() {
+            Ok(Ok(SavedReport { file_name, partial })) => {
+                DisplayDiagnosticsStatus::Saved { file_name, partial }
+            }
+            Ok(Err(error)) => DisplayDiagnosticsStatus::Failed(error.to_string()),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                DisplayDiagnosticsStatus::Failed("诊断任务意外中止".into())
+            }
+        };
+        self.display_diagnostics = None;
+        self.settings.set_display_diagnostics_status(status);
+    }
+
     /// 执行设置窗排出来的动作。副作用都在这里落地，`settings.rs` 本身不做事。
     fn apply_setting(&mut self, action: SettingsAction, ctx: &egui::Context) {
         match action {
@@ -1583,6 +1624,7 @@ impl PhoneHomeApp {
                     crate::warn!("打开日志目录失败：{err}");
                 }
             }
+            SettingsAction::StartDisplayDiagnostics => self.start_display_diagnostics(ctx),
             SettingsAction::OpenWindowsDisplaySettings => {
                 if let Err(error) = snug_win::apps::open_display_settings() {
                     crate::warn!("打开 Windows 显示设置失败：{error}");
@@ -1841,6 +1883,7 @@ impl eframe::App for PhoneHomeApp {
             self.apply_setting(action, ctx);
         }
         self.poll_driver_retry();
+        self.poll_display_diagnostics();
         let settings_open = self.settings.is_open() || self.desktop_settings.is_open();
         self.poll_autostart(ctx, settings_open);
         if settings_open {
