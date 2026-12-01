@@ -1,5 +1,5 @@
 use super::super::{
-    AppConfig, PHONE_SCREEN_MODES, PhoneChoice, PhoneScreenSpec, RESOLUTION_PRESETS, ResolutionDraft,
+    AppConfig, PHONE_SCREEN_MODES, RESOLUTION_PRESETS, ResolutionDraft,
     ScreenConfig, ScreenResolution, SettingsAction, SettingsWindow, egui, phone_screen_mode_label,
     screen_spec_text,
 };
@@ -74,7 +74,7 @@ impl SettingsWindow {
             if ui.button("虚拟屏投影").clicked() {
                 self.actions.push(SettingsAction::OpenProjection);
             }
-            if !self.status.pipe_available && ui.button("安装 / 修复驱动").clicked() {
+            if !cfg.use_uu_super_screen && !self.status.pipe_available && ui.button("安装 / 修复驱动").clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
             if self.status.phone_screen_ready {
@@ -88,7 +88,7 @@ impl SettingsWindow {
                 }
             }
         });
-        if !self.status.pipe_available {
+        if !cfg.use_uu_super_screen && !self.status.pipe_available {
             ui.weak("虚拟显示器驱动未就绪。");
         }
         if self.confirm_dismiss {
@@ -156,6 +156,7 @@ impl SettingsWindow {
                 }
             });
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+            changed |= self.edit_model(ui, &mut screen);
 
             let draft = self
                 .resolution_drafts
@@ -181,7 +182,7 @@ impl SettingsWindow {
                 if ui.button("恢复默认").clicked() {
                     let fit = snug_core::ScreenPlan::fit_of(&screen);
                     let (width, height) = fit.pixel_size(fit.base_width());
-                    *draft = ResolutionDraft::from_resolution(ScreenResolution::default_for(
+                    *draft = ResolutionDraft::from_resolution(screen.default_resolution_for_editor(
                         orientation_for(width, height),
                     ));
                 }
@@ -196,6 +197,7 @@ impl SettingsWindow {
         if changed {
             *cfg = cfg.with_screen_updated(&id, |_| screen.clone());
         }
+        Self::add_other_direction(ui, cfg, &screen);
 
         ui.add_space(4.0);
         if self.confirm_delete {
@@ -229,6 +231,9 @@ impl SettingsWindow {
                     }
                 });
         });
+        if previous_kind != self.new_screen_kind && self.new_screen_model.take().is_some() {
+            self.new_screen_resolution = ResolutionDraft::from_resolution(ScreenResolution::default_for(self.new_screen_kind.usual_orientation()));
+        }
         if previous_kind != self.new_screen_kind
             && !self.new_screen_resolution.custom
             && self.new_screen_resolution.resolution().is_some_and(|size| {
@@ -247,43 +252,20 @@ impl SettingsWindow {
                     .hint_text("可选"),
             );
         });
+        self.new_model_controls(ui);
         desktop_resolution(ui, &mut self.new_screen_resolution);
         let resolution = self.new_screen_resolution.resolution();
-        let mut screens = cfg.effective_screens();
+        let count = cfg.effective_screens().len();
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    screens.len() < ScreenConfig::LIMIT && resolution.is_some(),
+                    count < ScreenConfig::LIMIT && resolution.is_some(),
                     egui::Button::new("确认添加"),
                 )
                 .clicked()
                 && let Some(resolution) = resolution
             {
-                let name = self.new_screen_name.trim();
-                screens.push(
-                    ScreenConfig {
-                        id: String::new(),
-                        orientation: orientation_for(resolution.width, resolution.height),
-                        device: PhoneChoice {
-                            model: None,
-                            screen: PhoneScreenSpec::new(resolution.width, resolution.height, None),
-                            kind: self.new_screen_kind,
-                        },
-                        enabled: true,
-                        name: if name.is_empty() {
-                            format!("屏幕 {}", screens.len() + 1)
-                        } else {
-                            name.to_string()
-                        },
-                        resolution: Some(resolution),
-                        alternate_resolution: None,
-                    }
-                    .sanitize(),
-                );
-                cfg.screens = Some(screens);
-                *cfg = cfg.clone().sanitize();
-                self.new_screen_name.clear();
-                self.adding_screen = false;
+                self.add_screen_from_draft(cfg, resolution);
             }
             if ui.button("取消").clicked() {
                 self.adding_screen = false;

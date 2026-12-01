@@ -26,6 +26,7 @@ use snug_core::desk::PhoneScreenErrorKind;
 use snug_core::{AppConfig, AppThemeMode, PhoneChoice, PhoneScreenMode, PhoneScreenSpec, ScreenConfig};
 
 mod desktop;
+mod models;
 mod resolution;
 
 fn screen_spec_text(screen: &ScreenConfig) -> String {
@@ -128,6 +129,7 @@ pub enum SettingsAction {
     SetAutoStart(bool),
     /// 检查更新（C# `OnCheckUpdate`）。
     CheckUpdate,
+    RestartCrossDesk((u32, String)),
     /// 下载并重启升级（C# `OnInstallUpdate`）。
     InstallUpdate,
     /// 打开日志目录（C# `OnOpenLogDir`，资源管理器）。
@@ -182,6 +184,7 @@ pub struct StatusInfo {
     pub screen_retry_exhausted: bool,
     pub failed_resolution_screen: Option<String>,
     pub windows_primary_status: Option<String>,
+    pub crossdesk_restart: (Option<(u32, String)>, Option<String>),
     /// 当前进程是否管理员。
     pub elevated: bool,
     pub protected_login_copy: bool,
@@ -213,6 +216,7 @@ impl Default for StatusInfo {
             screen_retry_exhausted: false,
             failed_resolution_screen: None,
             windows_primary_status: None,
+            crossdesk_restart: Default::default(),
             elevated: false,
             protected_login_copy: false,
             phone_screen_ready: false,
@@ -317,6 +321,8 @@ pub enum ChangeImpact {
 /// 对比两份配置，得出影响面。判定顺序从“最重”到“最轻”。
 pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
     if before.screens != after.screens || before.crossdesk_enabled != after.crossdesk_enabled
+        || before.asklink_enabled != after.asklink_enabled
+        || before.crossdesk_restart_when_idle != after.crossdesk_restart_when_idle
         || before.simultaneous_screens != after.simultaneous_screens
         || before.phone_safe_area != after.phone_safe_area
         || before.keep_windows_between_sessions != after.keep_windows_between_sessions
@@ -542,6 +548,7 @@ pub struct SettingsWindow {
     tab: SettingsTab,
     status: StatusInfo,
     update: UpdateUiState,
+    release_notes: String,
     /// 计划任务状态（由 `StartupService` 查询后喂进来，不在 `AppConfig` 里）。
     /// 诊断页的日志文本（app 层追加）。
     logs: String,
@@ -554,6 +561,7 @@ pub struct SettingsWindow {
     last_hint: Option<&'static str>,
     config_save_error: Option<String>,
     new_screen_kind: snug_core::DeviceKind,
+    new_screen_model: Option<PhoneChoice>,
     new_screen_name: String,
     new_screen_resolution: ResolutionDraft,
     resolution_drafts: std::collections::HashMap<String, ResolutionDraft>,
@@ -581,6 +589,7 @@ impl SettingsWindow {
             tab: SettingsTab::Screens,
             status: StatusInfo::default(),
             update: UpdateUiState::Idle,
+            release_notes: String::new(),
             logs: String::new(),
             display_diagnostics_status: DisplayDiagnosticsStatus::default(),
             actions: Vec::new(),
@@ -588,6 +597,7 @@ impl SettingsWindow {
             last_hint: None,
             config_save_error: None,
             new_screen_kind: snug_core::DeviceKind::Phone,
+            new_screen_model: None,
             new_screen_name: String::new(),
             new_screen_resolution: ResolutionDraft::from_resolution(ScreenResolution::DEFAULT),
             resolution_drafts: std::collections::HashMap::new(),
@@ -651,6 +661,7 @@ impl SettingsWindow {
     pub fn sync_runtime_from(&mut self, source: &Self) {
         self.status = source.status.clone();
         self.update = source.update.clone();
+        self.release_notes.clone_from(&source.release_notes);
         self.config_save_error.clone_from(&source.config_save_error);
         self.display_diagnostics_status
             .clone_from(&source.display_diagnostics_status);
@@ -691,6 +702,10 @@ impl SettingsWindow {
     /// app 层喂运行态（每帧或每次状态变化时调用都行）。
     pub fn set_status(&mut self, status: StatusInfo) {
         self.status = status;
+    }
+
+    pub fn set_release_notes(&mut self, notes: &str) {
+        self.release_notes = notes.to_owned();
     }
 
     pub fn set_update_state(&mut self, update: UpdateUiState) {
@@ -1038,6 +1053,9 @@ impl SettingsWindow {
                 "启用 CrossDesk（实验性）",
                 "尚未经过真机远控测试。手机端请使用绝对鼠标。",
             );
+            self.crossdesk_restart_controls(ui, cfg);
+            Self::labeled_checkbox(ui, &mut cfg.asklink_enabled, "启用连连控（实验性）",
+                "识别被控悬浮窗。建议开启「始终显示」，手机端连接后选择「触控」。");
             Self::labeled_checkbox(ui, &mut cfg.sunlogin_enabled, "启用向日葵（实验性）",
                 "检测本机被控桌面会话，按手机屏设置建屏或收屏。");
         });
@@ -1120,7 +1138,7 @@ impl SettingsWindow {
                 .color(palette.accent),
         );
         ui.add_space(8.0);
-        if !self.status.pipe_available {
+        if !cfg.use_uu_super_screen && !self.status.pipe_available {
             ui.label("虚拟显示器驱动未就绪");
             if ui.button("安装 / 修复驱动").clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
@@ -1248,6 +1266,12 @@ impl SettingsWindow {
     }
 
     fn windows_primary_controls(&self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        ui.checkbox(&mut cfg.use_uu_super_screen, "复用现有 UU 超级屏（重启 Snug 生效）");
+        if cfg.use_uu_super_screen {
+            cfg.windows_primary_screen = None;
+            ui.weak("请在 UU 中开启一块独立扩展的超级屏，Snug 会在该屏显示面板。分辨率和缩放由 UU 管理。");
+            return;
+        }
         let screens = cfg.effective_screens();
         let enabled = screens.iter().enumerate().filter(|(_, s)| s.enabled);
         let mut selected = cfg.windows_primary_screen.clone();
@@ -1283,6 +1307,19 @@ impl SettingsWindow {
         if let Some(message) = &self.status.windows_primary_status {
             ui.add(egui::Label::new(message).wrap());
         }
+    }
+
+    fn crossdesk_restart_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        if !cfg.crossdesk_enabled { return; }
+        ui.checkbox(&mut cfg.crossdesk_restart_when_idle, "新屏无法选中时，空闲后自动重启 CrossDesk");
+        let (host, message) = &self.status.crossdesk_restart;
+        if ui.add_enabled(host.is_some(), egui::Button::new("重启 CrossDesk 被控端"))
+            .on_disabled_hover_text("等被控端空闲且远控会话结束后可用。").clicked()
+            && let Some(host) = host
+        {
+            self.actions.push(SettingsAction::RestartCrossDesk(host.clone()));
+        }
+        if let Some(message) = message { ui.weak(message); }
     }
 
     fn page_screen_detail(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, id: &str) {
@@ -1337,6 +1374,7 @@ impl SettingsWindow {
         }
         ui.add_space(8.0);
         changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+        changed |= self.edit_model(ui, &mut screen);
         ui.add_space(12.0);
         let draft = self
             .resolution_drafts
@@ -1377,13 +1415,13 @@ impl SettingsWindow {
                 } else {
                     snug_core::ScreenOrientation::Portrait
                 };
-                *draft =
-                    ResolutionDraft::from_resolution(ScreenResolution::default_for(orientation));
+                *draft = ResolutionDraft::from_resolution(screen.default_resolution_for_editor(orientation));
             }
         });
         if changed {
             *cfg = cfg.with_screen_updated(id, |_| screen.clone());
         }
+        Self::add_other_direction(ui, cfg, &screen);
         ui.add_space(16.0);
         if self.confirm_delete {
             ui.label(egui::RichText::new("删除这块屏？").strong());
@@ -1450,6 +1488,9 @@ impl SettingsWindow {
                 }
             }
         });
+        if previous_kind != self.new_screen_kind && self.new_screen_model.take().is_some() {
+            self.new_screen_resolution = ResolutionDraft::from_resolution(ScreenResolution::default_for(self.new_screen_kind.usual_orientation()));
+        }
         if previous_kind != self.new_screen_kind
             && !self.new_screen_resolution.custom
             && self
@@ -1468,6 +1509,7 @@ impl SettingsWindow {
             );
         }
         ui.add_space(8.0);
+        self.new_model_controls(ui);
         resolution_fields(ui, &mut self.new_screen_resolution, "new-screen");
         ui.add_space(8.0);
         ui.label("名字（可选）");
@@ -1486,37 +1528,7 @@ impl SettingsWindow {
             .clicked()
             && let Some(resolution) = self.new_screen_resolution.resolution()
         {
-            let orientation = if resolution.width > resolution.height {
-                snug_core::ScreenOrientation::Landscape
-            } else {
-                snug_core::ScreenOrientation::Portrait
-            };
-            let mut screens = cfg.effective_screens();
-            let name = self.new_screen_name.trim();
-            screens.push(
-                ScreenConfig {
-                    id: String::new(),
-                    orientation,
-                    device: PhoneChoice {
-                        model: None,
-                        screen: PhoneScreenSpec::new(resolution.width, resolution.height, None),
-                        kind: self.new_screen_kind,
-                    },
-                    enabled: true,
-                    name: if name.is_empty() {
-                        format!("屏幕 {}", screens.len() + 1)
-                    } else {
-                        name.to_string()
-                    },
-                    resolution: Some(resolution),
-                    alternate_resolution: None,
-                }
-                .sanitize(),
-            );
-            cfg.screens = Some(screens);
-            *cfg = cfg.clone().sanitize();
-            self.new_screen_name.clear();
-            self.adding_screen = false;
+            self.add_screen_from_draft(cfg, resolution);
         }
     }
 
@@ -1758,6 +1770,13 @@ impl SettingsWindow {
             _ => self.update.status_text(&self.status.current_version),
         };
         ui.label(egui::RichText::new(status_text).small().weak());
+        if matches!(self.update, UpdateUiState::Available { .. }) && !self.release_notes.is_empty() {
+            ui.collapsing("各版本更新说明", |ui| {
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(&self.release_notes).wrap().selectable(true));
+                });
+            });
+        }
         if let Some(progress) = self.update.progress() {
             ui.add(egui::ProgressBar::new(progress).desired_width(ui.available_width().min(320.0)));
         }
@@ -2252,6 +2271,60 @@ mod tests {
             click(&mut cfg, "竖屏");
             click(&mut cfg, "应用分辨率");
             assert_eq!(cfg.effective_screens()[0].applied_resolution(), ScreenResolution::DEFAULT);
+        }
+    }
+
+    #[test]
+    fn desktop_and_phone_can_pick_a_brand_change_model_and_add_its_other_direction() {
+        for desktop in [true, false] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, desktop);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let width = if desktop { 760.0 } else { 320.0 };
+            let mut cfg = standard().sanitize();
+            let mut window = SettingsWindow::new();
+            window.open();
+            let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1900.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+            });
+            let mut click = |cfg: &mut AppConfig, label: &str| {
+                let _ = frame(cfg, vec![]);
+                let output = frame(cfg, vec![]);
+                let pos = output.shapes.iter().rev().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(drawn_bounds(&shape.shape).center()),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {label} on {width}-point screen"));
+                assert!(pos.x >= 0.0 && pos.x < width);
+                for pressed in [true, false] {
+                    let _ = frame(cfg, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            };
+            for label in ["添加屏幕", "机型 · 自定义", "Apple", "华为", "选择型号", "Pura X View", "确认添加"] {
+                click(&mut cfg, label);
+            }
+            let screens = cfg.effective_screens();
+            assert_eq!(screens.len(), 2);
+            let id = screens[1].id.clone();
+            assert_eq!(screens[1].device.model.as_deref(), Some("华为 Pura X View"));
+            click(&mut cfg, if desktop { "华为 Pura X View" } else { "详情" });
+            for label in ["机型 · 华为 Pura X View", "华为", "Apple", "选择型号", "iPhone Duo 内屏", "添加同设备横屏"] {
+                click(&mut cfg, label);
+            }
+            let saved = AppConfig::from_json_or_default(&cfg.to_json()).effective_screens();
+            assert_eq!(saved.len(), 3);
+            assert_eq!(saved[1].id, id);
+            assert_ne!(saved[1].id, saved[2].id);
+            assert_eq!(saved[1].device.model.as_deref(), Some("Apple iPhone Duo 内屏"));
+            assert_eq!(saved[1].device, saved[2].device);
+            assert_eq!(saved[1].applied_resolution(), ScreenResolution { width: 1878, height: 2670 });
+            assert_eq!(saved[2].applied_resolution(), ScreenResolution { width: 2670, height: 1878 });
+            click(&mut cfg, "添加同设备横屏");
+            assert_eq!(cfg.effective_screens().len(), 3);
         }
     }
 

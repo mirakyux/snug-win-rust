@@ -111,11 +111,13 @@ pub struct PhoneScreenSpec {
     /// 挖孔/刘海占掉的像素（电脑屏横屏时从宽度里扣掉）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notch: Option<i32>,
+    #[serde(default, rename = "usesNativeAspectRatio")]
+    pub uses_native_aspect_ratio: bool,
 }
 
 impl PhoneScreenSpec {
     pub const fn new(width: i32, height: i32, points: Option<i32>) -> Self {
-        Self { width, height, points, notch: None }
+        Self { width, height, points, notch: None, uses_native_aspect_ratio: false }
     }
 
     /// 带挖孔宽度的规格（C# `PhoneScreenSpecData(width, height, points, notch)`）。
@@ -144,8 +146,10 @@ impl PhoneScreenSpec {
 
     /// 转成档位计算用的规格。
     pub fn to_fit_spec(&self) -> PhoneSpec {
-        PhoneSpec::new(self.width as f64, self.height as f64, self.points.map(|p| p as f64))
-            .with_notch(self.notch.map(|n| n as f64))
+        let mut spec = PhoneSpec::new(self.width as f64, self.height as f64, self.points.map(|p| p as f64))
+            .with_notch(self.notch.map(|n| n as f64));
+        spec.uses_native_aspect_ratio = self.uses_native_aspect_ratio;
+        spec
     }
 
     /// 该规格按竖屏手机算出来的逻辑尺寸（基准宽度）。
@@ -283,6 +287,8 @@ struct RawBrand {
 
 #[derive(Deserialize)]
 struct RawModel {
+    #[serde(default, rename = "usesNativeAspectRatio")]
+    uses_native_aspect_ratio: bool,
     #[serde(default)]
     name: Option<String>,
     #[serde(default, rename = "legacyNames")]
@@ -296,6 +302,13 @@ struct RawModel {
 }
 
 impl PhoneCatalog {
+    pub fn bundled() -> &'static Self {
+        static CATALOG: std::sync::LazyLock<PhoneCatalog> = std::sync::LazyLock::new(|| {
+            PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json"))
+                .expect("the bundled device catalog must be valid")
+        });
+        &CATALOG
+    }
     /// 一台设备都没有的空库（C# `PhoneCatalog.Empty`）。
     pub fn empty() -> Self {
         Self::default()
@@ -475,8 +488,9 @@ fn parse_section(
                     "{brand_name} {name}：screen 要写成 [短边, 长边]"
                 )));
             }
-            let screen = PhoneScreenSpec::new(screen_pair[0], screen_pair[1], entry.points)
+            let mut screen = PhoneScreenSpec::new(screen_pair[0], screen_pair[1], entry.points)
                 .with_notch(entry.notch);
+            screen.uses_native_aspect_ratio = entry.uses_native_aspect_ratio;
             let model_name = entry.name.unwrap_or_default();
             let mut legacy_names = Vec::with_capacity(entry.legacy_names.len());
             for raw_name in entry.legacy_names {

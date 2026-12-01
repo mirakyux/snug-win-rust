@@ -327,8 +327,7 @@ impl DeskSet {
         self.lane.run(|hub: &mut DeskHub| hub.settle_retired());
     }
 
-    /// Run the coordinate change on the same lane as window placement. Records
-    /// saved in the old coordinate space must be returned before moving its origin.
+    /// Serialize the origin change with window moves and preserve monitor-relative positions.
     pub fn change_desktop_origin(
         &self,
         change: impl FnOnce() -> Result<(), String> + Send + 'static,
@@ -337,11 +336,7 @@ impl DeskSet {
         let books = self.books.clone();
         let (send, receive) = std::sync::mpsc::channel();
         self.lane.run(move |hub| {
-            let result = if hub.settle_window_origins(&books) {
-                change()
-            } else {
-                Err("仍有窗口位置需要归还，已保留当前桌面原点".into())
-            };
+            let result = hub.change_desktop_origin(&books, change);
             let _ = send.send(result);
         });
         receive.recv().map_err(|_| "窗口工作线程已退出".to_owned())?
@@ -351,6 +346,17 @@ impl DeskSet {
         for desk in self.desks.values() {
             desk.verify_placement();
         }
+    }
+
+    pub fn verify_input_placement(&self, crossdesk: bool) {
+        for desk in self.desks.values() {
+            desk.verify_input_placement(crossdesk);
+        }
+    }
+
+    pub fn previous_window(&self, screen_id: &str, expected: WindowKey) {
+        let id = screen_id.to_owned();
+        self.lane.run(move |hub| hub.previous_window(&id, expected));
     }
 
     pub fn check_returns(&self) {
@@ -392,6 +398,12 @@ impl DeskSet {
     pub fn return_to_placed(&self, screen_id: Option<&str>) {
         if let Some(desk) = self.desk_for_screen(screen_id) {
             desk.return_to_placed();
+        }
+    }
+
+    pub fn restore_cached_screen(&self, screen_id: &str) {
+        if let Some(desk) = self.desks.get(screen_id) {
+            desk.finish_retained_screen_session(false);
         }
     }
 
@@ -1565,6 +1577,25 @@ mod tests {
     }
 
     #[test]
+    fn cached_exit_restores_only_the_requested_desk() {
+        let harness = ready_two_screens();
+        let original = Rect::new(10., 20., 450., 400.);
+        let a = WindowKey::new(45, 0x105);
+        let b = WindowKey::new(46, 0x106);
+        for (screen, key) in [("a", a), ("b", b)] {
+            harness.windows.insert(key, original);
+            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness.set.idle();
+        }
+        harness.set.restore_cached_screen("missing");
+        harness.set.restore_cached_screen("b");
+        harness.set.idle();
+        assert!(harness.set.state_of("a").unwrap().placed.is_some());
+        assert_eq!(harness.windows.frame_of(b), Some(original));
+        assert_eq!(harness.displays.retire_calls(), 0);
+    }
+
+    #[test]
     fn ending_a_pin_only_session_returns_windows_on_the_other_retained_screen() {
         let mut harness = ready_two_screens();
         let original = Rect::new(10.0, 20.0, 450.0, 400.0);
@@ -1603,6 +1634,66 @@ mod tests {
         harness.set.show_list(Some("a"));
         harness.set.idle();
         assert_eq!(harness.set.state_of("b").unwrap(), b_before, "show_list(A) 也不该动 B");
+    }
+
+    #[test]
+    fn previous_window_and_zoom_follow_the_selected_screen_and_reject_stale_windows() {
+        let harness = ready_two_screens();
+        let first = window(WindowKey::new(51, 0x301), Some("Code.exe"), "first");
+        let second = window(WindowKey::new(52, 0x302), Some("Code.exe"), "second");
+        let placed = |id: &str| harness.set.state_of(id).unwrap().placed.unwrap();
+        for entry in [&first, &second] {
+            harness.windows.insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness.set.pull("a", entry.clone());
+            harness.set.idle();
+        }
+        harness.set.previous_window("a", first.key);
+        harness.set.idle();
+        assert_eq!(placed("a").window.key, second.key);
+        harness.set.previous_window("a", second.key);
+        harness.set.idle();
+        assert_eq!(placed("a").window.key, first.key);
+        let desk = harness.set.desk_for_screen(Some("a")).unwrap();
+        desk.set_placed_zoom(first.key, 4);
+        desk.set_placed_zoom(second.key, 0);
+        harness.set.idle();
+        assert_eq!(placed("a").zoom, 4);
+        desk.set_placed_zoom(first.key, 0);
+        harness.set.pull("b", second.clone());
+        harness.set.idle();
+        harness.set.previous_window("a", first.key);
+        harness.set.idle();
+        assert_eq!(placed("a").zoom, 0);
+        assert_eq!(placed("a").window.key, first.key);
+        assert_eq!(placed("b").window.key, second.key);
+    }
+
+    #[test]
+    fn crossdesk_keyboard_reserves_only_the_focused_touch_window_until_editing_ends() {
+        let harness = ready_two_screens();
+        let first = window(WindowKey::new(51, 0x301), Some("notes.exe"), "first");
+        let other = window(WindowKey::new(52, 0x302), Some("edit.exe"), "second");
+        for (id, entry) in [("a", &first), ("b", &other)] {
+            harness.windows.insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness.set.pull(id, entry.clone());
+            harness.set.idle();
+        }
+        let initial = harness.windows.frame_of(first.key).unwrap();
+        let second = harness.windows.frame_of(other.key).unwrap();
+        *harness.windows.editing.lock().unwrap() = Some(first.key);
+        harness.set.verify_input_placement(false);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(first.key), Some(initial));
+        harness.set.verify_input_placement(true);
+        harness.set.idle();
+        let reduced = harness.windows.frame_of(first.key).unwrap();
+        assert_eq!(reduced.height, (initial.height * 0.6).round());
+        assert_eq!(reduced.y, initial.y);
+        assert_eq!(harness.windows.frame_of(other.key), Some(second));
+        *harness.windows.editing.lock().unwrap() = None;
+        harness.set.verify_input_placement(true);
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(first.key), Some(initial));
     }
 
     #[test]
@@ -2058,6 +2149,36 @@ mod tests {
     }
 
     #[test]
+    fn desktop_translation_keeps_live_windows_and_their_durable_original_positions() {
+        let mut h = DeskSetHarness::new();
+        h.displays.set_origin([0, 0]);
+        h.set.set_wishes(vec![h.computer_wish("desk"), h.wish("phone")]);
+        h.set.idle();
+        let borrowed = WindowKey::new(172, 0x702);
+        let placed = WindowKey::new(173, 0x703);
+        let original = Rect::new(25.0, 35.0, 550.0, 425.0);
+        for (screen, key) in [("desk", borrowed), ("phone", placed)] {
+            h.windows.insert(key, original);
+            h.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            h.set.idle();
+        }
+        let before = [borrowed, placed].map(|key| h.windows.frame_of(key).unwrap());
+        let displays = h.displays.clone();
+        h.set.change_desktop_origin(move || { displays.set_origin([-1920, 17]); Ok(()) }).unwrap();
+        for (key, frame) in [borrowed, placed].into_iter().zip(before) {
+            assert_eq!(h.windows.frame_of(key), Some(Rect::new(frame.x - 1920., frame.y + 17., frame.width, frame.height)));
+        }
+        assert!(h.set.state_of("desk").unwrap().borrowed.contains(&borrowed));
+        assert_eq!(h.set.state_of("phone").unwrap().placed.unwrap().window.key, placed);
+        h.set.return_borrowed("desk", borrowed);
+        h.set.put_back(Some("phone"));
+        h.set.idle();
+        for key in [borrowed, placed] {
+            assert_eq!(h.windows.frame_of(key), Some(Rect::new(-1895., 52., 550., 425.)));
+        }
+    }
+
+    #[test]
     fn computer_screen_keeps_independent_window_origins_and_returns_the_rest_on_exit() {
         let mut harness = DeskSetHarness::new();
         harness.set.set_remote(true);
@@ -2202,6 +2323,29 @@ mod tests {
         desk.evacuate_computer_screen_windows();
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(key), Some(centered), "只搬一次");
+    }
+
+    #[test]
+    fn external_screen_returns_only_windows_moved_by_snug() {
+        let mut harness = DeskSetHarness::new();
+        harness.displays.borrow_existing.store(true, std::sync::atomic::Ordering::SeqCst);
+        harness.set.set_wishes(vec![harness.computer_wish("external")]);
+        harness.set.idle();
+        let display = harness.set.state_of("external").unwrap().display_id.unwrap();
+        let screen = harness.displays.bounds_of(display).unwrap();
+        let resident = WindowKey::new(216, 101);
+        let managed = WindowKey::new(217, 102);
+        let original = Rect::new(20.0, 20.0, 400.0, 250.0);
+        let external = Rect::new(screen.x + 40.0, screen.y + 50.0, 400.0, 250.0);
+        harness.windows.insert(resident, external);
+        harness.windows.insert(managed, original);
+        harness.set.pull("external", window(managed, Some("editor.exe"), "Document"));
+        harness.set.idle();
+        assert!(screen.contains(harness.windows.frame_of(managed).unwrap().center()));
+        harness.set.set_wishes(Vec::new());
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(managed), Some(original));
+        assert_eq!(harness.windows.frame_of(resident), Some(external));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Observe CrossDesk desktop sharing without changing the remote application.
 
+pub mod restart;
+
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::AsRawHandle;
@@ -41,9 +43,11 @@ pub enum CrossDeskActivity {
 }
 
 /// Process presence is independent of whether its desktop log says it is sharing.
+#[derive(Clone)]
 pub struct CrossDeskReading {
     pub host: Option<(u32, String)>,
     pub activity: CrossDeskActivity,
+    pub slots: Option<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -70,7 +74,7 @@ impl CrossDeskSensor {
     }
 
     pub fn read(&self) -> CrossDeskReading {
-        let unknown = CrossDeskReading { host: None, activity: CrossDeskActivity::Unknown };
+        let unknown = CrossDeskReading { host: None, activity: CrossDeskActivity::Unknown, slots: None };
         let Ok(mut observation) = self.observation.lock() else {
             return unknown;
         };
@@ -78,7 +82,7 @@ impl CrossDeskSensor {
             Ok(Some(process)) => process,
             Ok(None) => {
                 *observation = Observation::default();
-                return CrossDeskReading { host: None, activity: CrossDeskActivity::Inactive };
+                return CrossDeskReading { host: None, activity: CrossDeskActivity::Inactive, slots: None };
             }
             Err(_) => return unknown,
         };
@@ -88,8 +92,7 @@ impl CrossDeskSensor {
 
         let generation = (process, started_at);
         if observation.process.as_ref() != Some(&generation) {
-            let installed = std::env::var_os("LOCALAPPDATA")
-                .map(|path| PathBuf::from(path).join("CrossDesk").join("logs"));
+            let installed = host_log_directory(process);
             let portable = executable.parent().map(|path| path.join("logs"));
             observation.logs = installed
                 .into_iter()
@@ -99,7 +102,9 @@ impl CrossDeskSensor {
             observation.process = Some(generation.clone());
         }
         let activity = observation.activity(&generation.1);
-        CrossDeskReading { host: Some(generation), activity }
+        let mut sources = observation.logs.iter().filter_map(|log| log.cursor.as_ref()?.history.registered());
+        let slots = sources.next().filter(|first| sources.all(|other| other == *first));
+        CrossDeskReading { host: Some(generation), activity, slots }
     }
 }
 
@@ -133,7 +138,7 @@ fn crossdesk_process() -> windows::core::Result<Option<u32>> {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut candidate = None;
+        let mut candidates = Vec::new();
         unsafe { Process32FirstW(snapshot, &mut entry) }?;
         loop {
             let end = entry
@@ -145,19 +150,36 @@ fn crossdesk_process() -> windows::core::Result<Option<u32>> {
             if name.eq_ignore_ascii_case("CrossDesk.exe") {
                 let mut session = 0;
                 unsafe { ProcessIdToSessionId(entry.th32ProcessID, &mut session) }?;
-                if session == our_session && candidate.replace(entry.th32ProcessID).is_some() {
-                    return Err(windows::core::Error::from_hresult(
-                        windows::Win32::Foundation::E_FAIL,
-                    ));
+                if session == our_session {
+                    candidates.push((entry.th32ProcessID, entry.th32ParentProcessID));
                 }
             }
             if let Err(error) = unsafe { Process32NextW(snapshot, &mut entry) } {
-                return if error.code() == ERROR_NO_MORE_FILES.to_hresult() { Ok(candidate) } else { Err(error) };
+                if error.code() != ERROR_NO_MORE_FILES.to_hresult() { return Err(error); }
+                return restart::interactive_candidate(&candidates);
             }
         }
     })();
     let _ = unsafe { CloseHandle(snapshot) };
     result
+}
+
+fn host_log_directory(pid: u32) -> Option<PathBuf> {
+    use windows::Win32::Security::TOKEN_QUERY;
+    use windows::Win32::System::Threading::OpenProcessToken;
+    use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    use windows::Win32::System::Com::CoTaskMemFree;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut token = HANDLE::default();
+    let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+    let _ = unsafe { CloseHandle(process) };
+    opened.ok()?;
+    let folder = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, Some(token)) };
+    let _ = unsafe { CloseHandle(token) };
+    let folder = folder.ok()?;
+    let local = unsafe { folder.to_string() };
+    unsafe { CoTaskMemFree(Some(folder.0.cast())) };
+    Some(PathBuf::from(local.ok()?).join("CrossDesk").join("logs"))
 }
 
 fn process_identity(process_id: u32) -> Option<(PathBuf, String)> {
@@ -224,6 +246,83 @@ struct LogReport {
     activity: CrossDeskActivity,
 }
 
+#[derive(Default, Clone)]
+struct LogHistory {
+    report: Option<LogReport>,
+    // CrossDesk writes its initial enumeration and subsequent slot updates.
+    // A late attach or a truncated startup log cannot prove the complete list.
+    slots: std::collections::BTreeMap<u32, (String, bool)>,
+    started: bool,
+}
+
+impl LogHistory {
+    fn take(&mut self, line: &[u8], generation: &str) {
+        let Some((stamp, message)) = log_message(line, generation) else { return };
+        if message == "Logger initialized" {
+            self.slots.clear();
+            self.started = true;
+        } else if message == HOST_ATTACHED {
+            self.slots.clear();
+            self.started = false;
+        } else if self.started && let Some((id, name, available)) = display_slot(message) {
+            self.slots.insert(id, (name, available));
+        }
+        if let Some(activity) = message_activity(message) {
+            self.report = Some(LogReport { stamp: stamp.to_owned(), activity });
+        }
+    }
+
+    fn registered(&self) -> Option<Vec<String>> {
+        if !self.started || self.slots.is_empty() { return None; }
+        let mut names: Vec<_> = self.slots.values().filter(|(_, available)| *available)
+            .map(|(name, _)| name.to_ascii_uppercase()).collect();
+        names.sort();
+        names.dedup();
+        Some(names)
+    }
+}
+
+fn display_slot(message: &str) -> Option<(u32, String, bool)> {
+    let (id, name, available) = if let Some(slot) = message.strip_prefix("DXGI: session display slot=") {
+        let (id, rest) = slot.split_once(" name='")?;
+        let (name, rest) = rest.split_once("' available=")?;
+        let (available, _) = rest.split_once(" bounds=(")?;
+        (id.trim().parse().ok()?, name, available.parse().ok()?)
+    } else {
+        let rest = message.strip_prefix("index:")?;
+        let (id, rest) = rest.split_once(", display name:")?;
+        let (name, _) = rest.split_once(", is primary:")?;
+        (id.trim().parse().ok()?, name.trim(), true)
+    };
+    let normalized = name.strip_prefix(r"\\.\").unwrap_or(name).to_ascii_uppercase();
+    let suffix = normalized.strip_prefix("DISPLAY")?;
+    if suffix.is_empty() || !suffix.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    Some((id, normalized, available))
+}
+
+/// Test CrossDesk's cached slot names against a fresh complete active topology.
+pub fn any_unreachable(slots: &[String], online: &[crate::display::MonitorSnapshot], ready: &[(String, u32)]) -> Option<bool> {
+    use std::collections::HashSet;
+    if ready.is_empty() { return Some(false); }
+    let mut online_names = HashSet::new();
+    let mut missing = 0;
+    for monitor in online {
+        let name = monitor.device_name.strip_prefix(r"\\.\")?.to_ascii_uppercase();
+        let number = name.strip_prefix("DISPLAY")?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || !online_names.insert(name.clone()) {
+            return None;
+        }
+        if ready.iter().any(|(_, id)| monitor.stable_id == *id) && !slots.contains(&name) {
+            missing += 1;
+        }
+    }
+    if ready.iter().any(|(_, id)| online.iter().filter(|m| m.stable_id == *id).count() != 1) {
+        return None;
+    }
+    let vacant = slots.iter().filter(|name| !online_names.contains(*name)).count();
+    Some(missing > vacant)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
     volume: u32,
@@ -256,7 +355,8 @@ impl LogFile {
         start: u64,
         skip_partial: bool,
         started_at: &str,
-    ) -> Option<(u64, Option<LogReport>)> {
+        history: &mut LogHistory,
+    ) -> Option<u64> {
         let len = usize::try_from(self.len.checked_sub(start)?).ok()?;
         if len > LOG_TAIL_BYTES as usize {
             return None;
@@ -273,14 +373,8 @@ impl LogFile {
         if skip_partial {
             lines.next();
         }
-        let latest = lines
-            .filter_map(|line| report_line(line, started_at))
-            .next_back()
-            .map(|(stamp, activity)| LogReport {
-                stamp: stamp.to_string(),
-                activity,
-            });
-        Some((start + complete as u64, latest))
+        for line in lines { history.take(line, started_at); }
+        Some(start + complete as u64)
     }
 
     fn checkpoint(&mut self, offset: u64) -> Option<Vec<u8>> {
@@ -298,11 +392,13 @@ impl LogFile {
         &mut self,
         cursor: &LogCursor,
         started_at: &str,
-    ) -> Option<(u64, Option<LogReport>)> {
+    ) -> Option<(u64, LogHistory)> {
         if self.id != cursor.id || self.checkpoint(cursor.offset)? != cursor.checkpoint {
             return None;
         }
-        self.scan(cursor.offset, false, started_at)
+        let mut history = cursor.history.clone();
+        let offset = self.scan(cursor.offset, false, started_at, &mut history)?;
+        Some((offset, history))
     }
 }
 
@@ -310,16 +406,16 @@ struct LogCursor {
     id: FileIdentity,
     offset: u64,
     checkpoint: Vec<u8>,
-    report: Option<LogReport>,
+    history: LogHistory,
 }
 
 impl LogCursor {
-    fn record(log: &mut LogFile, offset: u64, report: Option<LogReport>) -> Option<Self> {
+    fn record(log: &mut LogFile, offset: u64, history: LogHistory) -> Option<Self> {
         Some(Self {
             id: log.id,
             offset,
             checkpoint: log.checkpoint(offset)?,
-            report,
+            history,
         })
     }
 }
@@ -338,58 +434,46 @@ impl LogTail {
     }
 
     fn activity(&mut self, started_at: &str) -> Option<LogReport> {
+        let previous = self.cursor.take();
         let mut log = LogFile::open(&self.directory.join(LOG_FILES[0])).ok()?;
-        if let Some(cursor) = &mut self.cursor {
-            if log.id == cursor.id {
-                if let Some((offset, report)) = log.continue_from(cursor, started_at)
-                    && let Some(updated) = LogCursor::record(
-                        &mut log,
-                        offset,
-                        report.or_else(|| cursor.report.clone()),
-                    )
-                {
-                    *cursor = updated;
-                    return cursor.report.clone();
+        let incremental = previous.as_ref().and_then(|cursor| {
+            if cursor.id == log.id { return log.continue_from(cursor, started_at); }
+            let mut rotated = LogFile::open(&self.directory.join(LOG_FILES[1])).ok()?;
+            let (_, mut history) = rotated.continue_from(cursor, started_at)?;
+            let offset = log.scan(0, false, started_at, &mut history)?;
+            Some((offset, history))
+        });
+        let (offset, history) = match incremental {
+            Some(latest) => latest,
+            None => {
+                let mut history = LogHistory::default();
+                let mut rotated = Vec::new();
+                for name in &LOG_FILES[1..] {
+                    let Ok(file) = LogFile::open(&self.directory.join(name)) else { break };
+                    rotated.push(file);
                 }
-            } else if let Ok(mut rotated) = LogFile::open(&self.directory.join(LOG_FILES[1]))
-                && let Some((_, previous)) = rotated.continue_from(cursor, started_at)
-                && let Some((offset, latest)) = log.scan(0, false, started_at)
-                && let Some(updated) = LogCursor::record(
-                    &mut log,
-                    offset,
-                    latest.or(previous).or_else(|| cursor.report.clone()),
-                )
-            {
-                *cursor = updated;
-                return cursor.report.clone();
+                for file in rotated.iter_mut().rev() {
+                    let start = file.len.saturating_sub(LOG_TAIL_BYTES);
+                    if start != 0 { history = LogHistory::default(); }
+                    file.scan(start, start != 0, started_at, &mut history)?;
+                }
+                let start = log.len.saturating_sub(LOG_TAIL_BYTES);
+                if start != 0 { history = LogHistory::default(); }
+                let offset = log.scan(start, start != 0, started_at, &mut history)?;
+                (offset, history)
             }
-        }
+        };
+        self.remember(&mut log, offset, history)
+    }
 
-        self.cursor = None;
-        let start = log.len.saturating_sub(LOG_TAIL_BYTES);
-        let (offset, mut report) = log.scan(start, start != 0, started_at)?;
-        if report.is_none() && start == 0 {
-            for name in &LOG_FILES[1..] {
-                let Ok(mut rotated) = LogFile::open(&self.directory.join(name)) else {
-                    break;
-                };
-                let skip = rotated.len.saturating_sub(LOG_TAIL_BYTES);
-                let Some((_, reading)) = rotated.scan(skip, skip != 0, started_at) else {
-                    break;
-                };
-                report = reading;
-                // A skipped prefix could contain a newer transition than the older files.
-                if report.is_some() || skip != 0 {
-                    break;
-                }
-            }
-        }
-        self.cursor = LogCursor::record(&mut log, offset, report.clone());
+    fn remember(&mut self, log: &mut LogFile, offset: u64, history: LogHistory) -> Option<LogReport> {
+        let report = history.report.clone();
+        self.cursor = LogCursor::record(log, offset, history);
         report
     }
 }
 
-fn report_line<'a>(line: &'a [u8], started_at: &str) -> Option<(&'a str, CrossDeskActivity)> {
+fn log_message<'a>(line: &'a [u8], started_at: &str) -> Option<(&'a str, &'a str)> {
     let line = std::str::from_utf8(line.strip_suffix(b"\n")?)
         .ok()?
         .trim_end_matches('\r');
@@ -409,6 +493,66 @@ fn report_line<'a>(line: &'a [u8], started_at: &str) -> Option<(&'a str, CrossDe
     } else {
         message
     };
+    Some((stamp, message))
+}
+
+/// Bounded diagnostic readers may inspect rotated logs after the desktop host exits.
+pub fn history_files() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(Some(pid)) = crossdesk_process() {
+        dirs.extend(host_log_directory(pid));
+        if let Some((exe, _)) = process_identity(pid) {
+            dirs.extend(exe.parent().map(|p| p.join("logs")));
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("CrossDesk/logs"));
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs.into_iter().flat_map(|dir| LOG_FILES.map(|name| dir.join(name))).collect()
+}
+
+#[derive(Debug)]
+pub enum HistoryEvent {
+    Sharing(CrossDeskActivity),
+    Registered(String, bool),
+    CaptureTarget(u32),
+}
+
+pub fn history_event(line: &[u8]) -> Option<(i64, HistoryEvent)> {
+    use windows::Win32::System::Time::{SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx};
+    let (stamp, message) = log_message(line, "")?;
+    let event = if let Some((_, name, available)) = display_slot(message) {
+        HistoryEvent::Registered(name, available)
+    } else if let Some(slot) = selected_slot(message) {
+        HistoryEvent::CaptureTarget(slot)
+    } else {
+        HistoryEvent::Sharing(message_activity(message)?)
+    };
+    let number = |a, b| stamp.get(a..b)?.parse::<u16>().ok();
+    let local = SYSTEMTIME { wYear: number(0,4)?, wMonth: number(5,7)?, wDay: number(8,10)?,
+        wHour: number(11,13)?, wMinute: number(14,16)?, wSecond: number(17,19)?,
+        wMilliseconds: number(20,23)?, ..Default::default() };
+    let mut utc = SYSTEMTIME::default();
+    let mut time = FILETIME::default();
+    unsafe {
+        TzSpecificLocalTimeToSystemTimeEx(None, &local, &mut utc).ok()?;
+        SystemTimeToFileTime(&utc, &mut time).ok()?;
+    }
+    let ticks = (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime);
+    Some((ticks / 10_000 - 11_644_473_600_000, event))
+}
+
+fn selected_slot(message: &str) -> Option<u32> {
+    // v1.7.7 Windows DXGI/WGC capturers only; the peer's advertised list can include
+    // monitors that are never captured. Keep only the numeric index from the log.
+    ["DXGI: switched to monitor ", "Switching to monitor ", "Default on monitor ", "Reset to initial monitor "]
+        .into_iter().find_map(|prefix| message.strip_prefix(prefix))?
+        .split_once(':')?.0.parse().ok()
+}
+
+fn message_activity(message: &str) -> Option<CrossDeskActivity> {
     let activity = match message {
         SHARING_STARTED => CrossDeskActivity::Active,
         SHARING_STOPPED | "Logger initialized" => CrossDeskActivity::Inactive,
@@ -432,7 +576,13 @@ fn report_line<'a>(line: &'a [u8], started_at: &str) -> Option<(&'a str, CrossDe
         // Both the viewer and host advertise their local displays.
         _ => return None,
     };
-    Some((stamp, activity))
+    Some(activity)
+}
+
+#[cfg(test)]
+fn report_line<'a>(line: &'a [u8], started_at: &str) -> Option<(&'a str, CrossDeskActivity)> {
+    let (stamp, message) = log_message(line, started_at)?;
+    Some((stamp, message_activity(message)?))
 }
 
 #[cfg(test)]
@@ -441,6 +591,23 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn slot_updates_require_the_running_host_start_and_reject_attached_gui_inventory() {
+        let stamp = "2026-12-01 01:02:03.456";
+        let mut h = LogHistory::default();
+        let line = |msg: &str| format!("[{stamp}] [crossdesk] [info] {msg}\n");
+        let slot = r"DXGI: session display slot=0 name='\\.\DISPLAY2' available=true bounds=(0,0,1920,1080)";
+        h.take(line(slot).as_bytes(), stamp);
+        assert_eq!(h.registered(), None);
+        h.take(line("Logger initialized").as_bytes(), stamp);
+        h.take(line(slot).as_bytes(), stamp);
+        assert_eq!(h.registered(), Some(vec!["DISPLAY2".into()]));
+        h.take(line(&slot.replace("=true", "=false")).as_bytes(), stamp);
+        assert_eq!(h.registered(), Some(Vec::new()));
+        h.take(line(HOST_ATTACHED).as_bytes(), stamp);
+        assert_eq!(h.registered(), None);
+    }
 
     #[test]
     fn preserves_log_evidence_across_append_and_reads_stop_in_rotated_file() {

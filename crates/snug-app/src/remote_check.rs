@@ -1,3 +1,5 @@
+mod history;
+
 use std::io::{self, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -37,7 +39,7 @@ impl Remote {
 }
 
 // Report the local product name and version. Portable copies may have no uninstall entry.
-fn installation(remote: Remote) -> io::Result<Option<String>> {
+fn installation(remote: Remote) -> io::Result<(Option<String>, Option<String>)> {
     const QUERY: &str = r#"
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
@@ -51,8 +53,14 @@ $entry=Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
  Select-Object -First 1
 if($entry){
  $version=if($entry.DisplayVersion){$entry.DisplayVersion}else{'版本未知'}
- "$($entry.DisplayName) · $version" -replace '[\r\n]', ' '
+ "entry=$($entry.DisplayName) · $version" -replace '[\r\n]', ' '
 }
+$session=[Diagnostics.Process]::GetCurrentProcess().SessionId
+$versions=@(Get-Process -Name $env:SNUG_REMOTE_PROCESS_NAME -ErrorAction SilentlyContinue |
+ Where-Object SessionId -eq $session |
+ ForEach-Object { if($_.Path){ (Get-Item -LiteralPath $_.Path -ErrorAction SilentlyContinue).VersionInfo.FileVersion } } |
+ Where-Object { $_ -match '^\d+(\.\d+){1,3}$' } | Sort-Object -Unique)
+if($versions.Count -eq 1){ "process=$($versions[0])" }
 "#;
     let pattern = match remote {
         Remote::Uu => r"^(UU\s*远程|网易\s*UU\s*远程|UU\s*GameViewer)(\s|$)",
@@ -65,31 +73,57 @@ if($entry){
     let out = Command::new(snug_win::system_paths::powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command", QUERY])
         .env("SNUG_REMOTE_CHECK_PATTERN", pattern)
+        .env("SNUG_REMOTE_PROCESS_NAME", match remote { Remote::Uu => "GameViewer", Remote::CrossDesk => "CrossDesk", Remote::Sunlogin => "SunloginClient", Remote::AskLink => "AskLink" })
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
         return Err(io::Error::other("Windows 安装记录读取失败"));
     }
-    let details = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    Ok((!details.is_empty()).then_some(details))
+    let details = String::from_utf8_lossy(&out.stdout);
+    let entry = details.lines().find_map(|line| line.strip_prefix("entry=")).map(str::to_owned);
+    let running = details.lines().find_map(|line| line.strip_prefix("process=")).map(str::to_owned);
+    Ok((entry, running))
 }
 
-fn report(remote: Remote, out: &mut impl Write) -> io::Result<bool> {
+fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bool> {
     writeln!(out, "{} · Windows 远控自检", remote.name())?;
     let installation = installation(remote);
     match &installation {
-        Ok(Some(v)) => writeln!(out, "安装记录：{v}")?,
-        Ok(None) => writeln!(out, "安装记录：未找到（便携版可能没有登记）")?,
+        Ok((Some(v),_)) => writeln!(out, "安装记录：{v}")?,
+        Ok((None,_)) => writeln!(out, "安装记录：未找到（便携版可能没有登记）")?,
         Err(e) => writeln!(out, "安装记录：读取失败（{e}）")?,
+    }
+    let actual = installation.as_ref().ok().and_then(|(_, running)| running.as_deref());
+    writeln!(out, "运行文件版本：{}", actual.unwrap_or("无法确认"))?;
+    let reference = match remote {
+        Remote::Uu => Some(("4.48.4.6020", "本机进程和日志文件读取")),
+        Remote::CrossDesk => Some(("1.7.7", "Windows 桌面端共享、屏幕切换日志格式")),
+        _ => None,
+    };
+    if let Some((version, evidence)) = reference {
+        let registered = installation.as_ref().ok().and_then(|(entry,_)| entry.as_deref()).and_then(|v| v.rsplit_once(" · ")).map(|(_, v)| v);
+        let comparison = match actual.or(registered) {
+            Some(installed) if installed == version => "与参考一致",
+            Some(v) if v.chars().any(|c| c.is_ascii_digit()) => "与参考不同，此版本需复核",
+            _ => "本机版本无法确认",
+        };
+        writeln!(out, "参考版本 {version}（{evidence}），{comparison}")?;
+    } else {
+        writeln!(out, "参考版本尚无 Windows 实测记录。")?;
     }
     let seen = match remote {
         Remote::Uu => {
             // A second diagnostic process must not take the live capture service's single pipe.
             let reading = snug_win::UuSensor::with_probe(Box::new(WinProbe)).sample(0.0);
             writeln!(out, "客户端进程：{}", running(reading.client_running))?;
-            let server = WinProbe.process_pid("GameViewerServer").is_some();
+            let pid = WinProbe.process_pid("GameViewerServer");
+            let server = pid.is_some();
+            let target = pid.and_then(|pid| snug_win::uu::recent_capture_target(&snug_core::Paths::default(), pid));
+            writeln!(out, "当前捕获的 Windows 显示器：{}", target.map(|id| id.to_string()).unwrap_or_else(|| "未确认".into()))?;
             writeln!(out, "服务端进程：{}", running(server))?;
+            let super_screen = snug_win::WinPhoneDisplays::new().uu_super_available();
+            writeln!(out, "独立 UU 超级屏：{}", if super_screen { "已确认" } else { "未发现唯一可用的扩展屏" })?;
             if reading.controllers.readable {
                 writeln!(
                     out,
@@ -132,13 +166,14 @@ fn report(remote: Remote, out: &mut impl Write) -> io::Result<bool> {
             matches!(activity, SunloginActivity::Active | SunloginActivity::Idle)
         }
         Remote::AskLink => {
-            let present = WinProbe.process_pid("AskLink").is_some();
+            let present = snug_win::asklink::host_present();
             writeln!(out, "AskLink 进程：{}", running(present))?;
-            writeln!(out, "会话：Windows 被控端连断信号待验证")?;
+            writeln!(out, "被控悬浮窗：{:?}", snug_win::asklink::sample())?;
             present
         }
     };
-    Ok(seen || matches!(installation, Ok(Some(_))))
+    let historical = history::write(remote, detailed, out)?;
+    Ok(seen || historical || matches!(installation, Ok((Some(_),_))))
 }
 
 fn running(present: bool) -> &'static str {
@@ -146,18 +181,19 @@ fn running(present: bool) -> &'static str {
 }
 
 pub fn run(args: &[String]) -> i32 {
-    let [_, name] = args else {
-        eprintln!("用法：snug.exe --check-remote uu|crossdesk|asklink|sunlogin");
+    let [mode, name] = args else {
+        eprintln!("用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin");
         return 2;
     };
     let Some(remote) = Remote::parse(name) else {
         eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin");
         return 2;
     };
+    let detailed = mode == "--dump-remote";
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buffer = Vec::new();
-        let result = report(remote, &mut buffer).map(|found| (buffer, found));
+        let result = report(remote, detailed, &mut buffer).map(|found| (buffer, found));
         let _ = sender.send(result);
     });
     match receiver.recv_timeout(Duration::from_secs(12)) {

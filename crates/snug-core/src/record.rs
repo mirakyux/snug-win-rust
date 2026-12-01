@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use crate::geometry::{Rect, Size};
 use crate::windows::WindowKey;
 
+/// The source monitor at capture time, before any desktop-origin translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayAnchor {
+    pub path: String,
+    pub instance: Option<String>,
+    pub origin: [i32; 2],
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
 pub struct PhoneRecord {
@@ -14,6 +22,8 @@ pub struct PhoneRecord {
     pub app: String,
     pub label: String,
     pub original: Rect,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<DisplayAnchor>,
     pub was_full_screen: bool,
     pub was_minimized: bool,
     pub zoom: i32,
@@ -30,6 +40,7 @@ impl Default for PhoneRecord {
             app: String::new(),
             label: String::new(),
             original: Rect::ZERO,
+            anchor: None,
             was_full_screen: false,
             was_minimized: false,
             zoom: 0,
@@ -78,6 +89,7 @@ mod tests {
             app: "Code".into(),
             label: "Code「a.rs」".into(),
             original: Rect::new(1.0, 2.0, 300.0, 400.0),
+            anchor: None,
             was_full_screen: false,
             was_minimized: true,
             zoom: 3,

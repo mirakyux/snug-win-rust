@@ -119,6 +119,7 @@ enum Phase {
 pub struct TouchTranslator {
     phase: Phase,
     pending_since: f64,
+    pub hold_drag_scroll: bool,
     origin: Point,
     last: Point,
     samples: Vec<(f64, Point)>,
@@ -231,7 +232,7 @@ impl TouchTranslator {
                 if self.origin.distance_to(input.location) < Self::SLOP * self.scale {
                     return TouchResponse::swallow_empty();
                 }
-                if input.time - self.pending_since >= Self::HOLD_DURATION || !options.allow_scroll {
+                if (!self.hold_drag_scroll && input.time - self.pending_since >= Self::HOLD_DURATION) || !options.allow_scroll {
                     self.phase = Phase::Selecting;
                     return TouchResponse::swallow(vec![
                         TouchCommand::ReplayPress,
@@ -528,6 +529,19 @@ mod tests {
             rc.commands[0],
             TouchCommand::RightClick { at: Point::new(100.0, 300.0) }
         );
+    }
+
+    #[test]
+    fn asklink_held_drag_scrolls_and_held_release_right_clicks() {
+        let mut t = TouchTranslator { hold_drag_scroll: true, ..Default::default() };
+        let region = phone();
+        t.handle(input(TouchInputKind::Press, 100., 300., 0.), Some(&region));
+        let moved = t.handle(input(TouchInputKind::Drag, 100., 380., 0.6), Some(&region));
+        assert!(moved.commands.iter().any(|c| matches!(c, TouchCommand::Scroll(_))));
+        let mut t = TouchTranslator { hold_drag_scroll: true, ..Default::default() };
+        t.handle(input(TouchInputKind::Press, 100., 300., 1.), Some(&region));
+        let held = t.handle(input(TouchInputKind::Release, 100., 300., 1.6), Some(&region));
+        assert!(matches!(&held.commands[..], [TouchCommand::RightClick { .. }]));
     }
 
     #[test]

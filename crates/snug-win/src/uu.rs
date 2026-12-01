@@ -46,6 +46,8 @@ use crate::wide::from_wide;
 
 #[path = "uu_capture_feed.rs"]
 mod capture_feed;
+#[path = "uu_capture_trace.rs"]
+pub(crate) mod capture_trace;
 use capture_feed::CaptureFeed;
 #[path = "uu_gpu_encoding.rs"]
 mod gpu_encoding;
@@ -61,6 +63,8 @@ pub struct UuSignalSet {
     /// `GameViewer.exe`（远程客户端）在跑。
     pub client_running: bool,
     pub server_running: bool,
+    /// Stable Windows monitor ID from the UU capture context, if uniquely identified.
+    pub captured_display: Option<u32>,
     /// `GameViewerServer.exe` 有可见窗候选；当前只按可见性和尺寸筛选，未验证覆盖层身份。
     pub client_visible: bool,
     /// UIA 读到的控制端表；`readable == false` 表示读不到。
@@ -100,6 +104,7 @@ impl UuSignalSet {
         Self {
             client_running: false,
             server_running: false,
+            captured_display: None,
             client_visible: false,
             controllers: ControllerTable::unreadable(),
             capture_active: Some(false),
@@ -110,6 +115,30 @@ impl UuSignalSet {
             log_tail: None,
         }
     }
+}
+
+/// A short-lived local diagnostic snapshot lets a second process report the same
+/// capture without taking the external feed's pipe or creating another ETW logger.
+pub fn publish_capture_target(paths: &snug_core::Paths, signals: &UuSignalSet, had_target: &mut bool) {
+    let store = snug_core::JsonFileStore::new(paths.data_dir().join("uu-capture-target.json"));
+    if let (Some(id), UuCaptureEvidence::Active { generation }, Some(now)) =
+        (signals.captured_display, signals.capture_evidence, capture_feed::utc_ticks())
+    {
+        *had_target = store.save(&(now, generation, id)).is_ok() || *had_target;
+    } else if *had_target && store.try_delete().is_ok() {
+        *had_target = false;
+    }
+}
+
+pub fn recent_capture_target(paths: &snug_core::Paths, server_pid: i32) -> Option<u32> {
+    use std::io::Read;
+    let server = capture_feed::server_generation(server_pid)?;
+    let file = std::fs::File::open(paths.data_dir().join("uu-capture-target.json")).ok()?;
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 { return None; }
+    let (at, generation, id): (u64, u64, u32) = serde_json::from_slice(&bytes).ok()?;
+    (generation == server.created && capture_feed::utc_ticks()?.checked_sub(at)? <= 30_000_000).then_some(id)
 }
 
 /// 控制端表读不到的原因（只用于真机排障日志与诊断字段）。
@@ -319,6 +348,8 @@ pub struct UuSensor {
     log: Mutex<LogGrowth>,
     encoding: Mutex<EncodingActivity>,
     capture_feed: Option<Mutex<CaptureFeed>>,
+    capture_trace: Option<capture_trace::CaptureTrace>,
+    use_broker_trace: bool,
     /// 上次记过的控制端诊断（用来做"状态变化才记一条"）。
     last_diagnosis: Mutex<Option<ControllerDiagnosis>>,
 }
@@ -328,6 +359,11 @@ impl UuSensor {
     pub fn new() -> Self {
         let mut sensor = Self::with_probe(Box::new(WinProbe));
         sensor.capture_feed = CaptureFeed::configured().map(Mutex::new);
+        sensor.use_broker_trace = true;
+        match capture_trace::CaptureTrace::open() {
+            Ok(trace) => sensor.capture_trace = Some(trace),
+            Err(reason) => crate::info(&format!("UU：系统捕获监视不可用（{reason}）")),
+        }
         sensor
     }
 
@@ -339,6 +375,8 @@ impl UuSensor {
             log: Mutex::new(LogGrowth::default()),
             encoding: Mutex::new(EncodingActivity::default()),
             capture_feed: None,
+            capture_trace: None,
+            use_broker_trace: false,
             last_diagnosis: Mutex::new(None),
         }
     }
@@ -360,6 +398,7 @@ impl UuSensor {
             return UuSignalSet {
                 client_running: false,
                 server_running: false,
+                captured_display: None,
                 client_visible: true,
                 controllers: ControllerTable::from_names(["手动开启 (Phone)"]),
                 capture_active: Some(true),
@@ -413,11 +452,27 @@ impl UuSensor {
         let capture_evidence = self.capture_feed.as_ref()
             .and_then(|feed| feed.lock().ok().map(|mut feed| feed.sample(server_pid)))
             .unwrap_or_default();
+        let (native, captured_display) = if let Some(trace) = &self.capture_trace {
+            trace.sample(server_pid)
+        } else if self.use_broker_trace {
+            let sample = crate::vdd_broker::request(crate::vdd_broker::Request::UuCapture).ok().and_then(|reply| reply.capture);
+            sample.filter(|(evidence, _)| match evidence {
+                UuCaptureEvidence::Active { generation } | UuCaptureEvidence::Stopped { generation }
+                    | UuCaptureEvidence::Rebuilding { generation } => server_pid.and_then(capture_feed::server_generation)
+                        .is_some_and(|server| server.created == *generation),
+                _ => false,
+            }).unwrap_or_default()
+        } else { Default::default() };
+        let capture_evidence = match (native, capture_evidence) {
+            (active @ UuCaptureEvidence::Active { .. }, _) | (_, active @ UuCaptureEvidence::Active { .. }) => active,
+            (signal, UuCaptureEvidence::Unknown) => signal,
+            (_, external) => external,
+        };
         let encoding = server_pid.is_some_and(|pid| self.probe.video_encoding(pid));
         let encoding_active = self.encoding.lock().unwrap().observe(server_pid, encoding, now);
         // A positive peer signal vetoes early retirement. UDP sessions need not have a TCP peer.
         let capture_evidence = match capture_evidence {
-            UuCaptureEvidence::Stopped { .. } if peer_active => UuCaptureEvidence::Unknown,
+            UuCaptureEvidence::Stopped { .. } if peer_active || encoding_active => UuCaptureEvidence::Unknown,
             UuCaptureEvidence::Unknown if encoding_active => UuCaptureEvidence::HardwareEncoding,
             evidence => evidence,
         };
@@ -425,6 +480,7 @@ impl UuSensor {
         UuSignalSet {
             client_running: client_pid.is_some(),
             server_running: server_pid.is_some(),
+            captured_display,
             client_visible,
             controllers,
             capture_active,
@@ -520,7 +576,7 @@ fn process_image_path(pid: i32) -> Option<String> {
     }
 }
 
-fn process_infos() -> Vec<(i32, String)> {
+pub(super) fn process_infos() -> Vec<(i32, String)> {
     let mut result = Vec::new();
     unsafe {
         use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -605,14 +661,17 @@ fn known_program_files() -> Option<String> {
 
 impl UuProbe for WinProbe {
     fn process_pid(&self, name: &str) -> Option<i32> {
-        let wanted = name.to_lowercase();
-        process_infos()
-            .into_iter()
-            .find(|(_, exe)| {
-                let stem = crate::apps::exe_stem(exe).to_lowercase();
-                stem == wanted
-            })
-            .map(|(pid, _)| pid)
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        let mut own = 0;
+        unsafe { ProcessIdToSessionId(std::process::id(), &mut own) }.ok()?;
+        let mut candidates = process_infos().into_iter().filter_map(|(pid, exe)| {
+            if !crate::apps::exe_stem(&exe).eq_ignore_ascii_case(name) { return None; }
+            let mut session = 0;
+            unsafe { ProcessIdToSessionId(pid as u32, &mut session) }.ok()?;
+            (own == session).then_some(pid)
+        });
+        let pid = candidates.next()?;
+        candidates.next().is_none().then_some(pid)
     }
 
     fn has_visible_window(&self, pid: i32) -> bool {

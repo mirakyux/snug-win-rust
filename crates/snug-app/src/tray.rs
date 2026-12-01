@@ -34,6 +34,7 @@ pub enum TrayCommand {
     /// 重新进入手机屏：撤销"收起"（C# `ReenterScreen`）。
     Reenter,
     EndInterruptedRemote(ReconnectTicket),
+    ClearPrimary(String),
     /// 选择手机屏的显示模式。
     SetPhoneScreenMode(PhoneScreenMode),
     /// 退出（先还原窗口）。
@@ -48,6 +49,8 @@ pub struct Tray {
     reentry_item: MenuItem,
     end_remote_item: MenuItem,
     reconnect_ticket: Option<ReconnectTicket>,
+    clear_primary_item: MenuItem,
+    primary_screen: Option<String>,
     settings_id: MenuId,
     update_id: MenuId,
     diagnostics_id: MenuId,
@@ -71,6 +74,7 @@ impl Tray {
         // C# 里这一项默认 `Visible = false`，只在"手机屏被收起且还在会话里"时出现。
         let reentry = MenuItem::new("重新进入手机屏", false, None);
         let end_remote_item = MenuItem::new("立即结束本次远程", false, None);
+        let clear_primary_item = MenuItem::new("取消设为主屏", false, None);
         let mode_items = PHONE_SCREEN_MODES.map(|option| {
             let item = CheckMenuItem::new(
                 phone_screen_mode_label(option),
@@ -97,6 +101,7 @@ impl Tray {
             &update,
             &reentry,
             &end_remote_item,
+            &clear_primary_item,
             &modes,
             &PredefinedMenuItem::separator(),
             &quit,
@@ -126,6 +131,8 @@ impl Tray {
             reentry_item: reentry,
             end_remote_item,
             reconnect_ticket: None,
+            clear_primary_item,
+            primary_screen: None,
             settings_id: settings.id().clone(),
             preview_id: preview.id().clone(),
             update_id: update.id().clone(),
@@ -154,6 +161,10 @@ impl Tray {
             } else if event.id == self.reentry_id {
                 if self.reentry_item.is_enabled() {
                     out.push(TrayCommand::Reenter);
+                }
+            } else if &event.id == self.clear_primary_item.id() {
+                if let Some(id) = &self.primary_screen {
+                    out.push(TrayCommand::ClearPrimary(id.clone()));
                 }
             } else if event.id == self.quit_id {
                 out.push(TrayCommand::Quit);
@@ -191,6 +202,13 @@ impl Tray {
             self.end_remote_item.set_enabled(ticket.is_some());
         }
         self.reconnect_ticket = ticket;
+    }
+
+    pub(crate) fn set_primary_screen(&mut self, id: Option<&str>) {
+        if self.primary_screen.as_deref() != id {
+            self.clear_primary_item.set_enabled(id.is_some());
+            self.primary_screen = id.map(str::to_owned);
+        }
     }
 
     /// 刷新状态行、提示文字与图标（对应 C# `RefreshTray`）。

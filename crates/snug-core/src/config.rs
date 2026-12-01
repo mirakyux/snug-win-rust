@@ -105,6 +105,18 @@ impl ScreenResolution {
         }
     }
 
+    pub fn for_device(device: &PhoneChoice, orientation: ScreenOrientation) -> Self {
+        if device.screen.uses_native_aspect_ratio {
+            let portrait = Self { width: device.screen.width, height: device.screen.height };
+            if portrait.is_valid() {
+                return if orientation == ScreenOrientation::Portrait { portrait } else { portrait.rotated() };
+            }
+        }
+        let fit = crate::screen_fit::ScreenFit::from_device(&device.screen.to_fit_spec(), device.kind, orientation);
+        let (width, height) = fit.pixel_size(fit.base_width());
+        Self { width, height }
+    }
+
     pub fn orientation(self) -> ScreenOrientation {
         if self.width > self.height { ScreenOrientation::Landscape } else { ScreenOrientation::Portrait }
     }
@@ -148,6 +160,14 @@ impl ScreenConfig {
             name: PHONE_SCREEN_NAME.to_string(),
             resolution: Some(ScreenResolution::DEFAULT),
             alternate_resolution: None,
+        }
+    }
+
+    pub fn default_resolution_for_editor(&self, orientation: ScreenOrientation) -> ScreenResolution {
+        if self.device.screen.uses_native_aspect_ratio {
+            ScreenResolution::for_device(&self.device, orientation)
+        } else {
+            ScreenResolution::default_for(orientation)
         }
     }
 
@@ -245,10 +265,13 @@ pub struct AppConfig {
     phone_screen_mode: PhoneScreenMode,
     /// ID of the enabled Snug screen requested as Windows' primary display.
     pub windows_primary_screen: Option<String>,
+    pub use_uu_super_screen: bool,
     pub keep_windows_between_sessions: bool,
     pub simultaneous_screens: bool,
     pub phone_safe_area: bool,
     pub crossdesk_enabled: bool,
+    pub asklink_enabled: bool,
+    pub crossdesk_restart_when_idle: bool,
     pub sunlogin_enabled: bool,
     pub uu_background_wait: bool,
     pub gestures: bool,
@@ -274,10 +297,13 @@ impl Default for AppConfig {
             phone_screen: true,
             phone_screen_mode: PhoneScreenMode::default(),
             windows_primary_screen: None,
+            use_uu_super_screen: false,
             keep_windows_between_sessions: false,
             simultaneous_screens: false,
             phone_safe_area: false,
             crossdesk_enabled: false,
+            asklink_enabled: false,
+            crossdesk_restart_when_idle: false,
             sunlogin_enabled: false,
             uu_background_wait: false,
             gestures: true,
@@ -371,6 +397,7 @@ impl AppConfig {
             screens.iter().find(|s| s.enabled && s.id.eq_ignore_ascii_case(id))
                 .map(|s| s.id.clone())
         });
+        if self.use_uu_super_screen { self.windows_primary_screen = None; }
         self.screens = Some(screens);
         self
     }
@@ -482,9 +509,12 @@ impl AppConfig {
         let legacy_phone_screen = get_bool(obj, "phonescreen");
         cfg.phone_screen = legacy_phone_screen.unwrap_or(cfg.phone_screen);
         cfg.windows_primary_screen = get_string(obj, "windowsprimaryscreen");
+        cfg.use_uu_super_screen = get_bool(obj, "useuusuperscreen").unwrap_or(false);
         cfg.keep_windows_between_sessions = get_bool(obj, "keepwindowsbetweensessions").unwrap_or(false);
         cfg.phone_safe_area = get_bool(obj, "phonesafearea").unwrap_or(false);
         cfg.simultaneous_screens = get_bool(obj, "simultaneousscreens").unwrap_or(false);
+        cfg.asklink_enabled = get_bool(obj, "asklinkenabled").unwrap_or(false);
+        cfg.crossdesk_restart_when_idle = get_bool(obj, "crossdeskrestartwhenidle").unwrap_or(false);
         cfg.crossdesk_enabled = get_bool(obj, "crossdeskenabled").unwrap_or(false);
         cfg.sunlogin_enabled = get_bool(obj, "sunloginenabled").unwrap_or(false);
         cfg.uu_background_wait = get_bool(obj, "uubackgroundwait").unwrap_or(false);
@@ -521,6 +551,9 @@ impl AppConfig {
             let mut screen = ScreenConfig::legacy_phone(phone, cfg.phone_screen).sanitize();
             screen.resolution = Some(legacy_resolution(&screen));
             cfg.screens = Some(vec![screen]);
+        }
+        for screen in cfg.screens.iter_mut().flatten() {
+            migrate_native_model(screen);
         }
         let mut cfg = cfg.sanitize();
         let mode = get_value(obj, "phonescreenmode")
@@ -575,9 +608,12 @@ impl AppConfig {
             "PhoneScreen": self.phone_screen,
             "PhoneScreenMode": self.phone_screen_mode.config_value(),
             "WindowsPrimaryScreen": self.windows_primary_screen,
+            "UseUuSuperScreen": self.use_uu_super_screen,
             "KeepWindowsBetweenSessions": self.keep_windows_between_sessions,
             "SimultaneousScreens": self.simultaneous_screens,
             "PhoneSafeArea": self.phone_safe_area,
+            "AskLinkEnabled": self.asklink_enabled,
+            "CrossDeskRestartWhenIdle": self.crossdesk_restart_when_idle,
             "CrossDeskEnabled": self.crossdesk_enabled,
             "SunloginEnabled": self.sunlogin_enabled,
             "UuBackgroundWait": self.uu_background_wait,
@@ -606,6 +642,7 @@ fn phone_choice_json(choice: &PhoneChoice) -> Value {
             "height": choice.screen.height,
             "points": choice.screen.points,
             "notch": choice.screen.notch,
+            "usesNativeAspectRatio": choice.screen.uses_native_aspect_ratio,
         },
         "kind": choice.kind.label().to_lowercase(),
     })
@@ -681,9 +718,11 @@ fn parse_phone_choice(value: &Value) -> Option<PhoneChoice> {
     let height = get_i64(screen_obj, "height")? as i32;
     let points = get_i64(screen_obj, "points").map(|p| p as i32);
     let notch = get_i64(screen_obj, "notch").map(|n| n as i32);
+    let mut screen = PhoneScreenSpec::new(width, height, points).with_notch(notch);
+    screen.uses_native_aspect_ratio = get_bool(screen_obj, "usesNativeAspectRatio").unwrap_or(false);
     Some(PhoneChoice {
         model,
-        screen: PhoneScreenSpec::new(width, height, points).with_notch(notch),
+        screen,
         kind,
     })
 }
@@ -716,11 +755,25 @@ fn parse_screen_config(value: &Value) -> Option<ScreenConfig> {
 }
 
 fn legacy_resolution(screen: &ScreenConfig) -> ScreenResolution {
-    let fit = crate::screen_fit::ScreenFit::from_device(
-        &screen.device.screen.to_fit_spec(), screen.device.kind, screen.orientation,
-    );
-    let (width, height) = fit.pixel_size(fit.base_width());
-    ScreenResolution { width, height }
+    ScreenResolution::for_device(&screen.device, screen.orientation)
+}
+
+fn migrate_native_model(screen: &mut ScreenConfig) {
+    let old = &screen.device;
+    if old.screen.uses_native_aspect_ratio { return; }
+    let Some(model) = old.model.as_deref().and_then(|id| PhoneCatalog::bundled().find_model_of_kind(id, old.kind))
+        else { return };
+    if !model.screen.uses_native_aspect_ratio || (old.screen.width, old.screen.height) != (model.screen.width, model.screen.height) {
+        return;
+    }
+    let updated = PhoneChoice::from_model(model);
+    for size in [&mut screen.resolution, &mut screen.alternate_resolution].into_iter().flatten() {
+        let direction = size.orientation();
+        if *size == ScreenResolution::default_for(direction) || *size == ScreenResolution::for_device(old, direction) {
+            *size = ScreenResolution::for_device(&updated, direction);
+        }
+    }
+    screen.device = updated;
 }
 
 /// 设备种类：`"phone"` / `"tablet"` / `"computer"`（大小写不敏感）或 0/1/2。
@@ -761,6 +814,36 @@ fn parse_orientation(value: &Value) -> Option<ScreenOrientation> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn duo_upgrade_uses_native_pixels_in_both_directions_and_preserves_manual_sizes() {
+        use crate::screen_plan::ScreenPlan;
+        let model = PhoneCatalog::bundled().find_model("Apple iPhone Duo 内屏").unwrap();
+        for orientation in [ScreenOrientation::Portrait, ScreenOrientation::Landscape] {
+            let mut old = PhoneChoice::from_model(model);
+            old.screen.uses_native_aspect_ratio = false;
+            let default = ScreenResolution::for_device(&old, orientation);
+            let mut cfg = AppConfig::default().with_screen_added(orientation, old, Some("折叠屏"));
+            let screen = cfg.screens.as_mut().unwrap().last_mut().unwrap();
+            screen.resolution = Some(default);
+            let other_size = ScreenResolution { width: 740, height: 1550 };
+            let custom = if orientation == ScreenOrientation::Landscape { other_size } else { other_size.rotated() };
+            screen.alternate_resolution = Some(custom);
+            let mut value = cfg.to_value();
+            let source = value["Screens"].as_array_mut().unwrap().last_mut().unwrap();
+            source["device"]["screen"].as_object_mut().unwrap().remove("usesNativeAspectRatio");
+            let upgraded = AppConfig::from_value(&value);
+            let screen = upgraded.effective_screens().pop().unwrap();
+            assert_eq!(screen.name, "折叠屏");
+            assert_eq!(screen.device, PhoneChoice::from_model(model));
+            assert_eq!(screen.alternate_resolution, Some(custom));
+            let pixels = if orientation == ScreenOrientation::Portrait { (1878, 2670) } else { (2670, 1878) };
+            let fit = ScreenPlan::fit_of(&screen);
+            assert_eq!(fit.pixel_size(fit.base_width()), pixels);
+            let fit = crate::screen_fit::ScreenFit::from_device(&screen.device.screen.to_fit_spec(), screen.device.kind, orientation);
+            assert!((fit.ratio() - f64::from(pixels.1) / f64::from(pixels.0)).abs() < 1e-6);
+            assert_eq!(AppConfig::from_json_or_default(&upgraded.to_json()), upgraded);
+        }
+    }
     #[test]
     fn physical_resolution_migrates_unchanged_and_remembers_both_directions() {
         let mut config = AppConfig::from_json_or_default(r#"{"Screens":[{"id":"s","orientation":"Portrait","resolution":{"width":1900,"height":1080}}]}"#);

@@ -287,7 +287,7 @@ if (-not $vcvars) {
                 'version.dll', 'winmm.dll', 'winspool.drv', 'wintrust.dll', 'ws2_32.dll',
                 'wtsapi32.dll', 'dcomp.dll', 'dinput8.dll', 'hid.dll', 'propsys.dll',
                 'oleacc.dll', 'uiautomationcore.dll', 'cfgmgr32.dll', 'powrprof.dll',
-                'shdwmapi.dll'
+                'shdwmapi.dll', 'rstrtmgr.dll', 'wevtapi.dll'
             )
             # `api-ms-win-*` 是 Windows 的 API set 转发层，永远是系统的。
             $unknown = $dlls | Where-Object { $known -notcontains $_ -and $_ -notlike 'api-ms-win-*' }

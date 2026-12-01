@@ -203,7 +203,7 @@ fn is_filled(entry: &LeftBehindEntry, size: Size) -> bool {
 // Rust 版内部只存 Unix 毫秒，于是自己格式化 / 解析，不引 chrono。
 
 /// Unix 毫秒 → `YYYY-MM-DDTHH:MM:SS.mmmZ`（UTC）。
-pub(crate) fn format_iso8601(ms: i64) -> String {
+pub fn format_iso8601(ms: i64) -> String {
     let seconds = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
     let days = seconds.div_euclid(86_400);
@@ -218,7 +218,7 @@ pub(crate) fn format_iso8601(ms: i64) -> String {
 }
 
 /// ISO-8601 → Unix 毫秒。接受 `Z` 或 `±HH:MM` / `±HHMM` 偏移，小数秒最多 7 位。
-pub(crate) fn parse_iso8601(text: &str) -> Option<i64> {
+pub fn parse_iso8601(text: &str) -> Option<i64> {
     let text = text.trim();
     let (date, rest) = text.split_once('T')?;
     let mut parts = date.split('-');

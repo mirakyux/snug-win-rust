@@ -124,7 +124,7 @@ pub struct UUSignals {
 }
 
 /// An authenticated monitor binds every observation to one UU server generation.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum UuCaptureEvidence {
     #[default]
     Unknown,

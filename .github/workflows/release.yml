@@ -200,5 +200,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/snug.exe
+            dist/snug.blocks.json
             dist/Snug-v${{ needs.build.outputs.version }}-win-x64-selfcontained.zip
             dist/checksums.txt

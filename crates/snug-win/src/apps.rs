@@ -1427,8 +1427,20 @@ impl AppSystem for WinSystem {
 
     fn standard_windows(&self, include_minimized: bool) -> Vec<WindowInfo> {
         use crate::window::WindowApi;
+        use windows::Win32::System::Com::CLSCTX_ALL;
+        use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
         let desktop = crate::window::WinDesktop;
-        let probes = WindowApi::probes(&desktop);
+        let mut probes = WindowApi::probes(&desktop);
+        if include_minimized && probes.iter().any(|p| p.visible && p.cloak_flags == 2)
+            && let Some(_apartment) = ComApartment::enter()
+            && let Ok(manager) = unsafe { CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_ALL) }
+        {
+            for probe in probes.iter_mut().filter(|p| p.visible && p.cloak_flags == 2) {
+                let window = windows::Win32::Foundation::HWND(probe.handle as usize as _);
+                probe.on_other_desktop = unsafe { manager.IsWindowOnCurrentVirtualDesktop(window) }
+                    .is_ok_and(|current| !current.as_bool());
+            }
+        }
         crate::window::enumerate_standard(
             &probes,
             std::process::id() as i32,

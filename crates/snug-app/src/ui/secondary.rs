@@ -34,7 +34,8 @@ fn viewport_for(screen_id: &str) -> (egui::ViewportId, String, egui::ViewportBui
 
 impl PhoneHomeApp {
     pub(super) fn secondary_screens(&self) -> Vec<(ScreenConfig, DeskState)> {
-        if (!self.config.simultaneous_screens && self.config.windows_primary_screen.is_none())
+        let unpinned = self.controller.unpinned_screen();
+        if (!self.config.simultaneous_screens && self.config.windows_primary_screen.is_none() && unpinned.is_none())
             || self.finished || self.request_exit {
             return Vec::new();
         }
@@ -45,7 +46,8 @@ impl PhoneHomeApp {
             .into_iter()
             .filter(|screen| screen.enabled)
             .filter(|screen| self.config.simultaneous_screens
-                || self.config.windows_primary_screen.as_ref() == Some(&screen.id))
+                || self.config.windows_primary_screen.as_ref() == Some(&screen.id)
+                || unpinned.as_ref() == Some(&screen.id))
             .take(ScreenConfig::LIMIT)
             .filter(|screen| selected.as_ref() != Some(&screen.id))
             .filter_map(|screen| {
@@ -73,8 +75,9 @@ impl PhoneHomeApp {
             };
             let (viewport, title, builder) = viewport_for(&screen.id);
             let pane = self.secondary.entry(screen.id.clone()).or_default();
+            pane.mobile.is_primary_screen = self.config.windows_primary_screen.as_ref() == Some(&screen.id);
             let mut action = None;
-            let mut show_library = false;
+            let mut bar_action = None;
             let computer = screen.device.kind == DeviceKind::Computer;
             ctx.show_viewport_immediate(viewport, builder, |child, class| {
                 if class == egui::ViewportClass::Embedded {
@@ -139,20 +142,13 @@ impl PhoneHomeApp {
                         )
                         .show(child, |ui| {
                             ui.add_enabled_ui(state.work.is_none(), |ui| {
-                                match return_bar(
+                                bar_action = return_bar(
                                     ui,
                                     self.config.screenshot,
                                     constrained,
+                                    state.placed.as_ref(),
                                     self.palette,
-                                ) {
-                                    Some(ReturnBarAction::Library) => show_library = true,
-                                    Some(ReturnBarAction::Capture) => {
-                                        if let Some(placed) = &state.placed {
-                                            pane.shots.take(&placed.window);
-                                        }
-                                    }
-                                    None => {}
-                                }
+                                );
                             });
                         });
                 } else {
@@ -169,8 +165,13 @@ impl PhoneHomeApp {
                         .map(ComputerAction::Library);
                 }
             });
-            if show_library {
-                self.controller.show_list_of(Some(&screen.id));
+            if let (Some(bar_action), Some(placed)) = (bar_action, state.placed.as_ref()) {
+                match bar_action {
+                    ReturnBarAction::Library => self.controller.show_list_of(Some(&screen.id)),
+                    ReturnBarAction::Capture => { pane.shots.take(&placed.window); },
+                    ReturnBarAction::Previous => self.controller.previous_window(Some(&screen.id), placed.window.key),
+                    ReturnBarAction::Zoom(steps) => self.controller.set_placed_zoom(Some(&screen.id), placed.window.key, steps),
+                }
             }
             match action {
                 Some(ComputerAction::Focus(window)) => {

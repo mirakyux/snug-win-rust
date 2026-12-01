@@ -31,6 +31,7 @@
 //! 4. 断网时应提示"无法获取最新版本信息"而不是崩溃。
 
 use std::path::{Path, PathBuf};
+mod blocks;
 
 use crate::system_paths::{powershell, system_directory};
 use snug_core::update::{
@@ -158,6 +159,9 @@ impl HttpResponse {
 /// 网络访问。真机用 [`CurlHttpClient`]，测试用假实现。
 pub trait HttpClient: Send + Sync {
     fn get(&self, url: &str) -> Result<HttpResponse, String>;
+    fn range(&self, _url: &str, _start: usize, _length: usize) -> Result<Vec<u8>, String> {
+        Err("当前传输不支持分段下载".into())
+    }
     /// 下载到本地，按已收字节/总字节回报进度（0.0..=1.0）。
     fn download(
         &self,
@@ -229,6 +233,20 @@ impl CurlHttpClient {
 }
 
 impl HttpClient for CurlHttpClient {
+    fn range(&self, url: &str, start: usize, length: usize) -> Result<Vec<u8>, String> {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let curl = system_directory().map_err(|e| e.to_string())?.join("curl.exe");
+        let end = start.checked_add(length).and_then(|n| n.checked_sub(1)).ok_or("无效的下载范围")?;
+        let output = Command::new(curl).args(Self::base_args(self.download_timeout_seconds))
+            .args(["--fail", "--range", &format!("{start}-{end}"), "--max-filesize", &length.to_string(), "--", url])
+            .stdin(Stdio::null()).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
+        if !output.status.success() || output.stdout.len() != length {
+            return Err("分段下载未返回指定字节".into());
+        }
+        Ok(output.stdout)
+    }
+
     fn get(&self, url: &str) -> Result<HttpResponse, String> {
         let mut args = Self::base_args(self.timeout_seconds);
         // 末尾这一行就是 `%{http_code}\t%{url_effective}`。
@@ -332,6 +350,13 @@ impl PackageExtractor for TarExtractor {
 // 结果类型（对应 C# 的两个 record）
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockDownload {
+    manifest: String,
+    exe: String,
+    zip_bytes: Option<usize>,
+}
+
 /// 一次检查的结果（C# `UpdateCheckResult`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCheckResult {
@@ -344,6 +369,7 @@ pub struct UpdateCheckResult {
     pub package_asset_name: String,
     pub package_download_url: Option<String>,
     pub checksums_download_url: Option<String>,
+    pub block_download: Option<BlockDownload>,
 }
 
 impl UpdateCheckResult {
@@ -487,6 +513,13 @@ pub fn build_check_result(
         package_asset_name: preferred,
         package_download_url: package.map(|asset| asset.download_url.clone()),
         checksums_download_url: checksums.map(|asset| asset.download_url.clone()),
+        block_download: release.assets.iter().find(|a| a.name == "snug.blocks.json")
+            .zip(release.assets.iter().find(|a| a.name == TARGET_EXE))
+            .map(|(manifest, exe)| BlockDownload {
+                manifest: manifest.download_url.clone(),
+                exe: exe.download_url.clone(),
+                zip_bytes: package.and_then(|asset| usize::try_from(asset.size).ok()).filter(|n| *n > 0),
+            }),
     }
 }
 
@@ -754,7 +787,41 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
             }
         };
 
-        Ok(build_check_result(&release, &self.current_version, self.package_kind, repo))
+        let mut result = build_check_result(&release, &self.current_version, self.package_kind, repo);
+        if result.has_update {
+            result.release_notes = self.release_notes(repo, &release);
+        }
+        Ok(result)
+    }
+
+    fn release_notes(&self, repo: &ReleaseRepo, latest: &UpdateReleaseInfo) -> String {
+        use snug_core::update::try_parse_semver;
+        use std::collections::BTreeMap;
+
+        let Some(latest_version) = try_parse_semver(&latest.tag_name) else {
+            return latest.body.clone();
+        };
+        let mut notes = BTreeMap::from([(latest_version, (latest.tag_name.clone(), latest.body.clone()))]);
+        for page in 1..=10 {
+            let url = format!("https://api.github.com/repos/{}/releases?per_page=50&page={page}", repo.slug());
+            let Ok(response) = self.http.get(&url) else { break };
+            if !response.is_success() { break; }
+            let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(&response.body) else { break };
+            for entry in &entries {
+                if entry["draft"] == true || entry["prerelease"] == true { continue; }
+                let Some(tag) = entry["tag_name"].as_str() else { continue };
+                let Some(version) = try_parse_semver(tag) else { continue };
+                if version <= latest_version && is_newer(tag, &self.current_version) {
+                    let body = entry["body"].as_str().unwrap_or("").trim();
+                    let note = notes.entry(version).or_insert_with(|| (tag.into(), body.into()));
+                    if note.1.is_empty() { note.1 = body.into(); }
+                }
+            }
+            if entries.len() < 50 { break; }
+        }
+        if notes.len() == 1 { return notes.remove(&latest_version).unwrap().1; }
+        notes.into_values().rev().map(|(tag, body)| format!("{tag}\n{}", body.trim()))
+            .collect::<Vec<_>>().join("\n\n")
     }
 
     /// 下载、校验、解压（C# `DownloadAndPrepareAsync`）。
@@ -775,7 +842,8 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
         {
             return Err(UpdateError::MissingPackage { asset: asset.clone() });
         }
-        let expected = self.read_checksum(check)?;
+        let checksums = self.read_checksums(check)?;
+        let expected = try_find_sha256(&checksums, asset).ok_or_else(|| UpdateError::MissingChecksum { asset: asset.clone() })?;
 
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -792,6 +860,15 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
         let prepare = || -> Result<PreparedUpdate, UpdateError> {
             let zip_path = staging_root.join(asset);
             let payload_dir = staging_root.join("payload");
+            if let Some(delta) = &check.block_download
+                && let Some(exe_hash) = try_find_sha256(&checksums, TARGET_EXE)
+                && let Ok(local_exe) = std::env::current_exe()
+                && let Some(bytes) = blocks::reconstruct(&self.http, delta, &local_exe, &exe_hash, progress)
+            {
+                std::fs::create_dir(&payload_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+                std::fs::write(payload_dir.join(TARGET_EXE), bytes).map_err(|e| UpdateError::Io(e.to_string()))?;
+                return Ok(PreparedUpdate { version: check.latest_version.clone(), staging_root: staging_root.clone(), exe_sha256: exe_hash });
+            }
             self.http.download(&download_url, &zip_path, progress).map_err(UpdateError::Network)?;
             let actual = sha256_file(&zip_path)?;
             if !actual.eq_ignore_ascii_case(&expected) {
@@ -811,7 +888,15 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
             Ok(PreparedUpdate {
                 version: check.latest_version.clone(),
                 staging_root: staging_root.clone(),
-                exe_sha256: sha256_file(&target_exe)?,
+                exe_sha256: {
+                    let actual = sha256_file(&target_exe)?;
+                    if let Some(expected) = try_find_sha256(&checksums, TARGET_EXE)
+                        && !actual.eq_ignore_ascii_case(&expected)
+                    {
+                        return Err(UpdateError::ChecksumMismatch { expected, actual });
+                    }
+                    actual
+                },
             })
         };
         let result = prepare();
@@ -821,14 +906,14 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
         result
     }
 
-    fn read_checksum(&self, check: &UpdateCheckResult) -> Result<String, UpdateError> {
+    fn read_checksums(&self, check: &UpdateCheckResult) -> Result<String, UpdateError> {
         let missing = || UpdateError::MissingChecksum { asset: check.package_asset_name.clone() };
         let url = check.checksums_download_url.as_deref().ok_or_else(missing)?;
         let response = self.http.get(url).map_err(UpdateError::ChecksumUnavailable)?;
         if !response.is_success() {
             return Err(UpdateError::ChecksumUnavailable(format!("HTTP {}", response.status)));
         }
-        try_find_sha256(&response.text(), &check.package_asset_name).ok_or_else(missing)
+        Ok(response.text())
     }
 }
 
@@ -1485,6 +1570,24 @@ mod tests {
     }
 
     #[test]
+    fn release_notes_include_missed_stable_versions_and_omit_unpublished_changes() {
+        let repo = test_repo();
+        let url = format!("https://api.github.com/repos/{}/releases?per_page=50&page=1", repo.slug());
+        let entries = serde_json::json!([
+            {"tag_name": "v1.4.0", "body": "latest"},
+            {"tag_name": "v1.3.6", "body": "draft", "draft": true},
+            {"tag_name": "v1.3.5", "body": "preview", "prerelease": true},
+            {"tag_name": "v1.3.0", "body": "intermediate"},
+            {"tag_name": "v1.2.0", "body": "installed"}
+        ]);
+        let http = FakeHttp::new()
+            .with(&repo.api_url(), HttpResponse::new(200, release_json("v1.4.0"), repo.api_url()))
+            .with(&url, HttpResponse::new(200, entries.to_string(), &url));
+        let check = service(http, true).check_for_update().unwrap();
+        assert_eq!(check.release_notes, "v1.4.0\nnotes\n\nv1.3.0\nintermediate");
+    }
+
+    #[test]
     fn check_falls_back_to_redirect_when_api_fails() {
         // API 没准备 → 网络错误 → 走网页兜底。
         let repo = test_repo();
@@ -1559,6 +1662,7 @@ mod tests {
             package_asset_name: "pkg.zip".to_string(),
             package_download_url: None,
             checksums_download_url: None,
+            block_download: None,
         };
         let error = service(FakeHttp::new(), true)
             .download_and_prepare(&check, &mut |_| {})
@@ -1578,6 +1682,7 @@ mod tests {
             package_asset_name: "Snug-v1.3.0-win-x64-selfcontained.zip".to_string(),
             package_download_url: Some("https://example.invalid/pkg.zip".to_string()),
             checksums_download_url: checksums_url.map(str::to_string),
+            block_download: None,
         }
     }
 
@@ -1608,6 +1713,37 @@ mod tests {
         assert!(prepared.staging_root.join("payload").join(TARGET_EXE).exists());
         assert_eq!(progress, vec![1.0]);
         let _ = std::fs::remove_dir_all(&prepared.staging_root);
+    }
+
+    #[test]
+    fn corrupt_block_manifest_falls_back_to_the_verified_release_zip() {
+        let checksums = "https://example.invalid/checksums.txt";
+        let manifest = "https://example.invalid/snug.blocks.json";
+        let mut check = check_with(Some(checksums));
+        check.block_download = Some(BlockDownload { manifest: manifest.into(), exe: "https://example.invalid/snug.exe".into(), zip_bytes: None });
+        for expected_exe in [b"exe".as_slice(), b"different".as_slice()] {
+            let hashes = format!("{}  {}\n{}  {TARGET_EXE}\n",
+                sha256_hex(b"zip"), check.package_asset_name, sha256_hex(expected_exe));
+            let mut http = FakeHttp::new()
+                .with(checksums, HttpResponse::new(200, hashes, checksums))
+                .with(manifest, HttpResponse::new(200, "broken manifest", manifest));
+            http.download_bytes = b"zip".to_vec();
+            let requests = http.request_log();
+            let downloads = http.downloads.clone();
+            let result = service(http, true).download_and_prepare(&check, &mut |_| {});
+            assert_eq!(*requests.lock().unwrap(), [checksums, manifest]);
+            let downloads = downloads.lock().unwrap();
+            assert_eq!(downloads.len(), 1);
+            assert_eq!(Some(&downloads[0].0), check.package_download_url.as_ref());
+            if expected_exe == b"exe" {
+                let prepared = result.unwrap();
+                assert_eq!(std::fs::read(prepared.staging_root.join("payload").join(TARGET_EXE)).unwrap(), expected_exe);
+                std::fs::remove_dir_all(prepared.staging_root).unwrap();
+            } else {
+                assert!(matches!(result, Err(UpdateError::ChecksumMismatch { .. })));
+                assert!(!downloads[0].1.exists());
+            }
+        }
     }
 
     #[test]

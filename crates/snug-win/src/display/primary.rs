@@ -66,12 +66,10 @@ impl PrimaryPlan {
             return Err("主屏记录中的驱动归属信息无效".into());
         }
         let mut paths = HashSet::new();
-        let mut sources = HashSet::new();
         let mut targets = HashSet::new();
         for output in &self.original {
             if output.path.trim().is_empty()
                 || !paths.insert(&output.path)
-                || !sources.insert(output.source)
                 || !targets.insert(output.target)
                 || output.size.contains(&0)
                 || output.connector.is_some() != output.container.is_some()
@@ -97,12 +95,8 @@ impl PrimaryPlan {
         let monitor = target.next().ok_or("活动桌面中没有目标虚拟屏")?;
         if target.next().is_some()
             || monitor.container.is_none()
-            || self
-                .original
-                .iter()
-                .filter(|out| out.position == [0, 0])
-                .count()
-                != 1
+            || self.original.iter().filter(|out| out.source == monitor.source).count() != 1
+            || !verified_desktop_sources(&self.original)
         {
             return Err("无法唯一确定活动主屏和目标虚拟屏".into());
         }
@@ -157,6 +151,7 @@ impl PrimaryPlan {
         {
             if extra.connector.is_none()
                 || extra.container.is_none()
+                || current.iter().filter(|out| out.source == extra.source).count() != 1
                 || self.original.iter().any(|o| o.connector == extra.connector)
                 || owner(extra)?.is_none()
             {
@@ -165,6 +160,18 @@ impl PrimaryPlan {
         }
         Ok(state)
     }
+}
+
+// A mirror group has several target paths, but a single desktop image and origin.
+fn verified_desktop_sources(outputs: &[Output]) -> bool {
+    let mut sources = HashMap::new();
+    for out in outputs {
+        let mode = (out.position, out.size, out.pixel_format);
+        if sources.insert(out.source, mode).is_some_and(|prior| prior != mode) {
+            return false;
+        }
+    }
+    sources.values().filter(|(position, _, _)| *position == [0, 0]).count() == 1
 }
 
 struct NativeDesktop {
@@ -177,7 +184,7 @@ struct NativeDesktop {
 type Endpoint = (u32, i32, u32);
 
 enum ActiveDesktop {
-    Extended(NativeDesktop),
+    Resolved(NativeDesktop),
     Cloned(Vec<(Endpoint, Endpoint)>),
 }
 
@@ -222,11 +229,30 @@ fn endpoint(adapter: LUID, id: u32) -> (u32, i32, u32) {
     (adapter.LowPart, adapter.HighPart, id)
 }
 
+pub(super) fn capture_anchor(frame: Rect) -> Option<snug_core::record::DisplayAnchor> {
+    let desktop = NativeDesktop::read().ok()?;
+    let center = frame.center();
+    let out = desktop.outputs.iter().find(|out| {
+        let [x, y] = out.position.map(f64::from);
+        center.x >= x && center.y >= y && center.x < x + f64::from(out.size[0])
+            && center.y < y + f64::from(out.size[1])
+    })?;
+    Some(snug_core::record::DisplayAnchor {
+        path: out.path.clone(), instance: out.container.clone(), origin: out.position,
+    })
+}
+
+pub(super) fn anchor_offset(anchor: &snug_core::record::DisplayAnchor) -> Option<[i32; 2]> {
+    let desktop = NativeDesktop::read().ok()?;
+    let out = desktop.outputs.iter().find(|out| out.path == anchor.path && out.container == anchor.instance)?;
+    shifted(out.position, anchor.origin).ok()
+}
+
 impl NativeDesktop {
     fn read() -> Result<Self, String> {
         match Self::inspect()? {
-            ActiveDesktop::Extended(desktop) => Ok(desktop),
-            ActiveDesktop::Cloned(_) => Err("请先在 Windows 中切换到扩展桌面".into()),
+            ActiveDesktop::Resolved(desktop) => Ok(desktop),
+            ActiveDesktop::Cloned(_) => Err("Windows 未提供复制显示组的完整源模式".into()),
         }
     }
 
@@ -242,9 +268,19 @@ impl NativeDesktop {
             result => result,
         };
         let (paths, modes) = result.map_err(|e| format!("无法读取活动显示路径（Windows {e}）"))?;
-        if let Some(clone) = clone_paths(&paths)? {
-            return Ok(ActiveDesktop::Cloned(clone));
+        let clone = clone_paths(&paths)?;
+        match (Self::from_paths(paths, modes, modifiers), clone) {
+            (Ok(desktop), _) => Ok(ActiveDesktop::Resolved(desktop)),
+            (Err(_), Some(paths)) => Ok(ActiveDesktop::Cloned(paths)),
+            (Err(error), None) => Err(error),
         }
+    }
+
+    fn from_paths(
+        paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+        modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+        modifiers: SET_DISPLAY_CONFIG_FLAGS,
+    ) -> Result<Self, String> {
         let mut outputs = Vec::with_capacity(paths.len());
         let mut interfaces = HashSet::new();
         for path in &paths {
@@ -309,16 +345,16 @@ impl NativeDesktop {
                 ],
             });
         }
-        if outputs.iter().filter(|out| out.position == [0, 0]).count() != 1 {
+        if !verified_desktop_sources(&outputs) {
             return Err("Windows 当前没有唯一的主屏".into());
         }
         outputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        Ok(ActiveDesktop::Extended(Self {
+        Ok(Self {
             paths,
             modes,
             outputs,
             modifiers,
-        }))
+        })
     }
 
     fn submit(
@@ -426,6 +462,7 @@ impl WinPhoneDisplays {
                 if out.connector.is_some()
                     && out.connector != Some(display_id)
                     && out.position != [0, 0]
+                    && original.iter().filter(|other| other.source == out.source).count() == 1
                     && screen.verified_primary_owner(out)?.is_some()
                 {
                     auxiliary_paths.push(out.path.clone());
@@ -444,11 +481,19 @@ impl WinPhoneDisplays {
 
     pub fn primary_layout_state(&self, plan: &PrimaryPlan) -> Result<PrimaryLayoutState, String> {
         self.with_ops(|screen| match NativeDesktop::inspect()? {
-            ActiveDesktop::Extended(desktop) => {
+            ActiveDesktop::Resolved(desktop) => {
                 plan.classify(&desktop.outputs, |out| screen.verified_primary_owner(out))
             }
             ActiveDesktop::Cloned(first) => match NativeDesktop::inspect()? {
-                ActiveDesktop::Cloned(second) if first == second => Ok(PrimaryLayoutState::Changed),
+                ActiveDesktop::Cloned(second) if first == second => {
+                    let mut previous: Vec<_> = plan.original.iter().map(|out| (out.source, out.target)).collect();
+                    previous.sort_unstable();
+                    if previous == second {
+                        Err("等待 Windows 提供复制显示组的源模式".into())
+                    } else {
+                        Ok(PrimaryLayoutState::Changed)
+                    }
+                }
                 _ => Err("Windows 正在更改复制显示布局".into()),
             },
         })
@@ -652,6 +697,31 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(writes, [SDC_VALIDATE.0, SDC_APPLY.0]);
+    }
+
+    #[test]
+    fn mirrored_primary_keeps_both_targets_and_translates_as_one_source() {
+        let mut p = plan();
+        p.owner = "0123456789abcdef0123456789abcdef".into();
+        let mut mirror = p.original[0].clone();
+        mirror.path = "mirror".into();
+        mirror.target.2 = 88;
+        p.original.push(mirror);
+        p.validate_recovery().unwrap();
+        let applied = p.applied().unwrap();
+        assert_eq!(applied[0].source, applied[3].source);
+        assert_eq!(applied[0].position, applied[3].position);
+        assert_ne!(applied[0].target, applied[3].target);
+        for restore in [false, true] {
+            let (from, to) = if restore { (&applied, &p.original) } else { (&p.original, &applied) };
+            let (result, writes) = run(&p, restore, [p.owner.as_str(), p.owner.as_str()].into(),
+                [from.clone(), from.clone(), to.clone()].into());
+            result.unwrap();
+            assert_eq!(writes, [SDC_VALIDATE.0, SDC_APPLY.0]);
+        }
+        p.original[3].source = p.original[1].source;
+        p.original[3].position = p.original[1].position;
+        assert!(p.applied().is_err(), "a mirrored virtual source cannot identify an independent target");
     }
 
     #[test]

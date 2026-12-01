@@ -84,6 +84,9 @@ impl SettingsWindow {
         ui.weak("已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。");
         ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
         ui.weak("尚未经过真机远控测试。手机端请使用绝对鼠标。");
+        self.crossdesk_restart_controls(ui, cfg);
+        ui.checkbox(&mut cfg.asklink_enabled, "启用连连控（实验性）")
+            .on_hover_text("识别被控悬浮窗。建议提前建屏，连接后使用触控模式。");
         ui.checkbox(&mut cfg.sunlogin_enabled, "启用向日葵（实验性）");
         ui.weak("检测本机被控桌面会话，按手机屏设置建屏或收屏。");
     }

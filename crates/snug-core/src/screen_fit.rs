@@ -62,11 +62,13 @@ pub struct PhoneSpec {
     /// 挖孔/刘海宽度（电脑屏横屏时从可用宽度里扣掉）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notch: Option<f64>,
+    #[serde(default)]
+    pub uses_native_aspect_ratio: bool,
 }
 
 impl PhoneSpec {
     pub const fn new(width: f64, height: f64, points: Option<f64>) -> Self {
-        Self { width, height, points, notch: None }
+        Self { width, height, points, notch: None, uses_native_aspect_ratio: false }
     }
 
     pub const fn with_notch(mut self, notch: Option<f64>) -> Self {
@@ -123,7 +125,8 @@ impl ScreenFit {
     /// 竖屏手机：老公式 `高/宽 - 2*91/逻辑宽`。
     pub fn from_phone(phone: &PhoneSpec) -> Self {
         let points = phone.points.unwrap_or(ASSUMED_POINTS);
-        Self::new(phone.height / phone.width - 2.0 * UU_INSET / points)
+        let inset = if phone.uses_native_aspect_ratio { 0.0 } else { 2.0 * UU_INSET / points };
+        Self::new(phone.height / phone.width - inset)
     }
 
     /// 任意设备 × 方向（C# `FromDevice(PhoneScreenSpecData, DeviceKind, ScreenOrientation)`）。
@@ -145,7 +148,7 @@ impl ScreenFit {
             (DeviceKind::Phone, ScreenOrientation::Portrait) => Self::from_phone(device),
 
             (DeviceKind::Phone, ScreenOrientation::Landscape) =>
-                Self::create_phone_landscape(short_side, long_side, device.points),
+                Self::create_phone_landscape(device),
 
             (DeviceKind::Tablet, _) =>
                 Self::create_tablet(short_side, long_side, device.points, orientation),
@@ -166,9 +169,10 @@ impl ScreenFit {
         }
     }
 
-    fn create_phone_landscape(short_side: f64, long_side: f64, points_spec: Option<f64>) -> Self {
-        let points = points_spec.unwrap_or(ASSUMED_POINTS);
-        let ratio = points / (long_side * points / short_side - UU_LANDSCAPE_INSETS);
+    fn create_phone_landscape(device: &PhoneSpec) -> Self {
+        let points = device.points.unwrap_or(ASSUMED_POINTS);
+        let inset = if device.uses_native_aspect_ratio { 0.0 } else { UU_LANDSCAPE_INSETS };
+        let ratio = points / (device.height * points / device.width - inset);
         Self::with_orientation(
             ratio,
             ScreenOrientation::Landscape,

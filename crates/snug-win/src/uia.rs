@@ -18,6 +18,9 @@
 //! 2. 打开"计算器"，多窗口菜单里有"新建窗口"时应能点中；
 //! 3. 手机端连上 UU 远程，设置页停在"本机被控中"，日志里应出现控制端名字。
 
+mod edit_focus;
+pub(crate) use edit_focus::sample_edit_focus;
+
 use std::collections::HashSet;
 
 use snug_core::session::{ControllerTable, ControllerTableParser, UuElement, PAGE_TITLE};

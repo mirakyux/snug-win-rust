@@ -16,6 +16,7 @@ pub enum LibraryAction {
     CloseWindow(WindowInfo),
     ReturnPlaced,
     RestorePlaced,
+    ClearPrimary,
     ZoomIn,
     ZoomOut,
     Settings,
@@ -201,6 +202,7 @@ enum Confirm {
 
 #[derive(Default)]
 pub struct MobileLibraryUi {
+    pub(crate) is_primary_screen: bool,
     tab: Tab,
     searching: bool,
     focus_search: bool,
@@ -1164,8 +1166,10 @@ impl MobileLibraryUi {
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.horizontal(|ui| {
                                 let preview_width = if preview { 88.0 } else { 0.0 };
+                                let unpin = self.is_primary_screen && !preview;
+                                let unpin_width = if unpin { 82.0 } else { 0.0 };
                                 let width =
-                                    (ui.available_width() - TARGET - preview_width).max(0.0);
+                                    (ui.available_width() - TARGET - preview_width - unpin_width).max(0.0);
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(width, TARGET),
                                     egui::Sense::click(),
@@ -1204,6 +1208,9 @@ impl MobileLibraryUi {
                                         action = Some(LibraryAction::ReturnPlaced);
                                     }
                                 }
+                                if unpin && ui.add_sized([unpin_width, TARGET], egui::Button::new("取消主屏")).clicked() {
+                                    action = Some(LibraryAction::ClearPrimary);
+                                }
                                 if preview
                                     && ui
                                         .add_sized(
@@ -1235,7 +1242,7 @@ impl MobileLibraryUi {
                             });
                             if self.confirming == Some(Confirm::Dismiss) {
                                 ui.label(
-                                    egui::RichText::new("退出这块屏？窗口将还原，下次远程时恢复。")
+                                    egui::RichText::new("退出这块屏并还原窗口？连连控和 CrossDesk 会保留屏幕供再次选取。")
                                         .size(13.0),
                                 );
                                 ui.horizontal(|ui| {

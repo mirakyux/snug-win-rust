@@ -1,26 +1,12 @@
 use super::{ResolutionDraft, ScreenConfig, ScreenResolution, egui};
-use snug_core::{DeviceKind, PhoneCatalog, PhoneChoice, PhoneScreenSpec, ScreenOrientation};
-use std::collections::HashMap;
-use std::sync::LazyLock;
+use snug_core::{PhoneCatalog, PhoneChoice, PhoneScreenSpec, ScreenOrientation};
 
 // Only named devices whose saved pixel dimensions agree with the catalog can
 // supply a native-pixel reference. A manually entered ratio cannot.
 fn panel_pixels(choice: &PhoneChoice) -> Option<PhoneScreenSpec> {
-    static MODELS: LazyLock<HashMap<String, (DeviceKind, PhoneScreenSpec)>> = LazyLock::new(|| {
-        PhoneCatalog::from_json(include_str!("../../../../assets/phone-models.json"))
-            .map(|catalog| {
-                catalog
-                    .models()
-                    .map(|m| (m.id(), (m.kind, m.screen)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    });
-    let (kind, spec) = MODELS.get(choice.model.as_deref()?)?;
-    (*kind == choice.kind
-        && spec.width == choice.screen.width
-        && spec.height == choice.screen.height)
-        .then_some(*spec)
+    let model = PhoneCatalog::bundled().find_model_of_kind(choice.model.as_deref()?, choice.kind)?;
+    (model.screen.width == choice.screen.width && model.screen.height == choice.screen.height)
+        .then_some(model.screen)
 }
 
 fn short_edge(size: ScreenResolution) -> i32 {

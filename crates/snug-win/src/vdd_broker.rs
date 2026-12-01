@@ -75,12 +75,15 @@ pub(crate) enum Request {
         owner: String,
     },
     State,
+    UuCapture,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Reply {
     pub legacy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<(snug_core::session::UuCaptureEvidence, Option<u32>)>,
     pub monitors: Option<Vec<VddMonitor>>,
     pub removal: Option<RemoveDisposition>,
     error: Option<String>,
@@ -146,6 +149,7 @@ impl Reply {
     fn failure(error: impl std::fmt::Display) -> Self {
         Self {
             legacy: None,
+            capture: None,
             monitors: None,
             removal: None,
             error: Some(error.to_string().chars().take(1024).collect()),
@@ -222,7 +226,7 @@ impl Request {
             }
             Self::Remove { ids } | Self::RemoveOwned { ids, .. } => return validate_ids(ids),
             Self::ReserveOwned { id, .. } | Self::VerifyOwner { id, .. } => return validate_ids(&[*id]),
-            Self::State => return Ok(()),
+            Self::State | Self::UuCapture => return Ok(()),
         };
         validate_ids(
             &monitors
@@ -486,7 +490,7 @@ impl Broker {
         // The helper can mutate the driver once the full request was sent. A lost
         // response cannot establish success, rejection or ownership of any ID.
         reply.map_err(|error| match request {
-            Request::State | Request::VerifyOwner { .. } => error,
+            Request::State | Request::UuCapture | Request::VerifyOwner { .. } => error,
             Request::ReserveOwned { .. } => io::Error::new(io::ErrorKind::Unsupported,
                 format!("驱动权限代理未确认归属预留：{error}")),
             _ => unknown_outcome(error),
@@ -536,10 +540,12 @@ pub(crate) fn execute(request: Request, driver: &mut VddClient) -> Reply {
         Request::CreateOwned { monitors, owner } => driver.create_owned(&monitors, &owner).map(|()| (None, None)),
         Request::ReplaceOwned { monitors, owner } => driver.replace_owned(&monitors, &owner).map(|()| (None, None)),
         Request::RemoveOwned { ids, owner } => driver.remove_owned(&ids, &owner).map(|removal| (None, Some(removal))),
+        Request::UuCapture => return Reply::failure("捕获监视器仅在交互代理内可用"),
         Request::State => driver.state().map(|monitors| (monitors, None)),
     };
     match outcome {
         Ok((monitors, removal)) => Reply {
+            capture: None,
             legacy: driver
                 .protocol()
                 .map(|protocol| protocol == VddProtocol::Legacy),
@@ -621,9 +627,23 @@ fn serve_connection(parent_pid: u32, pipe_name: &str, parent: &OwnedHandle) -> i
                 }
             }
         })?;
+    // This consumer belongs to the authenticated GUI connection. Dropping it releases ETW
+    // even when the parent quits while the independent driver thread is busy.
+    let mut capture = None;
     loop {
         let payload = receive_frame(&mut pipe, None, parent, MAX_REQUEST_FRAME)?;
         let reply = match serde_json::from_slice::<Request>(&payload) {
+            Ok(Request::UuCapture) => {
+                use crate::uu::{UuProbe, WinProbe};
+                let trace = capture.get_or_insert_with(crate::uu::capture_trace::CaptureTrace::open);
+                match trace {
+                    Ok(trace) => Reply {
+                        capture: Some(trace.sample(WinProbe.process_pid("GameViewerServer"))),
+                        error: None, ..Reply::failure("")
+                    },
+                    Err(reason) => Reply::failure(reason),
+                }
+            }
             Ok(request) => match request.validate() {
                 Err(error) => Reply::failure(error),
                 Ok(()) => {
@@ -1299,6 +1319,7 @@ mod tests {
                     Request::State
                 ));
                 let reply = Reply {
+                    capture: None,
                     legacy: Some(false),
                     monitors: Some(Vec::new()),
                     removal: None,
@@ -1725,6 +1746,7 @@ mod tests {
             let request: Request = serde_json::from_slice(&bytes).unwrap();
             assert!(matches!(request, Request::State));
             let reply = Reply {
+                capture: None,
                 legacy: Some(true),
                 monitors: None,
                 removal: None,
@@ -1773,6 +1795,7 @@ mod tests {
             let request = receive_frame(&mut pipe, Some(Instant::now() + IO_TIMEOUT), &parent, MAX_REQUEST_FRAME).unwrap();
             assert!(matches!(serde_json::from_slice::<Request>(&request).unwrap(), Request::State));
             let reply = Reply {
+                capture: None,
                 legacy: Some(false), monitors: Some(monitors), removal: None,
                 error: None, unsupported: false, outcome_unknown: None, error_kind: None,
             };

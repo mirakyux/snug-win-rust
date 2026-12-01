@@ -13,6 +13,7 @@
 
 pub mod primary;
 mod recovery;
+mod uu_super;
 mod primary_identity;
 
 use std::collections::{HashMap, HashSet};
@@ -391,6 +392,7 @@ fn normalized(name: &str) -> String {
 pub trait DisplayApi: Send {
     /// 当前在线的所有显示器。
     fn active_monitors(&self) -> Vec<MonitorSnapshot>;
+    fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> { None }
     fn primary_container(&self, _monitor: &MonitorSnapshot) -> Option<String> { None }
     fn recovery_topology(&self, _target: u32, _present: bool, _owned: &[u32]) -> Option<Vec<String>> { None }
     /// Capture a timed-out display before its owner releases it, if diagnostics are active.
@@ -564,6 +566,8 @@ fn cleanup_log_line(ids: &[u32]) -> String {
 /// 慢操作由调用方另用一把「操作锁」串行，查询不会被它们挡住。
 #[derive(Debug, Default)]
 struct ScreenMaps {
+    borrow_uu: bool,
+    uu_binding: Option<(CcdTargetIdentity, CcdSourceIdentity)>,
     phone_safe_area: bool,
     safe_area_displays: HashSet<u32>,
     fits: HashMap<u32, ScreenFit>,
@@ -655,6 +659,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
     /// 只拆归属记录里记着的 id：同机可能还装着 C# 版或别的程序建的虚拟屏，
     /// 以前这里 `remove_all` 会把别人的屏一起拆掉。
     fn cleanup_orphans(&mut self) {
+        if lock_maps(&self.maps).borrow_uu { return; }
         let Some(store) = &self.owned else {
             return;
         };
@@ -704,6 +709,22 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         fit: ScreenFit,
         name: Option<&str>,
     ) -> Result<u32, PhoneScreenException> {
+        if lock_maps(&self.maps).borrow_uu {
+            let Some((target, monitor)) = self.api.uu_super_screen() else {
+                return Err(PhoneScreenException::with_detail(PhoneScreenErrorKind::NeverOnline,
+                    "等待 UU 超级屏以独立扩展屏方式上线".to_owned()));
+            };
+            let mut maps = lock_maps(&self.maps);
+            if maps.uu_binding.is_some() {
+                return Err(PhoneScreenException::with_detail(PhoneScreenErrorKind::CreateFailed,
+                    "现有 UU 超级屏已在使用".to_owned()));
+            }
+            maps.uu_binding = Some((target, CcdSourceIdentity { adapter: monitor.adapter_id, source_id: monitor.source_id }));
+            maps.device_names.insert(uu_super::DESK_ID, monitor.device_name);
+            if maps.phone_safe_area { maps.safe_area_displays.insert(uu_super::DESK_ID); }
+            maps.fits.insert(uu_super::DESK_ID, fit);
+            return Ok(uu_super::DESK_ID);
+        }
         self.wait_for_modeset_cooldown();
         let before_monitors = self.api.active_monitors();
         if !self.api.driver_pipe_available() && !self.api.restart_virtual_display_device() {
@@ -975,6 +996,11 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
 
     /// 换比例（C# `ReshapeAsync`）。
     fn reshape(&mut self, display_id: u32, fit: ScreenFit) -> bool {
+        if display_id == uu_super::DESK_ID {
+            if bound_monitor_of(&self.api, &self.maps, display_id).is_none() { return false; }
+            lock_maps(&self.maps).fits.insert(display_id, fit);
+            return true;
+        }
         let Some(old_fit) = lock_maps(&self.maps).fits.get(&display_id).cloned() else {
             return false;
         };
@@ -1104,6 +1130,14 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
 
     /// 撤屏（C# `RetireAsync`）：等它真的下线，顺手把走丢的光标捞回来。
     fn retire(&mut self, display_id: u32) -> bool {
+        if display_id == uu_super::DESK_ID {
+            let mut maps = lock_maps(&self.maps);
+            maps.uu_binding = None;
+            maps.device_names.remove(&display_id);
+            maps.safe_area_displays.remove(&display_id);
+            maps.fits.remove(&display_id);
+            return true;
+        }
         let owner = match self.owner_of(display_id) {
             Ok(owner) => owner,
             Err(error) => {
@@ -1207,6 +1241,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
     /// Restore an external physical display from `other_displays()`. Driver connector IDs
     /// belong to a different namespace and must never select a virtual screen here.
     fn set_mode(&mut self, display_id: u32, mode: DisplayModeInfo) -> bool {
+        if lock_maps(&self.maps).borrow_uu { return false; }
         let phone_names = lock_maps(&self.maps).phone_names();
         let targets: Vec<_> = self
             .api
@@ -1295,6 +1330,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
 
     /// 确认目标分辨率和刷新率；V2 保留 Windows 实测 DPI。
     fn set_width(&mut self, display_id: u32, width: i32) -> bool {
+        if display_id == uu_super::DESK_ID { return false; }
         let fit = {
             let maps = lock_maps(&self.maps);
             let Some(fit) = maps.fits.get(&display_id).cloned() else {
@@ -1411,6 +1447,15 @@ fn bound_monitor_of<A: DisplayApi>(
     maps: &Mutex<ScreenMaps>,
     display_id: u32,
 ) -> Option<MonitorSnapshot> {
+    if display_id == uu_super::DESK_ID {
+        let (expected, device_name) = {
+            let maps = lock_maps(maps);
+            (maps.uu_binding.clone()?, maps.device_names.get(&display_id)?.clone())
+        };
+        let (target, monitor) = api.uu_super_screen()?;
+        let source = CcdSourceIdentity { adapter: monitor.adapter_id, source_id: monitor.source_id };
+        return ((target, source) == expected && device_name.eq_ignore_ascii_case(&monitor.device_name)).then_some(monitor);
+    }
     let device_name = lock_maps(maps).device_names.get(&display_id).cloned()?;
     let matches: Vec<_> = api
         .active_monitors()
@@ -1433,6 +1478,7 @@ fn resolution_matches(actual: DisplayModeInfo, target: DisplayModeInfo) -> bool 
 }
 
 fn is_online_of<A: DisplayApi>(api: &A, maps: &Mutex<ScreenMaps>, display_id: u32) -> bool {
+    if display_id == uu_super::DESK_ID { return bound_monitor_of(api, maps, display_id).is_some(); }
     let device_name = lock_maps(maps).device_names.get(&display_id).cloned();
     retirement_is_online(&api.active_monitors(), display_id, device_name.as_deref())
 }
@@ -1680,6 +1726,23 @@ fn query_display_config(
             Ok((paths, modes))
         },
     )
+}
+
+pub(crate) fn capture_display_binding(source_id: u32) -> Option<(u32, [u8; 32])> {
+    let topology = WinDisplay::new().query_ccd_snapshot_for(QDC_ALL_PATHS).ok()?;
+    capture_binding_in(&topology, source_id)
+}
+
+fn capture_binding_in(topology: &CcdSnapshot, source_id: u32) -> Option<(u32, [u8; 32])> {
+    // hAdapter in the event is not a LUID. Even a currently inactive adapter
+    // can have the same local source number, so inspect all possible CCD paths.
+    let adapter = topology.paths.first()?.source.adapter;
+    if adapter.is_zero() || topology.paths.iter().any(|p| p.source.adapter != adapter) { return None; }
+    let mut active = topology.paths.iter().filter(|p| p.flags & 1 != 0 && p.source.source_id == source_id);
+    let path = active.next()?;
+    if active.next().is_some() || !path.target_available || path.target.device_info_status != Some(0)
+        || path.target.device_path.is_empty() { return None; }
+    Some((stable_id("", adapter, source_id), topology.fingerprint()))
 }
 
 fn query_active_paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -2303,6 +2366,9 @@ impl WinDisplay {
 }
 
 impl DisplayApi for WinDisplay {
+    fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> {
+        uu_super::detect(self)
+    }
     fn primary_container(&self, monitor: &MonitorSnapshot) -> Option<String> {
         primary::ready_container(monitor)
     }
@@ -2775,6 +2841,20 @@ impl WinPhoneDisplays {
         )
     }
 
+    pub fn with_screen_source(paths: &Paths, use_uu_super_screen: bool) -> Self {
+        let service = Self::with_paths(paths);
+        lock_maps(&service.maps).borrow_uu = use_uu_super_screen;
+        service
+    }
+
+    pub fn uu_super_available(&self) -> bool {
+        if lock_maps(&self.maps).uu_binding.is_some() {
+            bound_monitor_of(&self.api, &self.maps, uu_super::DESK_ID).is_some()
+        } else {
+            self.api.uu_super_screen().is_some()
+        }
+    }
+
     pub fn with_timings(timings: Timings) -> Self {
         Self::build(WinDisplay::new(), VddClient::default(), timings, None)
     }
@@ -2825,6 +2905,21 @@ impl WinPhoneDisplays {
         bound_monitor_of(&self.api, &self.maps, display_id)
     }
 
+    /// The remote stopped sending input, but its displays remain online during grace.
+    pub fn return_interrupted_cursor(&self) {
+        self.with_ops(|screen| {
+            let monitors = screen.api.active_monitors();
+            let Some(cursor) = screen.api.cursor_position() else { return };
+            let Some((id, destination)) = interrupted_cursor_destination(cursor, &monitors) else { return };
+            let Some(owner) = screen.owners.get(&id) else { return };
+            if screen.ipc.verify_owner(id, Some(owner)).is_ok()
+                && screen.api.cursor_position() == Some(cursor)
+            {
+                screen.api.move_cursor(destination);
+            }
+        });
+    }
+
     /// 慢操作串行入口；锁中毒（上一次调用 panic）也照常继续。
     fn with_ops<T>(&self, body: impl FnOnce(&mut PhoneScreen<WinDisplay, VddClient>) -> T) -> T {
         let mut guard = match self.ops.lock() {
@@ -2836,6 +2931,14 @@ impl WinPhoneDisplays {
 }
 
 impl PhoneDisplays for WinPhoneDisplays {
+    fn borrows_existing_screen(&self) -> bool { lock_maps(&self.maps).borrow_uu }
+    fn capture_anchor(&self, frame: Rect) -> Option<snug_core::record::DisplayAnchor> {
+        primary::capture_anchor(frame)
+    }
+
+    fn anchor_offset(&self, anchor: &snug_core::record::DisplayAnchor) -> Option<[i32; 2]> {
+        primary::anchor_offset(anchor)
+    }
     fn create(&self, fit: ScreenFit) -> Result<u32, PhoneScreenException> {
         self.with_ops(|screen| screen.create(fit))
     }
@@ -2861,6 +2964,7 @@ impl PhoneDisplays for WinPhoneDisplays {
     // TODO(取消)：C# 每个等待循环都带 CancellationToken，这里没有 token，
     // 建屏/换比例/撤屏的轮询最长 8s/4s/10s 不可中断（见 docs/display-parity.md）。
     fn check_ready_display(&self, display_id: u32, observed: &[(u32, String)]) {
+        if display_id == uu_super::DESK_ID { return; }
         self.with_ops(|screen| screen.check_ready_display(display_id, observed, Instant::now()));
     }
 
@@ -2901,6 +3005,17 @@ impl PhoneDisplays for WinPhoneDisplays {
 /// 便于日志与诊断：这块服务用的管道名。
 pub fn driver_pipe_name() -> &'static str {
     crate::vdd::DEFAULT_PIPE_NAME
+}
+
+fn interrupted_cursor_destination(cursor: Point, monitors: &[MonitorSnapshot]) -> Option<(u32, Point)> {
+    let mut under = monitors.iter().filter(|monitor| monitor.bounds.contains(cursor));
+    let source = under.next()?;
+    if under.next().is_some() || source.is_primary { return None; }
+    let id = source.virtual_display_id?;
+    let mut primaries = monitors.iter().filter(|monitor| monitor.is_primary);
+    let primary = primaries.next()?;
+    if primaries.next().is_some() { return None; }
+    Some((id, primary.work_area.center()))
 }
 
 // ---------------------------------------------------------------------------
@@ -3681,6 +3796,7 @@ mod tests {
     /// 一个假的世界：显示器列表、驱动侧"哪些候选编号在线"、调用记录。
     #[derive(Default)]
     struct World {
+        external: Option<(CcdTargetIdentity, MonitorSnapshot)>,
         recovery_physical: Option<Vec<String>>,
         monitors: Vec<MonitorSnapshot>,
         snapshot_calls: usize,
@@ -3786,6 +3902,9 @@ mod tests {
     struct FakeApi(Arc<Mutex<World>>);
 
     impl DisplayApi for FakeApi {
+        fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> {
+            self.0.lock().unwrap().external.clone()
+        }
         fn recovery_topology(&self, target: u32, present: bool, _owned: &[u32]) -> Option<Vec<String>> {
             let world = self.0.lock().unwrap();
             let online = world.monitors.iter().any(|m| m.virtual_display_id == Some(target));
@@ -4217,6 +4336,61 @@ mod tests {
         let error = screen.create(ScreenFit::standard()).expect_err("驱动不在就该失败");
         assert_eq!(error.kind, PhoneScreenErrorKind::CreateFailed);
         assert!(error.detail.contains("virtualdisplaydriver"), "{}", error.detail);
+    }
+
+    #[test]
+    fn uu_super_binds_without_driver_and_releases_only_its_lease() {
+        let mut world = world_with_phone(&[]);
+        world.pipe_available = false;
+        world.restart_ok = false;
+        let (mut screen, shared) = screen(world);
+        lock_maps(&screen.maps).borrow_uu = true;
+        let fit = ScreenFit::standard();
+        assert!(screen.create(fit.clone()).is_err());
+        let rect = Rect::new(1920.0, 0.0, 1080.0, 1920.0);
+        let monitor = snapshot("UU", "GameViewer", rect, rect, false, mode(1080, 1920));
+        let target = CcdTargetIdentity { adapter: AdapterLuid::new(3, 0), target_id: 17,
+            device_path: "UU monitor instance".into(), device_info_status: Some(0),
+            virtual_display_id: None, kind: CcdTargetKind::Unknown };
+        shared.lock().unwrap().external = Some((target.clone(), monitor.clone()));
+        let id = screen.create(fit.clone()).unwrap();
+        assert!(screen.create(fit.clone()).is_err());
+        assert_eq!(bound_monitor_of(&screen.api, &screen.maps, id), Some(monitor.clone()));
+        assert!(screen.reshape(id, fit.clone()));
+        assert!(!screen.set_width(id, 720));
+        assert!(!screen.set_mode(monitor.stable_id, mode(800, 600)));
+        let mut replacement = target;
+        replacement.device_path = "different monitor on the same output".into();
+        shared.lock().unwrap().external = Some((replacement, monitor));
+        assert!(!is_online_of(&screen.api, &screen.maps, id));
+        assert!(!screen.reshape(id, fit.clone()));
+        assert!(screen.retire(id));
+        assert!(screen.create(fit).is_ok());
+        assert!(screen.retire(id));
+        assert!(!is_online_of(&screen.api, &screen.maps, id));
+        let world = shared.lock().unwrap();
+        assert!(world.external.is_some());
+        assert!(world.removed.is_empty() && world.reserve_calls.is_empty() && world.notified.is_empty());
+        assert!(world.dpi_calls.is_empty() && world.resolutions.is_empty() && world.attaches.is_empty());
+        assert_eq!(world.owner_checks, 0);
+    }
+
+    #[test]
+    fn interrupted_cursor_only_leaves_a_unique_secondary_virtual_screen() {
+        let a = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let b = Rect::new(100.0, 0.0, 100.0, 100.0);
+        let main = snapshot("PC", "PC", a, Rect::new(0.0, 0.0, 100.0, 80.0), true, mode(100, 100));
+        let mut phone = snapshot("phone", "phone", b, b, false, mode(100, 100));
+        phone.virtual_display_id = Some(2);
+        let mut monitors = vec![main, phone];
+        assert_eq!(interrupted_cursor_destination(b.center(), &monitors), Some((2, Point::new(50.0, 40.0))));
+        assert_eq!(interrupted_cursor_destination(a.center(), &monitors), None);
+        monitors.push(monitors[1].clone());
+        assert_eq!(interrupted_cursor_destination(b.center(), &monitors), None);
+        monitors.pop();
+        monitors[0].is_primary = false;
+        monitors[1].is_primary = true;
+        assert_eq!(interrupted_cursor_destination(b.center(), &monitors), None);
     }
 
     #[test]

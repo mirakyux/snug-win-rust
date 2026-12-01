@@ -36,7 +36,7 @@ jobs:
           gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | grep -Fxq true
           zip="Snug-${RELEASE_TAG}-win-x64-selfcontained.zip"
           mkdir verified
-          gh release download "$RELEASE_TAG" --dir verified --pattern snug.exe --pattern "$zip" --pattern checksums.txt
+          gh release download "$RELEASE_TAG" --dir verified --pattern snug.exe --pattern "$zip" --pattern checksums.txt --pattern snug.blocks.json
           cd verified
           actual=$(sha256sum snug.exe)
           [[ "${actual%% *}" == "${ACCEPTED_SHA256,,}" ]] || { echo 'Tested EXE does not match draft attachment' >&2; exit 1; }
@@ -54,6 +54,8 @@ jobs:
           # A self-consistent ZIP checksum alone does not bind its inner EXE to the tested file.
           python3 - "$zip" "$ACCEPTED_SHA256" <<'PY'
           import hashlib
+          import json
+          import pathlib
           import sys
           import zipfile
           with zipfile.ZipFile(sys.argv[1]) as archive:
@@ -65,5 +67,15 @@ jobs:
               actual = hashlib.sha256(archive.read(entries[0])).hexdigest()
               if actual != sys.argv[2].lower():
                   raise SystemExit("ZIP payload does not match tested EXE")
+          # Drafts created before incremental downloads have no block map.
+          block_map = pathlib.Path("snug.blocks.json")
+          if block_map.exists():
+              exe = pathlib.Path("snug.exe")
+              with exe.open("rb") as stream:
+                  chunks = list(iter(lambda: stream.read(65536), b""))
+              blocks = [hashlib.sha256(chunk).hexdigest() for chunk in chunks]
+              prefixes = [chunk[:16].hex() for chunk in chunks]
+              if json.loads(block_map.read_text()) != {"size": exe.stat().st_size, "blocks": blocks, "prefixes": prefixes}:
+                  raise SystemExit("Block map does not match tested EXE")
           PY
           gh release edit "$RELEASE_TAG" --draft=false

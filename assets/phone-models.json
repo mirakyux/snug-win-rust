@@ -1,7 +1,7 @@
 {
   "phone": [
     {"name": "Apple", "aliases": ["苹果"], "models": [
-      {"name": "iPhone Duo 内屏", "year": 2026, "screen": [1878, 2670], "points": 669},
+      {"name": "iPhone Duo 内屏", "year": 2026, "screen": [1878, 2670], "points": 669, "usesNativeAspectRatio": true},
       {"name": "iPhone Duo 外屏", "year": 2026, "screen": [1398, 2034], "points": 466},
       {"name": "iPhone 18 Pro Max", "year": 2026, "screen": [1320, 2868], "points": 440},
       {"name": "iPhone 18 Pro", "year": 2026, "screen": [1206, 2622], "points": 402},

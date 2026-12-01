@@ -8,6 +8,7 @@
       snug.exe                                 —— 可直接交付的单文件，驱动已内嵌
       Snug-v<版本>-win-x64-selfcontained.zip   —— 更新器兼容包，只有根目录 snug.exe
       checksums.txt                            —— 裸 exe 与 zip 的 SHA-256
+      snug.blocks.json                          —— 裸 exe 的长度和每 64 KiB 的 SHA-256
 
     版本号只认 exe 的版本资源（VersionInfo.FileVersion），不从 Cargo.toml 再解析一遍：
     发出去的是 exe，exe 里的那个数才是真版本。
@@ -186,6 +187,8 @@ if ((Get-FileHash -LiteralPath $distExePath -Algorithm SHA256).Hash.ToLowerInvar
 $checksumsText = "$zipHash  $assetName`n$exeHash  snug.exe`n"
 # ASCII + LF + 无 BOM：try_find_sha256 按行切、按第 65 个字符判断空白，BOM 会让首行对不上。
 [System.IO.File]::WriteAllText($checksumsPath, $checksumsText, [System.Text.Encoding]::ASCII)
+
+& (Join-Path $PSScriptRoot 'write-update-block-map.ps1') -Exe $distExePath -OutputPath (Join-Path $outPath 'snug.blocks.json')
 
 # ---------------------------------------------------------------------------
 # 交叉校验：Rust 侧 sha256_hex 必须对同一个文件给出同一串

@@ -220,6 +220,7 @@ pub struct HookEngine {
     copy_bubble: Option<Rect>,
     require_injected_flag: bool,
     logged_first_flag: bool,
+    asklink_enabled: bool,
     crossdesk_pressed: bool,
     crossdesk_replay_point: Option<Point>,
 }
@@ -238,6 +239,7 @@ impl Default for HookEngine {
             // C# 默认只接管注入事件（UU 远程模拟出来的鼠标）。
             require_injected_flag: true,
             logged_first_flag: false,
+            asklink_enabled: false,
             crossdesk_pressed: false,
             crossdesk_replay_point: None,
         }
@@ -394,6 +396,7 @@ impl HookEngine {
             return HookOutcome::pass();
         }
 
+        self.translator.hold_drag_scroll = self.asklink_enabled && injected;
         let input = TouchInput::new(kind, point.x, point.y, time);
         let response =
             self.translator
@@ -970,6 +973,17 @@ impl TouchHook {
     pub fn set_require_injected_flag(&self, require: bool) {
         self.require_injected_flag.store(require, Ordering::Release);
         self.lock_engine().set_require_injected_flag(require);
+    }
+
+    /// AskLink's touch mode sends a held press before dragging. The client
+    /// consumes its initial half-second hold before delivering the Windows press.
+    pub fn set_asklink_enabled(&self, enabled: bool) {
+        let mut engine = self.lock_engine();
+        if engine.asklink_enabled != enabled {
+            self.input_route.fetch_add(NEXT_GENERATION, Ordering::AcqRel);
+            engine.reset_gesture();
+            engine.asklink_enabled = enabled;
+        }
     }
 
     /// Select the CrossDesk input route for an experimental CrossDesk session.

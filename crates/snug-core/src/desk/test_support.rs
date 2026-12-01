@@ -323,6 +323,7 @@ type LookHook = Arc<dyn Fn(WindowKey) + Send + Sync>;
 pub struct FakeWindows {
     frames: Mutex<HashMap<WindowKey, Rect>>,
     pub withdrawn: Mutex<HashSet<WindowKey>>,
+    pub editing: Mutex<Option<WindowKey>>,
     infos: Mutex<HashMap<WindowKey, WindowInfo>>,
     asking: Mutex<Option<WindowInfo>>,
     zoom_delta_total: AtomicI32,
@@ -346,6 +347,7 @@ impl Default for FakeWindows {
         Self {
             frames: Mutex::new(HashMap::new()),
             withdrawn: Mutex::new(HashSet::new()),
+            editing: Mutex::new(None),
             infos: Mutex::new(HashMap::new()),
             asking: Mutex::new(None),
             zoom_delta_total: AtomicI32::new(0),
@@ -456,6 +458,7 @@ impl FakeWindows {
 
 impl WindowControl for FakeWindows {
     fn process_start_stamp(&self, pid: i32) -> Option<u64> { Some(pid as u64) }
+    fn focused_text_input(&self, key: WindowKey) -> bool { *self.editing.lock().unwrap() == Some(key) }
 
     fn exists(&self, window: WindowKey) -> bool {
         self.frames.lock().expect("frames").contains_key(&window)
@@ -777,6 +780,8 @@ impl Drop for Harness {
 ///
 /// 单屏的 [`FakeDisplays`] 只认一个活动屏（现有单屏测试靠它），多屏测试用这个。
 pub struct FakeMultiDisplays {
+    pub borrow_existing: AtomicBool,
+    origin: Mutex<Option<[i32; 2]>>,
     next_id: AtomicU32,
     screens: Mutex<HashMap<u32, MultiScreen>>,
     create_calls: Mutex<Vec<u32>>,
@@ -798,6 +803,8 @@ struct MultiScreen {
 impl Default for FakeMultiDisplays {
     fn default() -> Self {
         Self {
+            origin: Mutex::new(None),
+            borrow_existing: AtomicBool::new(false),
             next_id: AtomicU32::new(2001),
             screens: Mutex::new(HashMap::new()),
             create_calls: Mutex::new(Vec::new()),
@@ -813,6 +820,14 @@ impl Default for FakeMultiDisplays {
 }
 
 impl FakeMultiDisplays {
+    pub fn set_origin(&self, new: [i32; 2]) {
+        let old = self.origin.lock().unwrap().replace(new).unwrap_or([0, 0]);
+        for screen in self.screens.lock().unwrap().values_mut() {
+            screen.bounds.x += f64::from(new[0] - old[0]);
+            screen.bounds.y += f64::from(new[1] - old[1]);
+        }
+    }
+
     pub fn fail_retires(&self, times: usize) {
         self.fail_retires.store(times, Ordering::SeqCst);
     }
@@ -853,6 +868,16 @@ impl FakeMultiDisplays {
 }
 
 impl PhoneDisplays for FakeMultiDisplays {
+    fn borrows_existing_screen(&self) -> bool { self.borrow_existing.load(Ordering::SeqCst) }
+    fn capture_anchor(&self, _rect: Rect) -> Option<crate::record::DisplayAnchor> {
+        let origin = (*self.origin.lock().unwrap())?;
+        Some(crate::record::DisplayAnchor { path: "monitor-A".into(), instance: None, origin })
+    }
+
+    fn anchor_offset(&self, anchor: &crate::record::DisplayAnchor) -> Option<[i32; 2]> {
+        let origin = (*self.origin.lock().unwrap())?;
+        (anchor.path == "monitor-A").then_some([origin[0] - anchor.origin[0], origin[1] - anchor.origin[1]])
+    }
     fn create(&self, fit: ScreenFit) -> Result<u32, PhoneScreenException> {
         if self.in_create.swap(true, Ordering::SeqCst) {
             self.overlapped.store(true, Ordering::SeqCst);

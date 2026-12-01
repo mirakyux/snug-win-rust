@@ -35,7 +35,7 @@ use snug_core::PhoneCatalog;
 
 fn main() -> eframe::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.first().is_some_and(|arg| arg == "--check-remote") {
+    if arguments.first().is_some_and(|arg| matches!(arg.as_str(), "--check-remote" | "--dump-remote")) {
         std::process::exit(remote_check::run(&arguments));
     }
     let preview_settings = arguments.iter().find_map(|argument| {
@@ -167,7 +167,12 @@ fn main() -> eframe::Result<()> {
 
     crate::debug!("数据目录 {}", paths.data_dir().display());
 
-    let config = load_config(&paths);
+    let mut config = load_config(&paths);
+    if arguments.iter().any(|arg| arg == "--uu-super-screen") {
+        config.use_uu_super_screen = true;
+        config.windows_primary_screen = None;
+    }
+    let needs_snug_driver = !config.use_uu_super_screen;
     let screen = config.primary_touch_screen()
         .or_else(|| config.effective_screens().into_iter().next())
         .unwrap_or_default();
@@ -181,11 +186,12 @@ fn main() -> eframe::Result<()> {
         pixel_height
     );
 
-    let pipe_ready = snug_win::vdd::is_driver_pipe_available(snug_win::vdd::DEFAULT_PIPE_NAME);
-    crate::info!(
-        "虚拟屏驱动管道：{}",
-        if pipe_ready { "就绪" } else { "未检测到（手机屏功能需要驱动）" }
-    );
+    let pipe_ready = needs_snug_driver && snug_win::vdd::is_driver_pipe_available(snug_win::vdd::DEFAULT_PIPE_NAME);
+    if needs_snug_driver {
+        crate::info!("虚拟屏驱动管道：{}", if pipe_ready { "就绪" } else { "未检测到" });
+    } else {
+        crate::info!("屏幕来源：复用现有 UU 超级屏");
+    }
 
     let logical = fit.size(fit.base_width());
 
@@ -222,12 +228,12 @@ fn main() -> eframe::Result<()> {
             let controller = controller::Controller::start(
                 &config,
                 &paths,
-                !preview_requested || update_mode,
+                (!preview_requested || update_mode) && needs_snug_driver,
                 !preview_requested && !update_mode,
                 move || repaint_ctx.request_repaint(),
                 |line: &str| crate::info!("desk: {line}"),
             )?;
-            crate::info!("控制器已启动（手机屏 {}）", if pipe_ready { "可用" } else { "不可用" });
+            crate::info!("控制器已启动");
             let display_layout = display_layout::DisplayLayout::start(
                 controller.display_service(), cc.egui_ctx.clone(),
             )?;
@@ -241,7 +247,10 @@ fn main() -> eframe::Result<()> {
                 update_mode,
             );
             if !preview_requested && !update_mode {
-                app.prepare_driver_at_startup(&cc.egui_ctx, elevated && !start_minimized && !isolated);
+                if needs_snug_driver {
+                    app.prepare_driver_at_startup(&cc.egui_ctx, elevated && !start_minimized && !isolated);
+                }
+                app.check_for_updates_at_startup();
             }
             if update_mode {
                 app.open_update_settings();

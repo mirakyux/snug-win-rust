@@ -13,6 +13,7 @@
 //! | `screenshot` | `ScreenshotService` | `PrintWindow` / `BitBlt` |
 //! | `uu` | `UUSensor` | 覆盖窗口、UIA 控制端表、TCP peer、GameViewerServer 日志 |
 
+pub mod asklink;
 pub mod crossdesk;
 pub mod sunlogin;
 pub mod ccd_plan;

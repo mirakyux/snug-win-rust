@@ -87,6 +87,7 @@ pub struct WindowProbe {
     pub minimized: bool,
     pub maximized: bool,
     pub cloak_flags: u32,
+    pub on_other_desktop: bool,
     /// `GWL_EXSTYLE`
     pub ex_style: u32,
     /// `GWL_STYLE`
@@ -109,6 +110,7 @@ impl WindowProbe {
             minimized: false,
             maximized: false,
             cloak_flags: 0,
+            on_other_desktop: false,
             ex_style: 0,
             style: 0,
             has_owner: false,
@@ -236,7 +238,8 @@ pub fn enumerate_standard(
         // A minimized UWP frame may have only the DWM shell cloak bit set.
         let minimized_uwp = include_minimized && probe.minimized
             && probe.class == "ApplicationFrameWindow" && probe.cloak_flags == 2;
-        if !probe.visible || (probe.cloak_flags != 0 && !minimized_uwp) {
+        let other_desktop = include_minimized && probe.cloak_flags == 2 && probe.on_other_desktop;
+        if !probe.visible || (probe.cloak_flags != 0 && !minimized_uwp && !other_desktop) {
             continue;
         }
         if probe.pid == self_pid {
@@ -341,6 +344,7 @@ pub trait WindowApi: Send + Sync {
     }
     /// 单个窗口的状态；窗口已经没了（或不是窗口）返回 `None`。
     fn probe(&self, handle: u64) -> Option<WindowProbe>;
+    fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _handle: u64) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _handle: u64, _saved: SavedWindowPlacement) -> bool { false }
     fn process_meta(&self, pid: i32) -> ProcessMeta;
@@ -483,6 +487,10 @@ impl<A: WindowApi> Windows<A> {
 }
 
 impl<A: WindowApi> WindowControl for Windows<A> {
+    fn focused_text_input(&self, window: WindowKey) -> bool {
+        self.api.focused_text_input(window)
+    }
+
     fn process_start_stamp(&self, pid: i32) -> Option<u64> {
         use windows::Win32::Foundation::{CloseHandle, FILETIME};
         use windows::Win32::System::Threading::GetProcessTimes;
@@ -852,6 +860,7 @@ impl WinDesktop {
                 minimized,
                 maximized: IsZoomed(window).as_bool(),
                 cloak_flags: Self::cloak_flags(window),
+                on_other_desktop: false,
                 ex_style,
                 style: GetWindowLongPtrW(window, GWL_STYLE) as u32,
                 has_owner,
@@ -984,6 +993,32 @@ fn file_description(path: &str) -> Option<String> {
 }
 
 impl WindowApi for WinDesktop {
+    fn focused_text_input(&self, window: WindowKey) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, ES_READONLY, WS_DISABLED};
+        let root = hwnd(window.handle);
+        let mut pid = 0;
+        unsafe {
+            if GetForegroundWindow() != root { return false; }
+            let thread = GetWindowThreadProcessId(root, Some(&mut pid));
+            if thread == 0 || pid != window.pid as u32 { return false; }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(thread, &mut info).is_err() || info.hwndFocus.is_invalid()
+                || GetAncestor(info.hwndFocus, GA_ROOT) != root { return false; }
+            let mut focused_pid = 0;
+            GetWindowThreadProcessId(info.hwndFocus, Some(&mut focused_pid));
+            let class = Self::class_name(info.hwndFocus).to_ascii_lowercase();
+            let style = GetWindowLongPtrW(info.hwndFocus, GWL_STYLE) as u32;
+            if style & WS_DISABLED.0 != 0 { return false; }
+            if focused_pid == pid && (class == "edit" || class.starts_with("richedit")) {
+                return style & ES_READONLY as u32 == 0;
+            }
+            crate::uia::sample_edit_focus(window, info.hwndFocus.0 as u64)
+        }
+    }
+
     fn probes(&self) -> Vec<WindowProbe> {
         let mut handles: Vec<u64> = Vec::new();
         unsafe {
@@ -1727,6 +1762,11 @@ mod tests {
         assert!(enumerate_standard(&probes, 0, None, false, |_| ProcessMeta::default()).is_empty());
         let mut other_desktop = probes[0].clone();
         other_desktop.minimized = false;
+        assert!(enumerate_standard(std::slice::from_ref(&other_desktop), 0, None, true, |_| ProcessMeta::default()).is_empty());
+        other_desktop.on_other_desktop = true;
+        assert_eq!(enumerate_standard(std::slice::from_ref(&other_desktop), 0, None, true, |_| ProcessMeta::default()).len(), 1);
+        assert!(enumerate_standard(std::slice::from_ref(&other_desktop), 0, None, false, |_| ProcessMeta::default()).is_empty());
+        other_desktop.cloak_flags = 3;
         assert!(enumerate_standard(&[other_desktop], 0, None, true, |_| ProcessMeta::default()).is_empty());
         let (service, _) = make(vec![window]);
         assert_eq!(service.look(key).unwrap().frame, normal);

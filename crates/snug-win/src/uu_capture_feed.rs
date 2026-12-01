@@ -26,7 +26,7 @@ use windows::core::GUID;
 const SIZE: usize = 64;
 const MAX_BATCH: u32 = (8 * SIZE) as u32;
 const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
-const FILETIME_EPOCH_TICKS: u64 = 504_911_232_000_000_000;
+pub(super) const FILETIME_EPOCH_TICKS: u64 = 504_911_232_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 
 #[derive(Deserialize)]
@@ -156,9 +156,9 @@ impl CaptureFeed {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ServerGeneration {
-    pid: u32,
-    created: u64,
+pub(super) struct ServerGeneration {
+    pub(super) pid: u32,
+    pub(super) created: u64,
 }
 
 #[derive(Debug)]
@@ -228,8 +228,16 @@ impl Frame {
     }
 }
 
-fn server_generation(pid: i32) -> Option<ServerGeneration> {
-    let path = super::process_image_path(pid)?;
+pub(super) fn server_generation(pid: i32) -> Option<ServerGeneration> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()? };
+    let _owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let mut image = vec![0u16; 32768];
+    let mut length = image.len() as u32;
+    unsafe {
+        windows::Win32::System::Threading::QueryFullProcessImageNameW(handle,
+            windows::Win32::System::Threading::PROCESS_NAME_WIN32, windows::core::PWSTR(image.as_mut_ptr()), &mut length).ok()?;
+    }
+    let path = String::from_utf16_lossy(&image[..length as usize]);
     if !path
         .rsplit(['\\', '/'])
         .next()?
@@ -237,8 +245,6 @@ fn server_generation(pid: i32) -> Option<ServerGeneration> {
     {
         return None;
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()? };
-    let _owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -256,7 +262,7 @@ fn server_generation(pid: i32) -> Option<ServerGeneration> {
     })
 }
 
-fn utc_ticks() -> Option<u64> {
+pub(super) fn utc_ticks() -> Option<u64> {
     let ticks = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()?

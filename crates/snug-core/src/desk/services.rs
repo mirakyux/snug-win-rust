@@ -29,6 +29,20 @@ pub struct SavedWindowPlacement {
     pub flags: u32,
 }
 
+impl SavedWindowPlacement {
+    pub(crate) fn offset_by(mut self, [dx, dy]: [i32; 2]) -> Option<Self> {
+        for (value, delta) in self.normal.iter_mut().zip([dx, dy, dx, dy]) {
+            *value = value.checked_add(delta)?;
+        }
+        for point in [&mut self.minimized_at, &mut self.maximized_at] {
+            if *point != [-1, -1] {
+                *point = [point[0].checked_add(dx)?, point[1].checked_add(dy)?];
+            }
+        }
+        Some(self)
+    }
+}
+
 /// 窗口当前的位置与状态（对应 C# `WindowLook`）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowLook {
@@ -124,6 +138,10 @@ impl std::error::Error for PhoneScreenException {}
 
 /// 虚拟手机屏（对应 C# `IPhoneDisplays`）。
 pub trait PhoneDisplays: Send + Sync {
+    /// An existing external display may host Snug without a desktop topology change.
+    fn borrows_existing_screen(&self) -> bool { false }
+    fn capture_anchor(&self, _rect: Rect) -> Option<crate::record::DisplayAnchor> { None }
+    fn anchor_offset(&self, _anchor: &crate::record::DisplayAnchor) -> Option<[i32; 2]> { None }
     /// 建一块手机屏，返回显示器编号。
     fn create(&self, fit: ScreenFit) -> Result<u32, PhoneScreenException>;
 
@@ -168,6 +186,7 @@ pub trait WindowControl: Send + Sync {
     fn exists(&self, window: WindowKey) -> bool;
     /// OS process creation time distinguishes recycled PIDs across recovery.
     fn process_start_stamp(&self, pid: i32) -> Option<u64>;
+    fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _window: WindowKey) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _window: WindowKey, _saved: SavedWindowPlacement) -> bool { false }
     fn is_shown(&self, window: WindowKey) -> bool;
