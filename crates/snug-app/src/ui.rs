@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use snug_core::desk::PhoneScreenPhase;
+use snug_core::desk::{DeskState, PhoneScreenErrorKind, PhoneScreenPhase};
 use snug_core::{AppConfig, Paths, PhoneScreenMode};
-use snug_win::display_diagnostics::{SavedReport, capture_display_diagnostics};
+use snug_win::display_diagnostics::{CaptureTrigger, SavedReport, capture_display_diagnostics};
 
 use crate::computer_library::{ComputerAction, ComputerLibrary};
 use crate::controller::{Controller, TouchEvent};
@@ -136,6 +136,57 @@ struct AutostartProbe {
 struct AutostartJob {
     changing: bool,
     receiver: std::sync::mpsc::Receiver<AutostartProbe>,
+}
+
+struct DisplayDiagnosticsJob {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    result: std::sync::mpsc::Receiver<std::io::Result<SavedReport>>,
+}
+
+fn automatic_capture_trigger(
+    state: &DeskState,
+    already_captured: &mut bool,
+) -> Option<CaptureTrigger> {
+    match state.screen_phase {
+        PhoneScreenPhase::Off | PhoneScreenPhase::Ready => *already_captured = false,
+        PhoneScreenPhase::Failed if !*already_captured => {
+            let trigger = match state.screen_failure? {
+                PhoneScreenErrorKind::CreateFailed => CaptureTrigger::BuildFailed,
+                PhoneScreenErrorKind::NeverOnline => CaptureTrigger::NeverOnline,
+            };
+            *already_captured = true;
+            return Some(trigger);
+        }
+        _ => {}
+    }
+    None
+}
+
+#[test]
+fn automatic_capture_records_one_report_until_the_screen_is_off_or_ready() {
+    let mut captured = false;
+    let mut state = DeskState::default().with_screen_phase(PhoneScreenPhase::Failed);
+    state.screen_failure = Some(PhoneScreenErrorKind::NeverOnline);
+    assert_eq!(
+        automatic_capture_trigger(&state, &mut captured),
+        Some(CaptureTrigger::NeverOnline)
+    );
+    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+
+    state = state.with_screen_phase(PhoneScreenPhase::Preparing);
+    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+    state = state.with_screen_phase(PhoneScreenPhase::Failed);
+    state.screen_failure = Some(PhoneScreenErrorKind::CreateFailed);
+    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+
+    for phase in [PhoneScreenPhase::Off, PhoneScreenPhase::Ready] {
+        let recovered = DeskState::default().with_screen_phase(phase);
+        assert_eq!(automatic_capture_trigger(&recovered, &mut captured), None);
+        assert_eq!(
+            automatic_capture_trigger(&state, &mut captured),
+            Some(CaptureTrigger::BuildFailed)
+        );
+    }
 }
 
 struct DriverProbe {
@@ -347,7 +398,8 @@ pub struct PhoneHomeApp {
     driver_health_checked: Option<std::time::Instant>,
     driver_retry: Option<std::sync::mpsc::Receiver<Result<snug_win::VddProtocol, String>>>,
     driver_connection_result: Option<String>,
-    display_diagnostics: Option<std::sync::mpsc::Receiver<std::io::Result<SavedReport>>>,
+    display_diagnostics: Option<DisplayDiagnosticsJob>,
+    captured_display_failure: bool,
     autostart: Option<bool>,
     autostart_checked: Option<std::time::Instant>,
     autostart_job: Option<AutostartJob>,
@@ -550,6 +602,7 @@ impl PhoneHomeApp {
             driver_retry: None,
             driver_connection_result: None,
             display_diagnostics: None,
+            captured_display_failure: false,
             autostart: None,
             autostart_checked: None,
             autostart_job: None,
@@ -1566,30 +1619,39 @@ impl PhoneHomeApp {
         }
     }
 
-    fn start_display_diagnostics(&mut self, ctx: &egui::Context) {
+    fn start_display_diagnostics(&mut self, ctx: &egui::Context, trigger: CaptureTrigger) {
         if self.display_diagnostics.is_some() {
             return;
         }
+        let automatic = !matches!(trigger, CaptureTrigger::Manual);
         let log_directory = self.paths.log_directory();
+        let (stop, stop_request) = std::sync::mpsc::channel();
         let status = match start_settings_probe(ctx, "snug-display-diagnostics", move || {
-            capture_display_diagnostics(&log_directory)
+            capture_display_diagnostics(&log_directory, stop_request, trigger)
         }) {
-            Ok(receiver) => {
-                self.display_diagnostics = Some(receiver);
-                DisplayDiagnosticsStatus::Capturing
+            Ok(result) => {
+                self.display_diagnostics = Some(DisplayDiagnosticsJob { stop: Some(stop), result });
+                DisplayDiagnosticsStatus::Capturing { automatic }
             }
             Err(error) => DisplayDiagnosticsStatus::Failed(error.to_string()),
         };
         self.settings.set_display_diagnostics_status(status);
     }
 
+    fn stop_display_diagnostics(&mut self) {
+        if let Some(stop) = self.display_diagnostics.as_mut().and_then(|job| job.stop.take()) {
+            let _ = stop.send(());
+            self.settings.set_display_diagnostics_status(DisplayDiagnosticsStatus::Saving);
+        }
+    }
+
     fn poll_display_diagnostics(&mut self) {
         use std::sync::mpsc::TryRecvError;
 
-        let Some(receiver) = &self.display_diagnostics else {
+        let Some(job) = &self.display_diagnostics else {
             return;
         };
-        let status = match receiver.try_recv() {
+        let status = match job.result.try_recv() {
             Ok(Ok(SavedReport { file_name, partial })) => {
                 DisplayDiagnosticsStatus::Saved { file_name, partial }
             }
@@ -1626,7 +1688,10 @@ impl PhoneHomeApp {
                     crate::warn!("打开日志目录失败：{err}");
                 }
             }
-            SettingsAction::StartDisplayDiagnostics => self.start_display_diagnostics(ctx),
+            SettingsAction::StartDisplayDiagnostics => {
+                self.start_display_diagnostics(ctx, CaptureTrigger::Manual);
+            }
+            SettingsAction::StopDisplayDiagnostics => self.stop_display_diagnostics(),
             SettingsAction::RetryPhoneScreen => {
                 self.controller.retry_exhausted_screen(self.active_screen.as_deref());
             }
@@ -1889,6 +1954,9 @@ impl eframe::App for PhoneHomeApp {
         }
         self.poll_driver_retry();
         self.poll_display_diagnostics();
+        if let Some(trigger) = automatic_capture_trigger(&state, &mut self.captured_display_failure) {
+            self.start_display_diagnostics(ctx, trigger);
+        }
         let settings_open = self.settings.is_open() || self.desktop_settings.is_open();
         self.poll_autostart(ctx, settings_open);
         if settings_open {

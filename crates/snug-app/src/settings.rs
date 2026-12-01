@@ -132,6 +132,7 @@ pub enum SettingsAction {
     /// 打开日志目录（C# `OnOpenLogDir`，资源管理器）。
     OpenLogDirectory,
     StartDisplayDiagnostics,
+    StopDisplayDiagnostics,
     RetryPhoneScreen,
     OpenWindowsDisplaySettings,
     /// 安装 / 修复虚拟显示器驱动（C# `OnInstallDriver`）。
@@ -158,7 +159,8 @@ pub enum SettingsAction {
 pub(crate) enum DisplayDiagnosticsStatus {
     #[default]
     Idle,
-    Capturing,
+    Capturing { automatic: bool },
+    Saving,
     Saved { file_name: String, partial: bool },
     Failed(String),
 }
@@ -1620,26 +1622,37 @@ impl SettingsWindow {
             if ui.button("打开日志目录").clicked() {
                 self.actions.push(SettingsAction::OpenLogDirectory);
             }
+            let (label, action) = match self.display_diagnostics_status {
+                DisplayDiagnosticsStatus::Capturing { .. } => {
+                    ("停止并保存", Some(SettingsAction::StopDisplayDiagnostics))
+                }
+                DisplayDiagnosticsStatus::Saving => ("停止并保存", None),
+                _ => ("采集显示诊断", Some(SettingsAction::StartDisplayDiagnostics)),
+            };
             if ui
-                .add_enabled(
-                    self.display_diagnostics_status != DisplayDiagnosticsStatus::Capturing,
-                    egui::Button::new("采集显示诊断"),
-                )
+                .add_enabled(action.is_some(), egui::Button::new(label))
                 .clicked()
+                && let Some(action) = action
             {
-                self.actions.push(SettingsAction::StartDisplayDiagnostics);
+                self.actions.push(action);
             }
         });
         let message = match &self.display_diagnostics_status {
             DisplayDiagnosticsStatus::Idle => {
                 let seconds = snug_win::display_diagnostics::CAPTURE_DURATION.as_secs();
                 egui::RichText::new(format!(
-                    "点击后请复现问题。采集持续 {seconds} 秒，报告保存在本机日志目录。"
+                    "最多采集 {seconds} 秒，可提前停止并保存。建屏失败时会自动采集。"
                 ))
                 .weak()
             }
-            DisplayDiagnosticsStatus::Capturing => {
-                egui::RichText::new("正在采集显示诊断。请现在复现问题。")
+            DisplayDiagnosticsStatus::Capturing { automatic: false } => {
+                egui::RichText::new("正在采集显示诊断。复现后可点「停止并保存」。")
+            }
+            DisplayDiagnosticsStatus::Capturing { automatic: true } => {
+                egui::RichText::new("建屏失败，正在自动采集诊断。可提前停止并保存。")
+            }
+            DisplayDiagnosticsStatus::Saving => {
+                egui::RichText::new("正在保存显示诊断…")
             }
             DisplayDiagnosticsStatus::Saved { file_name, partial } => {
                 let summary = if *partial {
@@ -1788,7 +1801,7 @@ impl SettingsWindow {
 mod tests {
 
     #[test]
-    fn display_diagnostics_button_starts_capture_only_when_idle_or_finished() {
+    fn display_diagnostics_button_starts_capture_and_can_stop_it_before_saving() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
         let mut window = SettingsWindow::new();
@@ -1796,24 +1809,44 @@ mod tests {
         window.open();
         let mut cfg = standard().sanitize();
 
-        for (status, message, actions) in [
+        for (status, message, label, actions) in [
             (
                 DisplayDiagnosticsStatus::Idle,
-                "采集持续 120 秒",
+                "最多采集 120 秒",
+                "采集显示诊断",
                 vec![SettingsAction::StartDisplayDiagnostics],
             ),
-            (DisplayDiagnosticsStatus::Capturing, "正在采集显示诊断", vec![]),
+            (
+                DisplayDiagnosticsStatus::Capturing { automatic: false },
+                "正在采集显示诊断",
+                "停止并保存",
+                vec![SettingsAction::StopDisplayDiagnostics],
+            ),
+            (
+                DisplayDiagnosticsStatus::Capturing { automatic: true },
+                "建屏失败，正在自动采集诊断",
+                "停止并保存",
+                vec![SettingsAction::StopDisplayDiagnostics],
+            ),
+            (
+                DisplayDiagnosticsStatus::Saving,
+                "正在保存显示诊断",
+                "停止并保存",
+                vec![],
+            ),
             (
                 DisplayDiagnosticsStatus::Saved {
                     file_name: "display-diagnostics.json".into(),
                     partial: true,
                 },
                 "部分数据未能采集",
+                "采集显示诊断",
                 vec![SettingsAction::StartDisplayDiagnostics],
             ),
             (
                 DisplayDiagnosticsStatus::Failed("无法写入日志目录".into()),
                 "无法写入日志目录",
+                "采集显示诊断",
                 vec![SettingsAction::StartDisplayDiagnostics],
             ),
         ] {
@@ -1823,7 +1856,7 @@ mod tests {
             let output = settle_settings(&ctx, &mut window, &mut cfg);
             assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                 egui::Shape::Text(text) if text.galley.text().contains(message))));
-            click_settings_label(&ctx, &output, "采集显示诊断", &mut window, &mut cfg);
+            click_settings_label(&ctx, &output, label, &mut window, &mut cfg);
             assert_eq!(window.take_actions(), actions);
         }
     }
