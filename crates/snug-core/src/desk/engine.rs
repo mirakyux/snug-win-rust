@@ -826,19 +826,8 @@ impl Desk {
     /// 对应 C# `SettleDisplays`：撤屏后系统还没下线 / 要持久化其它屏模式时善后。
     pub fn settle_displays(&self) {
         self.inner.slot.run(|core: &mut DeskCore| {
-            let was_retiring = core.retiring.is_some();
             core.settle_displays();
-            let retry_waiting = core
-                .shared
-                .pending_retry
-                .lock()
-                .expect("retry")
-                .as_ref()
-                .is_some_and(|retry| !retry.finished.load(Ordering::SeqCst));
-            if (core.state().screen_phase == PhoneScreenPhase::Off
-                || (was_retiring && !retry_waiting))
-                && core.retiring.is_none()
-            {
+            if core.retiring.is_none() {
                 core.reconcile();
             }
         });
@@ -932,10 +921,9 @@ impl Desk {
 
     /// 对应 C# `SetFit`：换手机屏比例（按需重建宽度）。
     pub fn set_fit(&self, fit: ScreenFit) {
-        let retry_failed = self.state().notice == Some(DeskNotice::ReshapeFailed);
         {
             let mut current = self.inner.shared.fit.lock().expect("desk fit");
-            if *current == fit && !retry_failed {
+            if *current == fit {
                 return;
             }
             *current = fit;
@@ -1392,15 +1380,22 @@ impl DeskCore {
     /// 对应 C# `ReconcileAsync`：要不要有手机屏。
     fn reconcile(&mut self) {
         let on = self.wanted() && !self.state().dismissed;
-        if on && self.display.is_none() {
-            self.add_screen();
-        } else if !on && self.state().screen_phase != PhoneScreenPhase::Off {
+        if on {
+            // 善后和定时器都能触发核对。等已安排的重试到期，耗尽后等用户操作。
+            if self.display.is_none()
+                && self.failures <= RETRY_DELAYS.len()
+                && self.shared.pending_retry.lock().expect("retry").is_none()
+            {
+                self.add_screen();
+            }
+        } else if self.state().screen_phase != PhoneScreenPhase::Off {
             self.remove_screen();
         }
     }
 
     fn reenter_dismissed_screen(&mut self) {
         if self.wanted() && self.state().dismissed {
+            self.cancel_retry();
             self.set_state(self.state().with_dismissed(false).with_notice(None));
             self.log("重新进入手机屏：恢复建屏");
             self.reconcile();
@@ -1578,13 +1573,18 @@ impl DeskCore {
     /// 对应 C# `ScheduleRetry`。
     fn schedule_retry(&mut self) {
         self.cancel_retry_keeping_failures();
-        if self.failures >= RETRY_DELAYS.len() {
-            self.error(format!("加手机屏连续失败 {} 次，这次远程不再重试", self.failures + 1));
-            return;
-        }
-        let delay = RETRY_DELAYS[self.failures];
         self.failures += 1;
-        self.log(format!("{} 秒后重试加手机屏（第 {} 次重试）", delay as i64, self.failures));
+        let Some(&delay) = RETRY_DELAYS.get(self.failures - 1) else {
+            self.error(format!(
+                "加手机屏连续失败 {} 次，停止自动重试",
+                self.failures
+            ));
+            return;
+        };
+        self.log(format!(
+            "{} 秒后重试加手机屏（第 {} 次重试）",
+            delay as i64, self.failures
+        ));
 
         let token = CancelToken::new();
         let finished = Arc::new(AtomicBool::new(false));
@@ -1598,7 +1598,12 @@ impl DeskCore {
             .spawn(move || {
                 timeline.sleep(delay, &token);
                 if !token.is_cancelled() {
-                    lane.run(|core: &mut DeskCore| core.reconcile());
+                    lane.run(move |core: &mut DeskCore| {
+                        if !token.is_cancelled() {
+                            core.cancel_retry_keeping_failures();
+                            core.reconcile();
+                        }
+                    });
                 }
                 finished.store(true, Ordering::SeqCst);
             })
@@ -3762,6 +3767,35 @@ mod tests {
     }
 
     #[test]
+    fn late_cleanup_does_not_restart_exhausted_creation_retries() {
+        let harness = Harness::new();
+        harness.displays.fail_creates(3);
+        harness.displays.fail_after_online();
+
+        harness.desk.set_wanted(true);
+        harness.desk.idle();
+        assert_eq!(harness.displays.create_calls(), 4);
+        assert!(harness.desk.retiring());
+
+        harness.displays.bring_offline();
+        harness.desk.settle_displays();
+        harness.desk.displays_changed();
+        harness.desk.settle_displays();
+        harness.desk.idle();
+
+        assert!(!harness.desk.retiring());
+        assert_eq!(harness.displays.retire_calls(), 1);
+        assert_eq!(harness.displays.create_calls(), 4);
+        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
+        assert!(harness.desk.pending_retry_is_none());
+
+        harness.desk.retry_failed_screen();
+        harness.desk.idle();
+        assert_eq!(harness.displays.create_calls(), 5);
+        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+    }
+
+    #[test]
     fn create_failure_retries_and_then_recovers() {
         let harness = Harness::new();
         harness.displays.fail_creates(1);
@@ -3881,8 +3915,6 @@ mod tests {
         assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
         assert!(harness.desk.retiring());
         assert_eq!(harness.displays.create_calls(), 1);
-        harness.desk.inner.slot.run(|core| core.cancel_retry());
-        harness.desk.idle();
 
         harness.desk.settle_displays();
         harness.desk.idle();
@@ -3893,6 +3925,7 @@ mod tests {
         );
 
         harness.displays.bring_offline();
+        harness.desk.displays_changed();
         harness.desk.settle_displays();
         harness.desk.idle();
         assert!(!harness.desk.retiring());
@@ -5349,6 +5382,18 @@ mod tests {
         assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Failed);
         assert!(harness.desk.state().display_id.is_none());
         assert_eq!(harness.displays.create_calls(), 4);
+
+        harness.desk.update_wish(
+            harness.desk.screen_name(),
+            requested.clone(),
+            harness.desk.behavior(),
+        );
+        harness.desk.idle();
+        assert_eq!(
+            harness.displays.create_calls(),
+            4,
+            "reapplying the wish must not retry"
+        );
 
         harness.desk.retry_resolution();
         harness.desk.idle();
