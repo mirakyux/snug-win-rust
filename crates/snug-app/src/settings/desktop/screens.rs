@@ -125,6 +125,7 @@ impl SettingsWindow {
         ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
             .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
         self.show_windows_display_scale(ui);
+        self.windows_primary_controls(ui, cfg);
     }
 
     fn desktop_edit_screen(

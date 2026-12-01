@@ -17,6 +17,7 @@ mod computer_library;
 mod logging;
 mod mobile_library;
 mod privileged;
+mod primary_session;
 mod projection;
 mod remote_check;
 mod settings;
@@ -222,6 +223,7 @@ fn main() -> eframe::Result<()> {
                 &config,
                 &paths,
                 !preview_requested || update_mode,
+                !preview_requested && !update_mode,
                 move || repaint_ctx.request_repaint(),
                 |line: &str| crate::info!("desk: {line}"),
             )?;

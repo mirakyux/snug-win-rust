@@ -14,6 +14,7 @@ path = "src/main.rs"
 bundled-driver = []
 
 [dependencies]
+serde.workspace = true
 eframe = { version = "0.32.3", default-features = false, features = ["accesskit", "glow", "wayland", "web_screen_reader", "x11"] }
 snug-core = { path = "../snug-core" }
 snug-win = { path = "../snug-win" }

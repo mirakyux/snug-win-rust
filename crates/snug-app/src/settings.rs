@@ -181,6 +181,7 @@ pub struct StatusInfo {
     pub screen_failure: Option<PhoneScreenErrorKind>,
     pub screen_retry_exhausted: bool,
     pub failed_resolution_screen: Option<String>,
+    pub windows_primary_status: Option<String>,
     /// 当前进程是否管理员。
     pub elevated: bool,
     pub protected_login_copy: bool,
@@ -211,6 +212,7 @@ impl Default for StatusInfo {
             screen_failure: None,
             screen_retry_exhausted: false,
             failed_resolution_screen: None,
+            windows_primary_status: None,
             elevated: false,
             protected_login_copy: false,
             phone_screen_ready: false,
@@ -318,6 +320,7 @@ pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
         || before.simultaneous_screens != after.simultaneous_screens
         || before.phone_safe_area != after.phone_safe_area
         || before.keep_windows_between_sessions != after.keep_windows_between_sessions
+        || before.windows_primary_screen != after.windows_primary_screen
         || before.sunlogin_enabled != after.sunlogin_enabled
         || before.uu_background_wait != after.uu_background_wait
     {
@@ -1150,6 +1153,7 @@ impl SettingsWindow {
         ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
             .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
         self.show_windows_display_scale(ui);
+        self.windows_primary_controls(ui, cfg);
 
         let screens = cfg.effective_screens();
         if screens.is_empty() {
@@ -1241,6 +1245,44 @@ impl SettingsWindow {
             }
         });
         ui.label("在 Windows 中选中 Snug 虚拟屏。调大缩放可放大这块屏上的应用文字。");
+    }
+
+    fn windows_primary_controls(&self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let screens = cfg.effective_screens();
+        let enabled = screens.iter().enumerate().filter(|(_, s)| s.enabled);
+        let mut selected = cfg.windows_primary_screen.clone();
+        let option_label = |index: usize, s: &ScreenConfig| format!("{} · {}", index + 1, s.name);
+        let label = enabled.clone()
+            .find(|(_, s)| selected.as_deref() == Some(&s.id))
+            .map_or_else(|| "不指定".to_owned(), |(i, s)| option_label(i, s));
+        ui.label("Windows 系统主屏");
+        let mode_off = cfg.phone_screen_mode() == PhoneScreenMode::Off;
+        let has_screen = enabled.clone().next().is_some();
+        let help = if mode_off {
+            "先选择「连接时显示」或「始终显示」，再指定系统主屏。"
+        } else if !has_screen {
+            "请先启用一块屏幕。"
+        } else {
+            "指定的屏幕将常驻。任务栏、系统提示和新窗口可能出现在远端屏幕上。"
+        };
+        ui.weak(help);
+        ui.add_enabled_ui(!mode_off && has_screen, |ui| {
+            ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(44.0);
+            egui::ComboBox::from_id_salt("windows-primary-screen")
+                .selected_text(label)
+                .width(ui.available_width().min(320.0))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "不指定");
+                    for (index, screen) in enabled {
+                        ui.selectable_value(&mut selected, Some(screen.id.clone()), option_label(index, screen));
+                    }
+                });
+        });
+        cfg.windows_primary_screen = selected;
+        if let Some(message) = &self.status.windows_primary_status {
+            ui.add(egui::Label::new(message).wrap());
+        }
     }
 
     fn page_screen_detail(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, id: &str) {
@@ -2082,6 +2124,53 @@ mod tests {
             cfg, before,
             "navigation alone must not rewrite configuration"
         );
+    }
+
+    #[test]
+    fn windows_primary_selector_applies_and_clears_the_requested_screen() {
+        for desktop in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, desktop);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut window = SettingsWindow::new();
+            window.open();
+            let mut cfg = standard().sanitize();
+            let before = cfg.clone();
+            let screen = cfg.effective_screens().remove(0);
+            let option = format!("1 · {}", screen.name);
+            window.status.windows_primary_status = Some("当前驱动无法确认目标屏幕".into());
+            let width = if desktop { 760.0 } else { 320.0 };
+            let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1800.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+            });
+            for (text, expected) in [
+                ("不指定", None), (option.as_str(), Some(screen.id.as_str())),
+                (option.as_str(), Some(screen.id.as_str())), ("不指定", None),
+            ] {
+                let _ = frame(&mut cfg, Vec::new());
+                let output = frame(&mut cfg, Vec::new());
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.text() == "当前驱动无法确认目标屏幕")));
+                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == text => Some(drawn_bounds(&shape.shape).center()),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {text} at {width} points"));
+                for pressed in [true, false] {
+                    let _ = frame(&mut cfg, vec![egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE }]);
+                }
+                assert_eq!(cfg.windows_primary_screen.as_deref(), expected);
+                if expected.is_some() {
+                    assert_eq!(classify_change(&before, &cfg), ChangeImpact::Screens);
+                }
+            }
+            assert_eq!(cfg, before);
+        }
     }
 
     #[test]

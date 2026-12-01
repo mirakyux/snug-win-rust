@@ -327,6 +327,26 @@ impl DeskSet {
         self.lane.run(|hub: &mut DeskHub| hub.settle_retired());
     }
 
+    /// Run the coordinate change on the same lane as window placement. Records
+    /// saved in the old coordinate space must be returned before moving its origin.
+    pub fn change_desktop_origin(
+        &self,
+        change: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.discover_restore_files();
+        let books = self.books.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        self.lane.run(move |hub| {
+            let result = if hub.settle_window_origins(&books) {
+                change()
+            } else {
+                Err("仍有窗口位置需要归还，已保留当前桌面原点".into())
+            };
+            let _ = send.send(result);
+        });
+        receive.recv().map_err(|_| "窗口工作线程已退出".to_owned())?
+    }
+
     pub fn verify_placement(&self) {
         for desk in self.desks.values() {
             desk.verify_placement();
@@ -447,6 +467,13 @@ impl DeskSet {
     pub fn finish_retained_screen_session(&self, keep_windows: bool) {
         for desk in self.desks.values() {
             desk.finish_retained_screen_session(keep_windows);
+        }
+    }
+
+    pub fn finish_pinned_session(&self, pin: &str) {
+        let pin = DeskHub::key(pin);
+        for (id, desk) in &self.desks {
+            desk.finish_retained_screen_session(*id == pin);
         }
     }
 
@@ -1538,6 +1565,28 @@ mod tests {
     }
 
     #[test]
+    fn ending_a_pin_only_session_returns_windows_on_the_other_retained_screen() {
+        let mut harness = ready_two_screens();
+        let original = Rect::new(10.0, 20.0, 450.0, 400.0);
+        let pinned = WindowKey::new(45, 0x105);
+        let other = WindowKey::new(46, 0x106);
+        for (screen, key) in [("a", pinned), ("b", other)] {
+            harness.windows.insert(key, original);
+            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness.set.idle();
+            assert_ne!(harness.windows.frame_of(key), Some(original));
+        }
+        let pinned_frame = harness.windows.frame_of(pinned);
+        harness.set.set_remote(false);
+        harness.set.finish_pinned_session("A");
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(pinned), pinned_frame);
+        assert_eq!(harness.windows.frame_of(other), Some(original));
+        assert!(harness.set.state_of("a").unwrap().placed.is_some());
+        assert!(harness.set.state_of("b").unwrap().placed.is_none());
+    }
+
+    #[test]
     fn state_is_isolated_between_screens() {
         let harness = ready_two_screens();
         let b_before = harness.set.state_of("b").unwrap();
@@ -1946,6 +1995,66 @@ mod tests {
 
         assert_eq!(harness.windows.frame_of(key), Some(original), "先还回原位");
         assert!(harness.set.state_of("a").unwrap().placed.is_none());
+    }
+
+    #[test]
+    fn desktop_origin_changes_only_after_live_and_orphaned_window_returns() {
+        let mut harness = DeskSetHarness::new();
+        let original = Rect::new(25.0, 35.0, 550.0, 425.0);
+        let away = Rect::new(2450.0, 100.0, 550.0, 425.0);
+        let orphan = WindowKey::new(71, 0x701);
+        harness.windows.insert(orphan, away);
+        std::fs::create_dir_all(harness.paths.data_dir()).unwrap();
+        std::fs::write(harness.paths.borrowed_file_for_screen("removed"), serde_json::to_vec(&serde_json::json!([
+            {"window": orphan, "process_start": 71, "original": original, "was_minimized": false},
+        ])).unwrap()).unwrap();
+        harness.set.set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
+        harness.set.idle();
+        let borrowed = WindowKey::new(72, 0x702);
+        let placed = WindowKey::new(73, 0x703);
+        for (screen, key) in [("desk", borrowed), ("phone", placed)] {
+            harness.windows.insert(key, original);
+            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness.set.idle();
+            assert_ne!(harness.windows.frame_of(key), Some(original));
+        }
+        let windows = harness.windows.clone();
+        harness.set.change_desktop_origin(move || {
+            for key in [orphan, borrowed, placed] {
+                assert_eq!(windows.frame_of(key), Some(original));
+            }
+            Ok(())
+        }).unwrap();
+        assert!(harness.set.state_of("desk").unwrap().borrowed.is_empty());
+        assert!(harness.set.state_of("phone").unwrap().placed.is_none());
+    }
+
+    #[test]
+    fn desktop_origin_is_unchanged_on_failed_return_or_unreadable_journal() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_wishes(vec![harness.computer_wish("desk")]);
+        harness.set.idle();
+        let key = WindowKey::new(74, 0x704);
+        harness.windows.insert(key, Rect::new(20.0, 40.0, 450.0, 425.0));
+        harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+        harness.set.idle();
+        harness.windows.misplace_moves(1);
+        let forbidden = || panic!("changed the desktop with an unsettled window record");
+        assert!(harness.set.change_desktop_origin(forbidden).is_err());
+        assert!(harness.set.state_of("desk").unwrap().borrowed.contains(&key));
+        harness.set.change_desktop_origin(|| Ok(())).unwrap();
+        let ledger = harness.paths.borrowed_file_for_screen("desk");
+        std::fs::write(&ledger, b"invalid").unwrap();
+        assert!(harness.set.change_desktop_origin(forbidden).is_err());
+        assert_eq!(std::fs::read(ledger).unwrap(), b"invalid");
+        std::fs::remove_file(harness.paths.borrowed_file_for_screen("desk")).unwrap();
+        let placed = harness.paths.record_file_for_screen(Some("desk"));
+        std::fs::write(&placed, b"invalid").unwrap();
+        assert!(harness.set.change_desktop_origin(forbidden).is_err());
+        assert_eq!(std::fs::read(&placed).unwrap(), b"invalid");
+        std::fs::remove_file(placed).unwrap();
+        std::fs::create_dir(harness.paths.left_behind_file()).unwrap();
+        assert!(harness.set.change_desktop_origin(forbidden).is_err());
     }
 
     #[test]

@@ -2996,6 +2996,7 @@ name = "snug-app"
 version = "1.4.2"
 dependencies = [
  "eframe",
+ "serde",
  "snug-core",
  "snug-win",
  "tray-icon",

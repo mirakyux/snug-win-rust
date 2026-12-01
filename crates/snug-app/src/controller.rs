@@ -276,6 +276,8 @@ pub struct Controller {
     config: Arc<std::sync::Mutex<AppConfig>>,
     /// 屏配置或当前选择发生变化，唤醒下一次控制循环重新计算愿望。
     screen_policy_changed: Arc<AtomicBool>,
+    // Process close requests only after the worker has restored a pinned desktop.
+    dismissals: Arc<std::sync::Mutex<PendingDismissals>>,
     /// 安装或授权任务结束后，控制线程才清理残留屏并应用配置。
     driver_startup_pending: Arc<AtomicBool>,
     /// 界面当前显示哪块屏（`None` = 主触控屏）。
@@ -293,6 +295,8 @@ pub struct Controller {
     sunlogin: Arc<std::sync::Mutex<crate::sunlogin_session::SunloginSession>>,
     reconnect: Arc<std::sync::Mutex<ReconnectControl>>,
     crossdesk_new_screen: Arc<AtomicBool>,
+    windows_primary_status: Arc<std::sync::Mutex<Option<String>>>,
+    retain_primary_on_exit: Arc<AtomicBool>,
     /// 上一次真的装到钩子上的区域；`set_region` 会起线程，不能每帧重复装。
     touch_region: Arc<std::sync::Mutex<Vec<(u32, TouchRegion)>>>,
     /// 钩子抛出的事件队列（关闭窗口 / 选区结束 / 选区取消）。
@@ -313,6 +317,7 @@ impl Controller {
         config: &AppConfig,
         paths: &Paths,
         driver_startup_pending: bool,
+        manage_system_primary: bool,
         on_change: impl Fn() + Send + Sync + 'static,
         log: impl Fn(&str) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
@@ -360,6 +365,10 @@ impl Controller {
         let pending: Arc<std::sync::Mutex<Vec<DeskAction>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let startup_displays = displays.clone();
+        let mut primary = crate::primary_session::PrimarySession::new(paths, displays.clone());
+        let windows_primary_status = primary.status.clone();
+        let retain_primary_on_exit = Arc::new(AtomicBool::new(false));
+        let retain_on_exit = retain_primary_on_exit.clone();
         let driver_startup_pending = Arc::new(AtomicBool::new(driver_startup_pending));
         let driver_startup_worker = driver_startup_pending.clone();
         let running = Arc::new(AtomicBool::new(true));
@@ -404,6 +413,8 @@ impl Controller {
         let config = Arc::new(std::sync::Mutex::new(config.clone()));
         let config_worker = config.clone();
         let screen_policy_changed = Arc::new(AtomicBool::new(true));
+        let dismissals = Arc::new(std::sync::Mutex::new(PendingDismissals::default()));
+        let dismissals_worker = dismissals.clone();
         let screen_policy_worker = screen_policy_changed.clone();
         let other_remote_in_episode = Arc::new(AtomicBool::new(false));
         let other_remote_worker = other_remote_in_episode.clone();
@@ -464,16 +475,19 @@ impl Controller {
                 let mut crossdesk_screen_notice = CrossDeskScreenNotice::default();
                 let mut last_crossdesk_activity = CrossDeskActivity::Unknown;
                 let mut previous_sources = [false; 3];
+                let mut replaced_episode = false;
                 let mut in_episode = false;
                 let mut was_in_episode = false;
                 let mut last_mode = initial_mode;
                 let mut previously_kept_windows = false;
+                let mut released_primary = 0;
                 let mut last_topology_check = -1.0_f64;
                 let mut last_check_returns = -1.0_f64;
                 let mut last_connected = false;
                 let mut last_signals = None;
                 let mut panel_handle = None;
                 let mut startup_recovered = false;
+                let mut next_primary_recovery = 0.0;
                 while stop.load(Ordering::Relaxed) {
                     // 界面排过来的动作先做（只是入队，很快）：这样界面线程永远不用在
                     // `DeskSet` 的锁上等——那把锁在 `idle()` 里可能被建屏占住好几秒。
@@ -525,7 +539,6 @@ impl Controller {
                     }
                     let now = started.elapsed().as_secs_f64();
                     let poll_session = now - last_session_poll >= 1.0;
-                    let mut replaced_episode = false;
                     if poll_session {
                         last_session_poll = now;
                         let signals = match read_uu_sample(&latest_uu, now, &mut last_uu_sample) {
@@ -654,7 +667,7 @@ impl Controller {
                         touch_worker.set_crossdesk_enabled(crossdesk_exclusive);
                         let sources = [uu_in_episode, crossdesk_active, sunlogin_active];
                         in_episode = sources.contains(&true);
-                        replaced_episode = remote_episode_replaced(previous_sources, sources, [ended, crossdesk_ended, sunlogin_ended]);
+                        replaced_episode |= remote_episode_replaced(previous_sources, sources, [ended, crossdesk_ended, sunlogin_ended]);
                         previous_sources = sources;
                         if let Ok(desks) = desks_worker.lock() {
                             desks.verify_placement();
@@ -670,7 +683,21 @@ impl Controller {
                         poll_session || changed,
                     ) {
                         if !startup_recovered {
-                            startup_displays.cleanup_orphans();
+                            if manage_system_primary {
+                                if now < next_primary_recovery {
+                                    std::thread::sleep(Duration::from_millis(50));
+                                    continue;
+                                }
+                                if let Ok(desks) = desks_worker.lock() && !primary.startup(&desks) {
+                                    next_primary_recovery = now + 5.0;
+                                    retain_on_exit.store(true, Ordering::Release);
+                                    continue;
+                                }
+                                retain_on_exit.store(false, Ordering::Release);
+                            }
+                            if manage_system_primary && primary.can_cleanup_orphans() {
+                                startup_displays.cleanup_orphans();
+                            }
                             if let Ok(desks) = desks_worker.lock() {
                                 desks.recover();
                             }
@@ -683,29 +710,69 @@ impl Controller {
                             .lock()
                             .ok()
                             .and_then(|guard| guard.clone());
-                        let (mode, keep_windows, wishes) = {
+                        let (mode, keep_windows, pin, primary_release, wishes) = {
                             let config =
                                 config_worker.lock().unwrap_or_else(|e| e.into_inner());
                             let mode = config.phone_screen_mode();
-                            (mode, config.keep_windows_between_sessions, active_wishes(&config, in_episode, active.as_deref()))
+                            let release = dismissals_worker.lock().unwrap_or_else(|e| e.into_inner()).primary_release;
+                            (mode, config.keep_windows_between_sessions, config.windows_primary_screen.clone(), release,
+                                if manage_system_primary { active_wishes(&config, in_episode, active.as_deref()) }
+                                else { Vec::new() })
                         };
                         if let Ok(mut desks) = desks_worker.lock() {
-                            if replaced_episode && mode != PhoneScreenMode::Always {
+                            if manage_system_primary && !reconcile_primary_selection(
+                                &mut released_primary, primary_release, pin.as_deref(),
+                                |screen| {
+                                    if screen.is_some() && screen_policy_worker.load(Ordering::Acquire) {
+                                        return false;
+                                    }
+                                    primary.reconcile(&desks, screen)
+                                },
+                            ) {
+                                // Let outstanding return operations finish before retiring their display.
+                                continue;
+                            }
+                            let to_dismiss = {
+                                let latest = config_worker.lock().unwrap_or_else(|e| e.into_inner());
+                                if screen_policy_worker.load(Ordering::Acquire) {
+                                    continue;
+                                }
+                                let mut requests = dismissals_worker.lock().unwrap_or_else(|e| e.into_inner());
+                                let Some(ids) = requests.after_reconcile(pin.as_deref(), latest.windows_primary_screen.as_deref()) else {
+                                    // The user picked another primary while Windows was restoring.
+                                    // Recompute wishes before retiring any of the existing desks.
+                                    continue;
+                                };
+                                ids
+                            };
+                            if replaced_episode && mode != PhoneScreenMode::Always && pin.is_none() {
                                 desks.set_remote(false);
                                 desks.set_wishes(Vec::new());
                             }
                             desks.set_remote(in_episode);
                             desks.set_wishes(wishes);
+                            if mode == PhoneScreenMode::WhileConnected && (replaced_episode || was_in_episode && !in_episode)
+                                && let Some(pin) = pin.as_deref() {
+                                desks.finish_pinned_session(pin);
+                            }
                             if mode == PhoneScreenMode::Always {
                                 let episode_ended = replaced_episode || was_in_episode && !in_episode;
                                 if episode_ended || !in_episode && previously_kept_windows && !keep_windows {
-                                    desks.finish_retained_screen_session(keep_windows);
+                                    if let Some(pin) = pin.as_deref() && !keep_windows {
+                                        desks.finish_pinned_session(pin);
+                                    } else {
+                                        desks.finish_retained_screen_session(keep_windows);
+                                    }
                                 } else if was_in_episode != in_episode || last_mode != mode {
                                     desks.reset_retained_screen_session(false);
                                 }
                             }
+                            for id in to_dismiss {
+                                if desks.state_of(&id).is_some() { desks.dismiss_screen(&id); }
+                            }
                         }
                         was_in_episode = in_episode;
+                        replaced_episode = false;
                         last_mode = mode;
                         previously_kept_windows = mode == PhoneScreenMode::Always && keep_windows;
                     }
@@ -734,6 +801,7 @@ impl Controller {
                         if let Some(previous) = &last_topology
                             && *previous != topology
                         {
+                            if manage_system_primary { primary.topology_changed(); }
                             crate::info!(
                                 "显示器拓扑变化（{} → {} 块屏），通知状态机重新核对",
                                 previous.len(),
@@ -782,6 +850,9 @@ impl Controller {
                     // UI 动作和状态快照不应各等半秒；较重探测仍由各自的秒级门限控制。
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                if manage_system_primary && startup_recovered && let Ok(desks) = desks_worker.lock() {
+                    retain_on_exit.store(!primary.finish(&desks), Ordering::Release);
+                }
             })
         {
             Ok(worker) => worker,
@@ -803,6 +874,7 @@ impl Controller {
             pending,
             config,
             screen_policy_changed,
+            dismissals,
             driver_startup_pending,
             active_screen,
             displays,
@@ -813,6 +885,8 @@ impl Controller {
             sunlogin,
             reconnect,
             crossdesk_new_screen,
+            windows_primary_status,
+            retain_primary_on_exit,
             touch_region,
             touch_events,
             selection_actions: Arc::new(snug_win::WinSelectionActions::new()),
@@ -874,6 +948,14 @@ impl Controller {
         self.displays.set_phone_safe_area(config.phone_safe_area);
         self.sunlogin.lock().unwrap_or_else(|e| e.into_inner()).set_enabled(config.sunlogin_enabled);
         if let Ok(mut stored) = self.config.lock() {
+            if stored.windows_primary_screen != config.windows_primary_screen {
+                self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).primary_changed(
+                    stored.windows_primary_screen.as_deref(), config.windows_primary_screen.as_deref(),
+                );
+                if let Some(pin) = config.windows_primary_screen.as_ref() {
+                    self.enqueue_screen(pin.clone(), |desks, id| desks.reenter_screen(Some(id)));
+                }
+            }
             *stored = config.clone();
             self.screen_policy_changed.store(true, Ordering::Release);
         }
@@ -884,6 +966,10 @@ impl Controller {
     ///
     /// 默认切换建屏目标；启用多屏时只切换主面板。
     pub fn set_active_screen(&self, screen_id: Option<String>) {
+        if let Some(id) = screen_id.as_deref() {
+            self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).cancel(id);
+            self.enqueue_screen(id.to_owned(), |desks, id| desks.reenter_screen(Some(id)));
+        }
         if let Ok(mut active) = self.active_screen.lock() {
             if *active == screen_id {
                 return;
@@ -899,17 +985,12 @@ impl Controller {
 
     /// 重新进入手机屏：撤销用户按下的"收起"（C# `ReenterAllDismissedTouch`）。
     pub fn reenter(&self) {
+        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).screens.clear();
         if !self.wants_phone_display() {
             return;
         }
         crate::info!("重新进入手机屏");
-        self.enqueue(|desks| {
-            for (id, state) in desks.all_states() {
-                if state.dismissed {
-                    desks.reenter_screen(Some(&id));
-                }
-            }
-        });
+        self.enqueue(|desks| desks.reset_retained_screen_session(false));
     }
 
     /// 当前这一段远程会话还在不在（对应 C# `_session.InEpisode`）。
@@ -924,6 +1005,10 @@ impl Controller {
 
     pub(crate) fn crossdesk_new_screen(&self) -> bool {
         self.crossdesk_new_screen.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn windows_primary_status(&self) -> Option<String> {
+        self.windows_primary_status.lock().ok()?.clone()
     }
 
     pub(crate) fn end_interrupted_remote(&self, ticket: ReconnectTicket) {
@@ -948,7 +1033,11 @@ impl Controller {
         if let Ok(mut config) = self.config.lock()
             && config.phone_screen_mode() != mode
         {
+            let previous = config.windows_primary_screen.clone();
             config.set_phone_screen_mode(mode);
+            self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).primary_changed(
+                previous.as_deref(), config.windows_primary_screen.as_deref(),
+            );
             self.screen_policy_changed.store(true, Ordering::Release);
             crate::info!("手机屏显示模式 = {mode:?}");
         }
@@ -1087,12 +1176,11 @@ impl Controller {
 
     /// 收起手机屏（C# `DismissScreen`）：把铺着的窗口还回去、撤屏，并且**这次远程
     /// 不再自动弹屏**（`dismissed`），要重进得点重入胶囊或托盘菜单。
-    pub fn dismiss_screen_of(&self, screen_id: Option<&str>) {
-        let Some(id) = self.resolve_screen(screen_id) else {
-            return;
-        };
+    pub fn dismiss_screen_of(&self, id: String) {
         crate::info!("收起手机屏：{id}");
-        self.enqueue_screen(id, move |desks, id| desks.dismiss_screen(id));
+        let mut config = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).request(&mut config, id);
+        self.screen_policy_changed.store(true, Ordering::Release);
     }
 
     /// 取走钩子抛出的选区事件（界面每帧调一次）。
@@ -1219,7 +1307,7 @@ impl Controller {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if let Ok(mut desks) = self.desks.lock() {
+        if !self.retain_primary_on_exit.load(Ordering::Acquire) && let Ok(mut desks) = self.desks.lock() {
             desks.shutdown();
         }
     }
@@ -1294,13 +1382,55 @@ fn clear_touch_region_if_offline(
     true
 }
 
-/// 当前该有哪些屏——对应 C# v1.3.0 `AppController.OnTick` 的两行：///
-/// ```csharp
-/// bool remote = _session.InEpisode || _sensor.ManualOverride;
-/// _desks.SetWishes(ScreenPlan.Wishes(_config, remote));
-/// ```
-///
-/// 与 1.2 的**关键区别**：不再按控制端类型（手机/平板/电脑）判断要不要开屏。
+/// Defer retiring a desk until Windows has released its primary display.
+#[derive(Default)]
+struct PendingDismissals {
+    screens: std::collections::BTreeSet<String>,
+    primary_release: u64,
+}
+
+impl PendingDismissals {
+    fn primary_changed(&mut self, previous: Option<&str>, selected: Option<&str>) {
+        if previous == selected { return; }
+        if previous.is_some() { self.primary_release = self.primary_release.wrapping_add(1); }
+        if let Some(pin) = selected { self.cancel(pin); }
+    }
+
+    fn request(&mut self, config: &mut AppConfig, id: String) {
+        if config.windows_primary_screen.as_ref() == Some(&id) {
+            self.primary_changed(Some(&id), None);
+            config.windows_primary_screen = None;
+        }
+        self.screens.insert(id);
+    }
+
+    fn cancel(&mut self, id: &str) {
+        self.screens.remove(id);
+    }
+
+    fn after_reconcile(&mut self, reconciled: Option<&str>, current: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
+        if reconciled != current { return None; }
+        if let Some(pin) = current { self.cancel(pin); }
+        Some(std::mem::take(&mut self.screens))
+    }
+}
+
+/// A user can cancel and pick the same primary before the next session sample.
+/// Keep that explicit release pending until its journal has been reconciled.
+fn reconcile_primary_selection(
+    released: &mut u64,
+    requested_release: u64,
+    selected: Option<&str>,
+    mut reconcile: impl FnMut(Option<&str>) -> bool,
+) -> bool {
+    if *released != requested_release {
+        if !reconcile(None) { return false; }
+        *released = requested_release;
+        if selected.is_none() { return true; }
+    }
+    reconcile(selected)
+}
+
 fn wants_phone_display(mode: PhoneScreenMode, in_episode: bool) -> bool {
     match mode {
         PhoneScreenMode::Off => false,
@@ -1342,7 +1472,7 @@ fn match_uu_device_screen(screens: &[snug_core::ScreenConfig], name: &str) -> Op
 }
 
 pub(crate) fn selected_screen_id(config: &AppConfig, active_screen: Option<&str>) -> Option<String> {
-    active_screen.map(str::to_string).or_else(|| {
+    active_screen.map(str::to_string).or_else(|| config.windows_primary_screen.clone()).or_else(|| {
         config
             .primary_touch_screen()
             .filter(|screen| screen.enabled)
@@ -1357,25 +1487,60 @@ fn active_wishes(
     in_episode: bool,
     active_screen: Option<&str>,
 ) -> Vec<snug_core::screen_plan::ScreenWish> {
-    if !wants_phone_display(config.phone_screen_mode(), in_episode) {
-        return Vec::new();
-    }
+    let requested = wants_phone_display(config.phone_screen_mode(), in_episode);
+    let pin = config.windows_primary_screen.as_deref();
+    if !requested && pin.is_none() { return Vec::new(); }
     let mut wishes = snug_core::screen_plan::ScreenPlan::wishes(config, true, false);
-    if config.simultaneous_screens {
-        return wishes;
-    }
-    // 默认只显示一块屏。
-    //
-    // `None` 必须和 `Controller::state_of(None)` 选同一块：优先启用的主触屏，
-    // 否则按配置顺序取第一块启用屏。
+    // 临时会话屏跟随面板选择；指定的 Windows 主屏会在会话外保持在线。
     let wanted_id = selected_screen_id(config, active_screen);
-    wishes.retain(|wish| wanted_id.as_deref() == Some(wish.id.as_str()));
+    wishes.retain(|wish| pin == Some(wish.id.as_str())
+        || requested && (config.simultaneous_screens || wanted_id.as_deref() == Some(wish.id.as_str())));
     wishes
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CrossDeskActivity, CrossDeskSession, UuReading, active_wishes, read_uu_sample, panel_recovery_bounds};
+
+    #[test]
+    fn closing_the_primary_waits_for_restore_and_respects_reselection() {
+        let mut requests = super::PendingDismissals::default();
+        let mut config = config_with_two_screens();
+        config.windows_primary_screen = Some("a".into());
+        requests.request(&mut config, "b".into());
+        assert_eq!(config.windows_primary_screen.as_deref(), Some("a"));
+        requests.request(&mut config, "a".into());
+        assert!(config.windows_primary_screen.is_none());
+        assert!(requests.after_reconcile(Some("a"), None).is_none());
+        requests.cancel("b"); // The user entered the other display before restore finished.
+        config.windows_primary_screen = Some("a".into());
+        assert!(requests.after_reconcile(None, Some("a")).is_none());
+        assert!(requests.after_reconcile(Some("a"), Some("a")).unwrap().is_empty());
+        requests.request(&mut config, "a".into());
+        assert_eq!(requests.after_reconcile(None, None).unwrap().into_iter().collect::<Vec<_>>(), ["a"]);
+        assert!(requests.after_reconcile(None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reselecting_the_same_primary_retries_after_a_successful_release() {
+        let mut requests = super::PendingDismissals::default();
+        requests.primary_changed(Some("a"), None);
+        requests.primary_changed(None, Some("a"));
+        let release = requests.primary_release;
+        let mut completed = 0;
+        let mut seen = Vec::new();
+        let mut allow_release = false;
+        for expected in [false, true, true] {
+            assert_eq!(super::reconcile_primary_selection(&mut completed, release, Some("a"), |id| {
+                seen.push(id.map(str::to_owned));
+                id.is_some() || allow_release
+            }), expected);
+            allow_release = true;
+        }
+        assert_eq!(seen, [None, None, Some("a".into()), Some("a".into())]);
+        requests.primary_changed(Some("a"), Some("a"));
+        assert_eq!(requests.primary_release, completed);
+    }
 
     #[test]
     fn screen_policy_waits_for_driver_startup_then_runs_without_a_new_session_sample() {
@@ -1707,6 +1872,23 @@ mod tests {
         assert_eq!(active_wishes(&config, false, Some("tablet-1")), startup);
         config.set_phone_screen_mode(snug_core::PhoneScreenMode::WhileConnected);
         assert!(active_wishes(&config, false, Some("tablet-1")).is_empty());
+    }
+
+    #[test]
+    fn primary_screen_stays_ready_before_the_remote_connects() {
+        let mut config = config_with_two_screens();
+        let phone = config.effective_screens()[0].id.clone();
+        config.windows_primary_screen = Some("tablet-1".into());
+        assert_eq!(super::selected_screen_id(&config, None), config.windows_primary_screen);
+        let screens = |config: &snug_core::AppConfig, online| {
+            active_wishes(config, online, Some(&phone)).into_iter().map(|w| w.id).collect::<Vec<_>>()
+        };
+        assert_eq!(screens(&config, false), ["tablet-1"]);
+        assert_eq!(screens(&config, true), [phone.as_str(), "tablet-1"]);
+        config.simultaneous_screens = true;
+        assert_eq!(screens(&config, false), ["tablet-1"]);
+        config.set_phone_screen_mode(snug_core::PhoneScreenMode::Off);
+        assert!(screens(&config, true).is_empty());
     }
 
     #[test]

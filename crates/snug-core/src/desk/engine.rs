@@ -220,7 +220,7 @@ impl SharedDeskBooks {
         let zoom_book = Arc::new(Mutex::new(zoom_file.load_or_quarantine().unwrap_or_default()));
         let left_behind_file =
             Arc::new(JsonFileStore::<LeftBehindBook>::new(paths.left_behind_file()));
-        let loaded_left_behind = left_behind_file.try_load_or_quarantine();
+        let loaded_left_behind = left_behind_file.try_load_strict();
         let left_behind_loaded = AtomicBool::new(loaded_left_behind.is_ok());
         let left_behind = Arc::new(Mutex::new(loaded_left_behind.ok().flatten().unwrap_or_default()));
         let learned_widths_file =
@@ -246,7 +246,7 @@ impl SharedDeskBooks {
             return true;
         }
         let mut book = self.left_behind.lock().expect("left_behind");
-        match self.left_behind_file.try_load_or_quarantine() {
+        match self.left_behind_file.try_load_strict() {
             Ok(loaded) => {
                 *book = loaded.unwrap_or_default();
                 self.left_behind_loaded.store(true, Ordering::SeqCst);
@@ -367,7 +367,7 @@ impl DeskHub {
             guards.zoom_pending |= !matches!(core.shared.books.zoom_operation.try_load_strict(), Ok(None));
             guards.scan_failed |= !core.shared.books.ensure_left_behind_loaded();
             let id = Self::key(core.screen_id());
-            match core.shared.ledger.try_pending() {
+            match core.shared.ledger.try_pending_strict() {
                 Ok(Some(record)) => guards.pending.entry(id.clone()).or_default().push(record),
                 Ok(None) => {}
                 Err(_) => { guards.unreadable.insert(id.clone()); }
@@ -443,6 +443,31 @@ impl DeskHub {
 
     pub(crate) fn ids(&self) -> Vec<String> {
         self.desks.keys().cloned().collect()
+    }
+
+    pub(crate) fn settle_window_origins(&mut self, books: &SharedDeskBooks) -> bool {
+        if self.restore_scan_failed || !books.ensure_left_behind_loaded() {
+            return false;
+        }
+        self.refresh_restore_guards();
+        for desk in self.desks.values_mut() {
+            desk.put_back_placement();
+            desk.return_borrowed_windows(None);
+            // A live desk can still have an old ledger without an in-memory placement.
+            let _ = desk.put_back_leftover();
+        }
+        self.settle_retired();
+        // A retiring desk retains its pre-removal window rectangles. The shared zoom
+        // and left-behind journals can also hold absolute coordinates without a desk.
+        let desks_clear = self.desks.values().chain(&self.retired).all(|desk| {
+            desk.placement.is_none() && desk.retiring.is_none() && !desk.has_pending_record()
+        });
+        desks_clear
+            && matches!(books.zoom_operation.try_load_strict(), Ok(None))
+            && books.left_behind.lock().expect("left behind").entries.is_empty()
+            && books.left_behind_file.try_load_strict().is_ok_and(|book| {
+                book.is_none_or(|book| book.entries.is_empty())
+            })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -1025,7 +1050,8 @@ impl Desk {
     /// 同一次远程里用户点「重新进入手机屏」，清掉 dismissed 与 Notice 并立刻恢复建屏。
     /// 没标记 dismissed（没退出过）或这块屏本来就不该有（`wanted == false`）时什么也不做。
     pub fn reenter_screen(&self) {
-        if !self.inner.shared.wanted.load(Ordering::SeqCst) || !self.state().dismissed {
+        // A queued dismissal may not have published its state yet. Check it on the lane.
+        if !self.inner.shared.wanted.load(Ordering::SeqCst) {
             return;
         }
         self.inner.slot.run(DeskCore::reenter_dismissed_screen);
@@ -2710,7 +2736,7 @@ impl DeskCore {
         if self.placement.is_some() {
             return Ok(None);
         }
-        let record = match self.shared.ledger.try_pending() {
+        let record = match self.shared.ledger.try_pending_strict() {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(None),
             Err(error) => {
@@ -3046,7 +3072,7 @@ impl DeskCore {
             self.error("共享还原记录读取失败，保留来源等待重试");
             return false;
         }
-        let record = match self.shared.ledger.try_pending() {
+        let record = match self.shared.ledger.try_pending_strict() {
             Ok(Some(record)) => record,
             Ok(None) => return true,
             Err(error) => {
@@ -3072,7 +3098,7 @@ impl DeskCore {
     fn has_pending_record(&self) -> bool {
         self.record_rewrite.is_some()
             || self.shared.borrowed.try_load_strict().map(|r| r.is_some_and(|v| !v.is_empty())).unwrap_or(true)
-            || self.shared.ledger.try_pending().map(|record| record.is_some()).unwrap_or(true)
+            || self.shared.ledger.try_pending_strict().map(|record| record.is_some()).unwrap_or(true)
     }
 
     fn restore_guards(&self) -> RestoreGuards {
@@ -3526,7 +3552,7 @@ impl DeskCore {
         if !self.flush_record_rewrite() {
             return;
         }
-        let pending = match self.shared.ledger.try_pending() {
+        let pending = match self.shared.ledger.try_pending_strict() {
             Ok(pending) => pending,
             Err(error) => {
                 self.error(format!("还原记录读取失败，暂不处理自动归还：{error}"));
@@ -5819,23 +5845,29 @@ mod tests {
     }
 
     #[test]
-    fn retained_screen_session_reset_observes_a_pending_dismiss() {
-        let harness = Harness::new();
-        ready_screen(&harness);
-        let (release, wait) = std::sync::mpsc::channel();
-        harness.desk.inner.slot.run(move |_| {
-            wait.recv_timeout(Duration::from_secs(3)).expect("release the desk lane");
-        });
+    fn reentry_and_retained_session_reset_observe_a_queued_dismissal() {
+        for reenter in [true, false] {
+            let harness = Harness::new();
+            ready_screen(&harness);
+            let (release, wait) = std::sync::mpsc::channel();
+            harness.desk.inner.slot.run(move |_| {
+                wait.recv_timeout(Duration::from_secs(3)).expect("release the desk lane");
+            });
 
-        harness.desk.dismiss_screen();
-        harness.desk.reset_retained_screen_session(true);
-        assert!(!harness.desk.state().dismissed, "dismiss is still queued");
-        release.send(()).unwrap();
-        harness.desk.idle();
+            harness.desk.dismiss_screen();
+            if reenter {
+                harness.desk.reenter_screen();
+            } else {
+                harness.desk.reset_retained_screen_session(true);
+            }
+            assert!(!harness.desk.state().dismissed, "dismiss is still queued");
+            release.send(()).unwrap();
+            harness.desk.idle();
 
-        assert!(!harness.desk.state().dismissed);
-        assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
-        assert_eq!(harness.displays.create_calls(), 2);
+            assert!(!harness.desk.state().dismissed);
+            assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+            assert_eq!(harness.displays.create_calls(), 2);
+        }
     }
 
     #[test]

@@ -544,6 +544,23 @@ fn selected_screen_config(config: &AppConfig, screen_id: Option<&str>) -> Option
     config.effective_screens().into_iter().find(|screen| screen.id == id)
 }
 
+/// Publish a new primary preference only after it is safe to close the display on restart.
+fn unpin_closing_screen(config: &mut AppConfig, id: &str, path: &std::path::Path) -> std::io::Result<bool> {
+    if config.windows_primary_screen.as_deref() != Some(id) {
+        return Ok(false);
+    }
+    let mut next = config.clone();
+    next.windows_primary_screen = None;
+    next.save(path)?;
+    *config = next;
+    Ok(true)
+}
+
+fn revert_unsaved_primary_edit(config: &mut AppConfig, before: &AppConfig) -> Option<AppConfig> {
+    (config.windows_primary_screen != before.windows_primary_screen)
+        .then(|| std::mem::replace(config, before.clone()))
+}
+
 impl Drop for PhoneHomeApp {
     fn drop(&mut self) {
         // eframe 在某些路径下不会调 `on_exit`（真机撞到过），Drop 兜底。
@@ -1018,7 +1035,12 @@ impl PhoneHomeApp {
 
     fn save_config(&mut self) -> bool {
         let file = self.paths.config_file();
-        let error = match self.config.save(&file) {
+        let result = self.config.save(&file);
+        self.report_config_save(&file, result)
+    }
+
+    fn report_config_save(&mut self, file: &std::path::Path, result: std::io::Result<()>) -> bool {
+        let error = match result {
             Ok(()) => {
                 crate::info!("配置已保存 {}", file.display());
                 None
@@ -1436,6 +1458,7 @@ impl PhoneHomeApp {
             screen_failure: state.screen_failure,
             screen_retry_exhausted: state.screen_retry_exhausted,
             failed_resolution_screen,
+            windows_primary_status: self.controller.windows_primary_status(),
             elevated: self.elevated,
             protected_login_copy: self.protected_login_copy,
             phone_screen_ready: state.screen_phase == PhoneScreenPhase::Ready,
@@ -1482,13 +1505,19 @@ impl PhoneHomeApp {
         if outcome != SettingsOutcome::Changed {
             return;
         }
+        // A failed edit that removes a pinned desk must restore its screen and mode as well.
+        let saved = self.save_config();
+        if !saved && let Some(attempted) = revert_unsaved_primary_edit(&mut self.config, before) {
+            self.settings.sync_committed_screens(&attempted, &self.config);
+            self.desktop_settings.sync_config(&self.config);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return;
+        }
         let mode = self.config.phone_screen_mode();
         if mode != before.phone_screen_mode() {
             crate::info!("设置：手机屏显示方式 → {mode:?}");
             self.controller.set_phone_screen_mode(mode);
         }
-        // Every committed edit must survive a crash, including explicit resolution Apply.
-        let saved = self.save_config();
         self.settings.sync_committed_screens(before, &self.config);
         self.desktop_settings.sync_config(&self.config);
         if repair_removed_screen_selection(&mut self.active_screen, &self.config) {
@@ -2066,10 +2095,28 @@ impl PhoneHomeApp {
     }
 
     fn dismiss_active_screen(&mut self, ctx: &egui::Context) {
+        if self.preview.is_some() { return; }
+        let screen = self.active_screen.clone();
+        self.dismiss_displayed_screen(screen.as_deref(), ctx);
+    }
+
+    fn dismiss_displayed_screen(&mut self, screen: Option<&str>, ctx: &egui::Context) {
+        let Some(id) = crate::controller::selected_screen_id(&self.config, screen) else { return };
+        let file = self.paths.config_file();
+        match unpin_closing_screen(&mut self.config, &id, &file) {
+            Ok(true) => {
+                self.report_config_save(&file, Ok(()));
+                self.desktop_settings.sync_config(&self.config);
+            }
+            Err(error) => {
+                self.report_config_save(&file, Err(error));
+                return;
+            }
+            Ok(false) => {}
+        }
         self.mobile_sheet = None;
         self.reentry_pill_hidden = false;
-        self.controller
-            .dismiss_screen_of(self.active_screen.as_deref());
+        self.controller.dismiss_screen_of(id);
         ctx.request_repaint();
     }
 
@@ -2232,11 +2279,7 @@ impl PhoneHomeApp {
                 self.mobile_sheet = Some(MobileSheet::Screens);
                 self.last_phone_rect = None;
             }
-            LibraryAction::Dismiss => {
-                self.mobile_sheet = None;
-                self.reentry_pill_hidden = false;
-                self.controller.dismiss_screen_of(screen);
-            }
+            LibraryAction::Dismiss => self.dismiss_displayed_screen(screen, ctx),
             LibraryAction::ClosePreview => self.close_preview(ctx),
         }
         ctx.request_repaint();
@@ -2392,6 +2435,47 @@ fn return_bar(
 #[cfg(test)]
 mod mobile_layout_tests {
     use super::*;
+
+    #[test]
+    fn unsaved_primary_changes_restore_the_associated_screen_and_mode_together() {
+        let mut before = AppConfig::default().sanitize();
+        let primary = before.effective_screens()[0].id.clone();
+        before.windows_primary_screen = Some(primary.clone());
+        for mut config in [before.with_screen_removed(&primary), {
+            let mut config = before.clone();
+            config.set_phone_screen_mode(PhoneScreenMode::Off);
+            config
+        }] {
+            assert!(config.windows_primary_screen.is_none());
+            let attempted = config.clone();
+            assert_eq!(revert_unsaved_primary_edit(&mut config, &before), Some(attempted));
+            assert_eq!(config, before);
+        }
+        let mut unrelated = before.clone();
+        unrelated.screenshot = !unrelated.screenshot;
+        assert!(revert_unsaved_primary_edit(&mut unrelated, &before).is_none());
+        assert_ne!(unrelated.screenshot, before.screenshot);
+    }
+
+    #[test]
+    fn closing_the_primary_requires_a_saved_preference_and_preserves_other_screens() {
+        let path = std::env::temp_dir().join(format!("snug-unpin-{}", snug_core::config::new_guid()));
+        let mut config = AppConfig::default().sanitize();
+        let primary = config.effective_screens()[0].id.clone();
+        config.windows_primary_screen = Some(primary.clone());
+        std::fs::create_dir(&path).unwrap();
+        assert!(!unpin_closing_screen(&mut config, "other", &path).unwrap());
+        assert!(unpin_closing_screen(&mut config, &primary, &path).is_err());
+        assert_eq!(config.windows_primary_screen.as_ref(), Some(&primary));
+        let file = path.join("config.json");
+        assert!(unpin_closing_screen(&mut config, &primary, &file).unwrap());
+        let saved = AppConfig::from_json_or_default(&std::fs::read_to_string(&file).unwrap());
+        assert!(saved.windows_primary_screen.is_none());
+        assert_eq!(saved.effective_screens(), config.effective_screens());
+        assert!(config.windows_primary_screen.is_none());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn preview_uses_the_enabled_default_screen_resolution() {

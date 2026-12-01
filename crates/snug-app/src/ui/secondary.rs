@@ -34,7 +34,8 @@ fn viewport_for(screen_id: &str) -> (egui::ViewportId, String, egui::ViewportBui
 
 impl PhoneHomeApp {
     pub(super) fn secondary_screens(&self) -> Vec<(ScreenConfig, DeskState)> {
-        if !self.config.simultaneous_screens || self.finished || self.request_exit {
+        if (!self.config.simultaneous_screens && self.config.windows_primary_screen.is_none())
+            || self.finished || self.request_exit {
             return Vec::new();
         }
         let selected =
@@ -43,6 +44,8 @@ impl PhoneHomeApp {
             .effective_screens()
             .into_iter()
             .filter(|screen| screen.enabled)
+            .filter(|screen| self.config.simultaneous_screens
+                || self.config.windows_primary_screen.as_ref() == Some(&screen.id))
             .take(ScreenConfig::LIMIT)
             .filter(|screen| selected.as_ref() != Some(&screen.id))
             .filter_map(|screen| {

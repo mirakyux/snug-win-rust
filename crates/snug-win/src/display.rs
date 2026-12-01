@@ -11,7 +11,9 @@
 //! 与 C# 的差别只在"异步"的表达：C# 的 `async/await` 在这里是阻塞调用 + 固定等待，
 //! 由 `snug-core` 的串行队列（`SerialLane`）负责不卡界面线程，语义与 C# 一致。
 
+pub mod primary;
 mod recovery;
+mod primary_identity;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -389,6 +391,7 @@ fn normalized(name: &str) -> String {
 pub trait DisplayApi: Send {
     /// 当前在线的所有显示器。
     fn active_monitors(&self) -> Vec<MonitorSnapshot>;
+    fn primary_container(&self, _monitor: &MonitorSnapshot) -> Option<String> { None }
     fn recovery_topology(&self, _target: u32, _present: bool, _owned: &[u32]) -> Option<Vec<String>> { None }
     /// Capture a timed-out display before its owner releases it, if diagnostics are active.
     fn record_monitor_timeout(&self, _display_id: u32) {}
@@ -593,6 +596,8 @@ struct PhoneScreen<A: DisplayApi, V: VirtualDisplays> {
     removals: HashMap<u32, RemoveDisposition>,
     /// Request tokens guard both pending creations and confirmed V2 entries.
     owners: HashMap<u32, String>,
+    /// PnP instance seen at Ready, pinned independently of the reusable connector and GDI name.
+    primary_containers: HashMap<u32, String>,
     recovery: HashMap<u32, recovery::ReadyDisplay>,
     /// 归属记录（C# v1.3.0 `_ownedStore`）：只记本程序建的屏，启动清理只拆这些。
     /// `None` = 不记账（内存版构造函数、单测用）。
@@ -621,6 +626,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             maps,
             removals: HashMap::new(),
             owners: HashMap::new(),
+            primary_containers: HashMap::new(),
             recovery: HashMap::new(),
             owned,
         }
@@ -933,6 +939,9 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 return Err(error.with_pending_display(candidate));
             }
             self.remember_ready_display(candidate, vdd_name);
+            if let Some(container) = self.api.primary_container(&snapshot) {
+                self.primary_containers.insert(candidate, container);
+            }
             return Ok(candidate);
         }
 
@@ -1177,6 +1186,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         }
         let mut maps = lock_maps(&self.maps);
         self.recovery.remove(&display_id);
+        self.primary_containers.remove(&display_id);
         maps.safe_area_displays.remove(&display_id);
         maps.fits.remove(&display_id);
         maps.device_names.remove(&display_id);
@@ -2293,6 +2303,10 @@ impl WinDisplay {
 }
 
 impl DisplayApi for WinDisplay {
+    fn primary_container(&self, monitor: &MonitorSnapshot) -> Option<String> {
+        primary::ready_container(monitor)
+    }
+
     fn recovery_topology(&self, target: u32, present: bool, owned: &[u32]) -> Option<Vec<String>> {
         recovery::physical_outputs(&self.query_ccd_snapshot()?, target, present, owned)
     }

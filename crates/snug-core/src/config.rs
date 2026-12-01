@@ -243,6 +243,8 @@ pub struct AppConfig {
     /// 旧版单屏字段，与屏列表中主手机屏的启用状态保持一致。
     pub phone_screen: bool,
     phone_screen_mode: PhoneScreenMode,
+    /// ID of the enabled Snug screen requested as Windows' primary display.
+    pub windows_primary_screen: Option<String>,
     pub keep_windows_between_sessions: bool,
     pub simultaneous_screens: bool,
     pub phone_safe_area: bool,
@@ -271,6 +273,7 @@ impl Default for AppConfig {
         Self {
             phone_screen: true,
             phone_screen_mode: PhoneScreenMode::default(),
+            windows_primary_screen: None,
             keep_windows_between_sessions: false,
             simultaneous_screens: false,
             phone_safe_area: false,
@@ -301,6 +304,9 @@ impl AppConfig {
 
     pub fn set_phone_screen_mode(&mut self, mode: PhoneScreenMode) {
         self.phone_screen_mode = mode;
+        if mode == PhoneScreenMode::Off {
+            self.windows_primary_screen = None;
+        }
     }
 
     /// 兜底与规范化（C# `Sanitize`）：夹取缩放、迁移旧配置、清理屏列表、同步 `phone`。
@@ -361,6 +367,10 @@ impl AppConfig {
             Some(screen) => screen.enabled,
             None => screens.iter().any(|s| s.enabled),
         };
+        self.windows_primary_screen = self.windows_primary_screen.as_deref().and_then(|id| {
+            screens.iter().find(|s| s.enabled && s.id.eq_ignore_ascii_case(id))
+                .map(|s| s.id.clone())
+        });
         self.screens = Some(screens);
         self
     }
@@ -471,6 +481,7 @@ impl AppConfig {
         };
         let legacy_phone_screen = get_bool(obj, "phonescreen");
         cfg.phone_screen = legacy_phone_screen.unwrap_or(cfg.phone_screen);
+        cfg.windows_primary_screen = get_string(obj, "windowsprimaryscreen");
         cfg.keep_windows_between_sessions = get_bool(obj, "keepwindowsbetweensessions").unwrap_or(false);
         cfg.phone_safe_area = get_bool(obj, "phonesafearea").unwrap_or(false);
         cfg.simultaneous_screens = get_bool(obj, "simultaneousscreens").unwrap_or(false);
@@ -512,7 +523,7 @@ impl AppConfig {
             cfg.screens = Some(vec![screen]);
         }
         let mut cfg = cfg.sanitize();
-        cfg.phone_screen_mode = get_value(obj, "phonescreenmode")
+        let mode = get_value(obj, "phonescreenmode")
             .and_then(Value::as_str)
             .and_then(PhoneScreenMode::parse)
             .unwrap_or_else(|| {
@@ -522,6 +533,7 @@ impl AppConfig {
                     PhoneScreenMode::Off
                 }
             });
+        cfg.set_phone_screen_mode(mode);
         cfg
     }
 
@@ -562,6 +574,7 @@ impl AppConfig {
         serde_json::json!({
             "PhoneScreen": self.phone_screen,
             "PhoneScreenMode": self.phone_screen_mode.config_value(),
+            "WindowsPrimaryScreen": self.windows_primary_screen,
             "KeepWindowsBetweenSessions": self.keep_windows_between_sessions,
             "SimultaneousScreens": self.simultaneous_screens,
             "PhoneSafeArea": self.phone_safe_area,
@@ -869,6 +882,29 @@ mod tests {
         }
         let bad_mode = r#"{"PhoneScreen": false, "PhoneScreenMode": "Unknown"}"#;
         assert_eq!(AppConfig::from_json_or_default(bad_mode).phone_screen_mode(), PhoneScreenMode::Off);
+    }
+
+    #[test]
+    fn windows_primary_screen_keeps_only_an_enabled_configured_id() {
+        assert!(AppConfig::from_json_or_default("{}").windows_primary_screen.is_none());
+        let mut config = AppConfig::default()
+            .with_screen_added(ScreenOrientation::Landscape, PhoneChoice::standard_tablet(), Some("工作平板"));
+        let screen = config.effective_screens().pop().unwrap();
+        config.windows_primary_screen = Some(screen.id.to_ascii_uppercase());
+        let persisted = AppConfig::from_json_or_default(&config.to_json());
+        assert_eq!(persisted.windows_primary_screen.as_deref(), Some(screen.id.as_str()));
+        let disabled = persisted.with_screen_updated(&screen.id, |mut s| {
+            s.enabled = false;
+            s
+        });
+        assert!(disabled.windows_primary_screen.is_none());
+        assert!(persisted.with_screen_removed(&screen.id).windows_primary_screen.is_none());
+        let mut off = persisted.clone();
+        off.set_phone_screen_mode(PhoneScreenMode::Off);
+        assert!(off.windows_primary_screen.is_none());
+        let mut stale = persisted.to_value();
+        stale["PhoneScreenMode"] = serde_json::Value::String("Off".into());
+        assert!(AppConfig::from_value(&stale).windows_primary_screen.is_none());
     }
 
     #[test]
