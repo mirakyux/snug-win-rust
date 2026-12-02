@@ -24,6 +24,7 @@ struct Context {
 #[derive(Default)]
 struct Inventory {
     contexts: HashMap<u64, Context>,
+    observed_since: u64,
     first_event: u64,
     last_event: u64,
     last_destroy: Option<u64>,
@@ -86,6 +87,7 @@ impl Inventory {
         now: u64,
     ) -> (UuCaptureEvidence, Option<u32>) {
         let unknown = (UuCaptureEvidence::Unknown, None);
+        let start = start.max(self.observed_since);
         if self.invalid || self.first_event < server.created || self.last_event > now {
             return unknown;
         }
@@ -135,7 +137,39 @@ impl Inventory {
 #[derive(Default)]
 struct Consumer {
     by_pid: HashMap<u32, Inventory>,
+    // A newly tracked PID may have lost events while all slots were occupied.
+    lost_through: u64,
     ended: bool,
+}
+
+impl Consumer {
+    fn for_event(&mut self, pid: u32) -> Option<&mut Inventory> {
+        if !self.by_pid.contains_key(&pid) && self.by_pid.len() >= 8 {
+            self.lost_through = self.lost_through.max(utc_ticks().unwrap_or(u64::MAX));
+            return None;
+        }
+        Some(self.by_pid.entry(pid).or_insert_with(|| Inventory {
+            observed_since: self.lost_through,
+            ..Default::default()
+        }))
+    }
+
+    fn for_server(&mut self, server: ServerGeneration, now: u64) -> &mut Inventory {
+        if !self.by_pid.contains_key(&server.pid) && self.by_pid.len() >= 8 {
+            self.by_pid.clear();
+            self.lost_through = self.lost_through.max(now);
+        }
+        let inv = self.by_pid.entry(server.pid).or_insert_with(|| Inventory {
+            observed_since: self.lost_through,
+            ..Default::default()
+        });
+        if inv.first_event != 0 && inv.first_event < server.created {
+            // Discard mixed generations. New frames can show activity, but their
+            // source and a complete stop require an uninterrupted lifecycle.
+            *inv = Inventory { partial: true, ..Default::default() };
+        }
+        inv
+    }
 }
 
 unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
@@ -154,11 +188,7 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
         return;
     };
     let Ok(mut state) = shared.lock() else { return };
-    if !state.by_pid.contains_key(&header.ProcessId) && state.by_pid.len() >= 8 {
-        state.ended = true;
-        return;
-    }
-    let inventory = state.by_pid.entry(header.ProcessId).or_default();
+    let Some(inventory) = state.for_event(header.ProcessId) else { return };
     if header.EventDescriptor.Version != 0 || event.UserData.is_null() {
         inventory.invalid = true;
         return;
@@ -362,16 +392,13 @@ impl CaptureTrace {
         let Ok(mut state) = self.consumer.lock() else {
             return unknown;
         };
-        state.by_pid.retain(|pid, _| *pid == server.pid);
         if state.ended {
             return unknown;
         }
-        let Some(inv) = state.by_pid.get(&server.pid) else {
-            return unknown;
-        };
         let Some(now) = utc_ticks() else {
             return unknown;
         };
+        let inv = state.for_server(server, now);
         let (evidence, source) = inv.reading(server, self.started, now);
         let bound = inv.contexts.values().next().and_then(|c| c.binding);
         let consistent = bound.is_some() && inv.contexts.values().all(|c| c.binding == bound);
@@ -415,6 +442,37 @@ impl Drop for CaptureTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_candidate_list_still_tracks_the_verified_server_without_inventing_a_stop() {
+        let mut consumer = Consumer::default();
+        for pid in 1..=8 {
+            consumer.for_event(pid).unwrap().record(CREATE, 9, Some(3), SECOND);
+        }
+        let server = ServerGeneration { pid: 9, created: SECOND };
+        assert!(consumer.for_event(server.pid).is_none());
+        let inv = consumer.for_server(server, 2 * SECOND);
+        inv.record(CREATE, 9, Some(3), 3 * SECOND);
+        inv.record(FRAME, 9, None, 4 * SECOND);
+        assert_eq!(inv.reading(server, 0, 4 * SECOND), (UuCaptureEvidence::Active { generation: SECOND }, None));
+        inv.record(DESTROY, 9, None, 5 * SECOND);
+        assert_eq!(inv.reading(server, 0, 10 * SECOND).0, UuCaptureEvidence::Unknown);
+        assert!(!consumer.ended);
+        assert!(consumer.by_pid.len() <= 8);
+    }
+
+    #[test]
+    fn a_recycled_pid_requires_fresh_frames_and_cannot_prove_a_complete_stop() {
+        let mut consumer = Consumer::default();
+        consumer.for_event(17).unwrap().record(FRAME, 7, None, SECOND);
+        let server = ServerGeneration { pid: 17, created: 2 * SECOND };
+        let inv = consumer.for_server(server, 3 * SECOND);
+        assert_eq!(inv.reading(server, 0, 3 * SECOND).0, UuCaptureEvidence::Unknown);
+        inv.record(FRAME, 8, None, 4 * SECOND);
+        assert_eq!(inv.reading(server, 0, 4 * SECOND), (UuCaptureEvidence::Active { generation: 2 * SECOND }, None));
+        inv.record(DESTROY, 8, None, 5 * SECOND);
+        assert_eq!(inv.reading(server, 0, 10 * SECOND).0, UuCaptureEvidence::Unknown);
+    }
     #[test]
     #[ignore = "requires a Windows token with ETW real-time session rights"]
     fn local_etw_session_opens_and_releases_its_logger() {

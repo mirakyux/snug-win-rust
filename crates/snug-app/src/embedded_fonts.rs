@@ -9,6 +9,28 @@ use std::sync::Arc;
 
 use eframe::egui::{FontData, FontDefinitions, FontFamily, FontTweak};
 
+/// egui 0.32 shares texture zero across DPI-specific atlases. It submits a glyph
+/// patch before the full viewport atlas, even when the last viewport shrank texture zero.
+pub(crate) fn sync_viewport_font_atlas(ctx: &eframe::egui::Context) {
+    use eframe::egui::{TextureId, epaint::ImageDelta};
+    let id = TextureId::default();
+    let manager = ctx.tex_manager();
+    let Some(uploaded) = manager.read().meta(id).map(|meta| meta.size) else { return };
+    let update = ctx.fonts(|fonts| {
+        let size = fonts.font_image_size();
+        if size[0] <= uploaded[0] && size[1] <= uploaded[1] { return None; }
+        let delta = fonts.font_image_delta()?;
+        Some(if delta.pos.is_some() {
+            ImageDelta::full(fonts.image(), delta.options)
+        } else {
+            delta
+        })
+    });
+    if let Some(update) = update {
+        manager.write().set(id, update);
+    }
+}
+
 const HACK: &[u8] = include_bytes!("../assets/fonts/hack.xpress");
 const UBUNTU: &[u8] = include_bytes!("../assets/fonts/ubuntu-light.xpress");
 const NOTO_EMOJI: &[u8] = include_bytes!("../assets/fonts/noto-emoji.xpress");
@@ -165,6 +187,35 @@ mod tests {
                 assert!(fonts.has_glyphs(&monospace, "→ ● ⏏ ⚙ 📱 📷 🔍"));
             });
         });
+    }
+
+    #[test]
+    fn alternating_dpi_viewports_can_append_glyphs_to_the_larger_atlas() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions(None).unwrap());
+        ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(sync_viewport_font_atlas));
+        ctx.set_embed_viewports(false);
+        ctx.options_mut(|options| options.preload_font_glyphs = false);
+        let child = egui::ViewportId::from_hash_of("settings");
+        let frame = |viewport, dpi, text: &str| {
+            let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+            raw.viewports.entry(viewport).or_default().native_pixels_per_point = Some(dpi);
+            if viewport == child { raw.viewports.get_mut(&child).unwrap().parent = Some(egui::ViewportId::ROOT); }
+            let _ = ctx.run(raw, |ctx| {
+                if viewport == egui::ViewportId::ROOT {
+                    ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
+                }
+                ctx.fonts(|fonts| {
+                    let _ = fonts.layout_no_wrap(text.to_owned(), egui::FontId::proportional(72.0), egui::Color32::WHITE);
+                });
+            });
+            ctx.tex_manager().read().meta(egui::TextureId::default()).unwrap().size
+        };
+        let large = frame(egui::ViewportId::ROOT, 2.0, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
+        let small = frame(child, 1.0, "A");
+        assert!(large[1] > small[1]);
+        assert_eq!(frame(egui::ViewportId::ROOT, 2.0, "@"), large);
     }
 
     #[test]

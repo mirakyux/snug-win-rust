@@ -17,6 +17,8 @@ use snug_core::apps::AppAction;
 use snug_core::windows::{AppInfo, RunningApp, WindowKey};
 use snug_core::Rect;
 use snug_win::WinApps;
+use snug_win::display::{DisplayApi, WinDisplay};
+use snug_win::window::{WinDesktop, WindowApi};
 
 /// 多久重新扫一次（新装的 App 最多半分钟后出现）。
 const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
@@ -29,7 +31,7 @@ struct Scan {
 struct ScanResult {
     installed: Vec<AppInfo>,
     running: Vec<RunningApp>,
-    frames: HashMap<WindowKey, Rect>,
+    locations: HashMap<WindowKey, (Rect, String)>,
 }
 
 pub struct Library {
@@ -37,7 +39,7 @@ pub struct Library {
     icons_service: WinApps,
     installed: Vec<AppInfo>,
     running: Vec<RunningApp>,
-    frames: HashMap<WindowKey, Rect>,
+    locations: HashMap<WindowKey, (Rect, String)>,
     /// AppId → 图标；`None` 表示取过但拿不到（例如未运行的 UWP），别反复重试。
     icons: HashMap<String, Option<egui::TextureHandle>>,
     scan: Option<Scan>,
@@ -58,7 +60,7 @@ impl Library {
             icons_service: WinApps::new(),
             installed: Vec::new(),
             running: Vec::new(),
-            frames: HashMap::new(),
+            locations: HashMap::new(),
             icons: HashMap::new(),
             scan: None,
             last_scan: None,
@@ -70,8 +72,8 @@ impl Library {
         &self.running
     }
 
-    pub(crate) fn frame(&self, window: WindowKey) -> Option<Rect> {
-        self.frames.get(&window).copied()
+    pub(crate) fn location(&self, window: WindowKey) -> Option<&(Rect, String)> {
+        self.locations.get(&window)
     }
 
     /// 只给测试：塞一份现成的 App 列表进去（真机构造要走 COM，测试里不要碰）。
@@ -89,7 +91,7 @@ impl Library {
         if self.scan.is_some() {
             return false;
         }
-        if force || !self.scanned_once {
+        if force {
             return true;
         }
         self.last_scan
@@ -103,23 +105,34 @@ impl Library {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        self.scan = Some(Scan { rx });
-        std::thread::Builder::new()
+        self.last_scan = Some(Instant::now());
+        match std::thread::Builder::new()
             .name("snug-app-scan".to_string())
             .spawn(move || {
                 let service = WinApps::new();
                 let installed = service.scan_installed_apps();
                 let running = service.running_apps();
-                let frames = running
+                let monitors = WinDisplay::new().active_monitors();
+                let locations = running
                     .iter()
                     .flat_map(|app| &app.windows)
                     .filter_map(|window| {
-                        snug_win::window::frame_of(window.key.handle).map(|frame| (window.key, frame))
+                        // MonitorFromWindow also resolves a minimized window's restored location.
+                        let bounds = WinDesktop.monitor_rect_of(window.key.handle)?;
+                        let monitor = monitors.iter().find(|m| m.bounds == bounds)?;
+                        let name = if monitor.friendly_name == monitor.device_name {
+                            monitor.device_name.trim_start_matches(r"\\.\").to_owned()
+                        } else {
+                            monitor.friendly_name.clone()
+                        };
+                        Some((window.key, (bounds, name)))
                     })
                     .collect();
-                let _ = tx.send(ScanResult { installed, running, frames });
-            })
-            .ok();
+                let _ = tx.send(ScanResult { installed, running, locations });
+            }) {
+            Ok(_) => self.scan = Some(Scan { rx }),
+            Err(error) => crate::warn!("资源库：无法启动扫描线程，稍后重试：{error}"),
+        }
     }
 
     /// 每帧收一次扫描结果。
@@ -128,7 +141,7 @@ impl Library {
 
         let Some(scan) = &self.scan else { return };
         match scan.rx.try_recv() {
-            Ok(ScanResult { installed, running, frames }) => {
+            Ok(ScanResult { installed, running, locations }) => {
                 crate::info!(
                     "资源库：{} 个已安装 App、{} 个运行中",
                     installed.len(),
@@ -136,7 +149,7 @@ impl Library {
                 );
                 self.installed = installed;
                 self.running = running;
-                self.frames = frames;
+                self.locations = locations;
                 self.last_scan = Some(Instant::now());
                 self.scanned_once = true;
                 self.scan = None;
@@ -144,6 +157,7 @@ impl Library {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
                 crate::warn!("资源库：扫描线程异常结束");
+                self.last_scan = Some(Instant::now());
                 self.scan = None;
             }
         }
@@ -229,6 +243,19 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_first_scan_waits_before_an_automatic_retry() {
+        let mut library = Library::new();
+        let (sender, rx) = std::sync::mpsc::channel();
+        drop(sender);
+        library.scan = Some(Scan { rx });
+        library.poll();
+        assert!(!library.needs_scan(false));
+        assert!(library.needs_scan(true));
+        library.last_scan = Some(Instant::now() - RESCAN_INTERVAL);
+        assert!(library.needs_scan(false));
+    }
 
     fn app(id: &str, name: &str) -> AppInfo {
         AppInfo {

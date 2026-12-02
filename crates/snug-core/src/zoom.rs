@@ -10,6 +10,22 @@ pub const MIN_STEPS: i32 = -4;
 pub const MAX_STEPS: i32 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomGroup {
+    Phone,
+    Tablet,
+}
+
+impl ZoomGroup {
+    pub(crate) fn for_device(kind: crate::phone_models::DeviceKind) -> Self {
+        use crate::phone_models::DeviceKind;
+        match kind {
+            DeviceKind::Phone => Self::Phone,
+            DeviceKind::Tablet | DeviceKind::Computer => Self::Tablet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZoomScope {
     /// 字号存在窗口里，窗口关掉即消失。
     LiveWindow,
@@ -51,19 +67,28 @@ pub fn is_zoomable(app_id: Option<&str>) -> bool {
 pub struct ZoomBook {
     #[serde(rename = "remembered", default)]
     pub remembered: HashMap<String, i32>,
+    #[serde(default)]
+    tablet: HashMap<String, i32>,
 }
 
 impl ZoomBook {
     /// 该 App 记住的级数；不支持调字号的返回 0。
     pub fn steps_for(&self, app_id: Option<&str>, default_steps: i32) -> i32 {
+        self.steps_in(ZoomGroup::Phone, app_id, default_steps)
+    }
+
+    pub(crate) fn steps_in(&self, group: ZoomGroup, app_id: Option<&str>, default_steps: i32) -> i32 {
         let Some(id) = app_id else {
             return 0;
         };
         if !is_zoomable(Some(id)) {
             return 0;
         }
-        let raw = self
-            .remembered
+        let entries = match group {
+            ZoomGroup::Phone => &self.remembered,
+            ZoomGroup::Tablet => &self.tablet,
+        };
+        let raw = entries
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(id))
             .map(|(_, v)| *v)
@@ -72,21 +97,40 @@ impl ZoomBook {
     }
 
     pub fn remember(&mut self, steps: i32, app_id: &str) {
+        self.remember_in(ZoomGroup::Phone, steps, app_id);
+    }
+
+    fn entries_mut(&mut self, group: ZoomGroup) -> &mut HashMap<String, i32> {
+        match group {
+            ZoomGroup::Phone => &mut self.remembered,
+            ZoomGroup::Tablet => &mut self.tablet,
+        }
+    }
+
+    pub(crate) fn remember_in(&mut self, group: ZoomGroup, steps: i32, app_id: &str) {
+        let entries = self.entries_mut(group);
         // 与 C# 的大小写不敏感字典一致：已有同名键时复用它的写法。
-        if let Some(key) = self
-            .remembered
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case(app_id))
-            .cloned()
+        if let Some(value) = entries
+            .iter_mut()
+            .find(|(key, _)| key.eq_ignore_ascii_case(app_id))
+            .map(|(_, value)| value)
         {
-            self.remembered.insert(key, steps.clamp(MIN_STEPS, MAX_STEPS));
+            *value = steps.clamp(MIN_STEPS, MAX_STEPS);
             return;
         }
-        self.remembered.insert(app_id.to_string(), steps.clamp(MIN_STEPS, MAX_STEPS));
+        entries.insert(app_id.to_string(), steps.clamp(MIN_STEPS, MAX_STEPS));
     }
 
     pub fn forget_all(&mut self) {
         self.remembered.clear();
+        self.tablet.clear();
+    }
+
+    pub(crate) fn forget_group(&mut self, group: ZoomGroup) -> bool {
+        let entries = self.entries_mut(group);
+        let changed = !entries.is_empty();
+        entries.clear();
+        changed
     }
 }
 
@@ -140,5 +184,16 @@ mod tests {
         assert!(json.contains("\"remembered\""), "json={json}");
         let back: ZoomBook = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.steps_for(Some("code.exe"), 0), 4);
+    }
+
+    #[test]
+    fn legacy_app_memory_belongs_to_phones_and_new_memory_roundtrips_separately() {
+        let mut book: ZoomBook = serde_json::from_str(r#"{"remembered":{"Code.exe":4}}"#).unwrap();
+        assert_eq!(book.steps_in(ZoomGroup::Phone, Some("code.exe"), 2), 4);
+        assert_eq!(book.steps_in(ZoomGroup::Tablet, Some("code.exe"), 0), 0);
+        book.remember_in(ZoomGroup::Tablet, -1, "code.EXE");
+        let restored: ZoomBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert_eq!(restored.steps_in(ZoomGroup::Phone, Some("Code.exe"), 2), 4);
+        assert_eq!(restored.steps_in(ZoomGroup::Tablet, Some("Code.exe"), 0), -1);
     }
 }

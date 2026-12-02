@@ -1,0 +1,2 @@
+# The font pack verifier compares these files byte-for-byte with the upstream licenses.
+crates/snug-app/assets/fonts/licenses/*.txt text eol=lf

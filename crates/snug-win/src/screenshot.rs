@@ -35,7 +35,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::UI::WindowsAndMessaging::PW_RENDERFULLCONTENT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, HWND_MESSAGE, PW_RENDERFULLCONTENT,
+};
 
 // `PrintWindow` 被 windows crate 放在 `Win32::Storage::Xps` 下，为一处截图多开一个
 // feature 不划算，这里直接声明（签名与 user32 导出一致）。
@@ -463,6 +465,10 @@ pub trait ScreenshotSystem: Send + Sync {
     fn window_rect(&self, handle: u64) -> Option<Rect>;
     /// DWM 可见边框（取不到返回 `None`，调用方退回 `window_rect`）。
     fn visible_bounds(&self, handle: u64) -> Option<Rect>;
+    /// 当前窗口在桌面上可抓取的区域。隐藏、最小化或已失效的窗口没有屏幕像素。
+    fn screen_bounds(&self, handle: u64) -> Option<Rect> {
+        self.visible_bounds(handle).or_else(|| self.window_rect(handle))
+    }
     /// `PrintWindow`：返回自上而下的 BGRA，`width * height * 4` 字节。
     fn print_window(&self, handle: u64, width: i32, height: i32) -> Option<Vec<u8>>;
     /// 屏幕区域 BitBlt：同样返回 BGRA。
@@ -492,13 +498,12 @@ impl WinScreenshot {
 
     /// 抓某个窗口（C# `CaptureAsync`）：先 `PrintWindow`，失败退屏幕 BitBlt。
     pub fn capture_window(&self, window: WindowKey) -> Result<CapturedImage, CaptureError> {
-        let pid = self
-            .system
-            .window_pid(window.handle)
-            .ok_or(CaptureError::new(CaptureFailure::WindowGone))?;
-        if pid != window.pid {
-            return Err(CaptureError::new(CaptureFailure::WindowGone));
-        }
+        let check_owner = || {
+            (self.system.window_pid(window.handle) == Some(window.pid))
+                .then_some(())
+                .ok_or(CaptureError::new(CaptureFailure::WindowGone))
+        };
+        check_owner()?;
         let raw = self
             .system
             .window_rect(window.handle)
@@ -510,7 +515,9 @@ impl WinScreenshot {
         let width = raw.width.round() as i32;
         let height = raw.height.round() as i32;
 
-        if let Some(bgra) = self.system.print_window(window.handle, width, height) {
+        let printed = self.system.print_window(window.handle, width, height);
+        check_owner()?;
+        if let Some(bgra) = printed {
             if bgra.len() == width as usize * height as usize * 4 {
                 let (x, y, crop_width, crop_height) = visible_crop(visible, raw, width, height);
                 let image = PixelImage::new(width, height, bgra_to_opaque_rgba(&bgra))
@@ -521,7 +528,9 @@ impl WinScreenshot {
             }
         }
 
-        // PrintWindow 失败（C# 的 `CopyFromScreen` 分支）。
+        // PrintWindow may block while the target moves or disappears.
+        let visible = self.system.screen_bounds(window.handle)
+            .ok_or(CaptureError::new(CaptureFailure::Unavailable))?;
         let width = 1.max(round_ties_even(visible.width) as i32);
         let height = 1.max(round_ties_even(visible.height) as i32);
         let left = round_ties_even(visible.x) as i32;
@@ -530,6 +539,10 @@ impl WinScreenshot {
             .system
             .copy_from_screen(left, top, width, height)
             .ok_or(CaptureError::new(CaptureFailure::Unavailable))?;
+        check_owner()?;
+        if self.system.screen_bounds(window.handle) != Some(visible) {
+            return Err(CaptureError::new(CaptureFailure::Unavailable));
+        }
         captured_from_bgra(width, height, &bgra).ok_or(CaptureError::new(CaptureFailure::Unavailable))
     }
 
@@ -727,7 +740,7 @@ impl WinScreens {
 impl ScreenshotSystem for WinScreens {
     fn window_pid(&self, handle: u64) -> Option<i32> {
         use crate::window::WindowApi;
-        WindowApi::probe(&crate::window::WinDesktop, handle).map(|probe| probe.pid)
+        WindowApi::window_pid(&crate::window::WinDesktop, handle)
     }
 
     fn window_rect(&self, handle: u64) -> Option<Rect> {
@@ -738,6 +751,15 @@ impl ScreenshotSystem for WinScreens {
     fn visible_bounds(&self, handle: u64) -> Option<Rect> {
         use crate::window::WindowApi;
         WindowApi::visible_bounds(&crate::window::WinDesktop, handle)
+    }
+
+    fn screen_bounds(&self, handle: u64) -> Option<Rect> {
+        use crate::window::{WinDesktop, WindowApi};
+        let probe = WinDesktop.probe(handle)?;
+        if !probe.visible || probe.minimized || probe.cloak_flags != 0 {
+            return None;
+        }
+        self.visible_bounds(handle)
     }
 
     fn print_window(&self, handle: u64, width: i32, height: i32) -> Option<Vec<u8>> {
@@ -765,30 +787,53 @@ impl ScreenshotSystem for WinScreens {
     }
 
     fn write_clipboard(&self, dib: &[u8], png: &[u8]) -> bool {
-        unsafe {
-            if OpenClipboard(None).is_err() {
-                return false;
-            }
+        // EmptyClipboard assigns ownership to the window passed to OpenClipboard.
+        // Screenshot jobs run on a worker thread without a visible application window.
+        with_clipboard_owner(|owner| unsafe {
+            if OpenClipboard(Some(owner)).is_err() { return false; }
             let mut ok = EmptyClipboard().is_ok();
             if ok {
                 ok = Self::set_clipboard_bytes(CF_DIB.0 as u32, dib);
             }
             if ok {
                 let png_format = RegisterClipboardFormatW(w!("PNG"));
-                if png_format != 0 {
-                    ok = Self::set_clipboard_bytes(png_format, png);
-                }
+                ok = png_format != 0 && Self::set_clipboard_bytes(png_format, png);
             }
             let _ = CloseClipboard();
             ok
-        }
+        })
     }
+}
+
+fn with_clipboard_owner(write: impl FnOnce(HWND) -> bool) -> bool {
+    let Ok(window) = (unsafe {
+        CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+    }) else { return false };
+    let result = write(window);
+    let _ = unsafe { DestroyWindow(window) };
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn screenshot_clipboard_owner_exists_only_for_the_write() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow, IsWindowVisible};
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let mut handle = HWND::default();
+        assert!(with_clipboard_owner(|window| {
+            handle = window;
+            unsafe {
+                IsWindow(Some(window)).as_bool() && !IsWindowVisible(window).as_bool()
+                    && GetWindowThreadProcessId(window, None) == GetCurrentThreadId()
+            }
+        }));
+        assert!(!unsafe { IsWindow(Some(handle)) }.as_bool());
+    }
 
     #[test]
     fn projection_caps_either_orientation_without_upscaling() {
@@ -913,6 +958,8 @@ mod tests {
     #[derive(Default)]
     struct FakeScreens {
         pid: Option<i32>,
+        pid_reads: Mutex<std::collections::VecDeque<Option<i32>>>,
+        visible_reads: Mutex<std::collections::VecDeque<Rect>>,
         rect: Option<Rect>,
         visible: Option<Rect>,
         printed: Option<Vec<u8>>,
@@ -924,7 +971,7 @@ mod tests {
 
     impl ScreenshotSystem for FakeScreens {
         fn window_pid(&self, _handle: u64) -> Option<i32> {
-            self.pid
+            self.pid_reads.lock().unwrap().pop_front().unwrap_or(self.pid)
         }
 
         fn window_rect(&self, _handle: u64) -> Option<Rect> {
@@ -932,7 +979,7 @@ mod tests {
         }
 
         fn visible_bounds(&self, _handle: u64) -> Option<Rect> {
-            self.visible
+            self.visible_reads.lock().unwrap().pop_front().or(self.visible)
         }
 
         fn print_window(&self, _handle: u64, _width: i32, _height: i32) -> Option<Vec<u8>> {
@@ -973,6 +1020,46 @@ mod tests {
             service.capture_window(window(7, 1)).unwrap_err().failure,
             CaptureFailure::Unavailable
         );
+    }
+
+    #[test]
+    fn capture_discards_pixels_when_the_original_window_is_gone() {
+        let bounds = Rect::new(100.0, 100.0, 1.0, 1.0);
+        for printed in [Some(solid(1, 1, [0; 4])), None] {
+            let fake = FakeScreens {
+                pid: Some(8),
+                pid_reads: Mutex::new([Some(7)].into()),
+                rect: Some(bounds),
+                printed,
+                screen: Some(solid(1, 1, [0; 4])),
+                ..Default::default()
+            };
+            let calls = fake.screen_calls.clone();
+            let service = WinScreenshot::with_system(Box::new(fake));
+            assert_eq!(service.capture_window(window(7, 1)).unwrap_err().failure, CaptureFailure::WindowGone);
+            assert!(calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn fallback_uses_current_bounds_and_discards_pixels_if_the_window_moves_again() {
+        let before = Rect::new(100.0, 100.0, 1.0, 1.0);
+        let after = Rect::new(200.0, 200.0, 1.0, 1.0);
+        for moved_during_copy in [false, true] {
+            let fake = FakeScreens {
+                pid: Some(7),
+                rect: Some(before),
+                visible_reads: Mutex::new([before, after].into()),
+                visible: Some(if moved_during_copy { before } else { after }),
+                screen: Some(solid(1, 1, [0; 4])),
+                ..Default::default()
+            };
+            let calls = fake.screen_calls.clone();
+            let service = WinScreenshot::with_system(Box::new(fake));
+            let result = service.capture_window(window(7, 1));
+            assert_eq!(*calls.lock().unwrap(), vec![(200, 200, 1, 1)]);
+            assert_eq!(result.is_ok(), !moved_during_copy);
+        }
     }
 
     #[test]

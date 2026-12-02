@@ -16,7 +16,7 @@ pub enum LibraryAction {
     CloseWindow(WindowInfo),
     ReturnPlaced,
     RestorePlaced,
-    ClearPrimary,
+    SwitchToTouch,
     ZoomIn,
     ZoomOut,
     Settings,
@@ -165,9 +165,15 @@ fn icon_button(
             },
         );
     }
+    let caption = match glyph {
+        Glyph::NewWindow => "新建",
+        Glyph::Quit => "退出",
+        Glyph::Phone => "屏幕",
+        _ => label,
+    };
     paint_glyph(
         ui.painter(),
-        rect,
+        rect.translate(egui::vec2(0.0, -6.0)),
         glyph,
         if matches!(glyph, Glyph::Phone) {
             palette.accent
@@ -175,6 +181,8 @@ fn icon_button(
             palette.text_weak
         },
     );
+    ui.painter().text(rect.center() + egui::vec2(0.0, 13.0), egui::Align2::CENTER_CENTER,
+        caption, egui::FontId::proportional(11.0), palette.text);
     response.on_hover_text(label)
 }
 
@@ -197,12 +205,10 @@ enum Tab {
 enum Confirm {
     Quit(i32),
     Close(WindowKey),
-    Dismiss,
 }
 
 #[derive(Default)]
 pub struct MobileLibraryUi {
-    pub(crate) is_primary_screen: bool,
     tab: Tab,
     searching: bool,
     focus_search: bool,
@@ -367,13 +373,6 @@ impl MobileLibraryUi {
         if !valid {
             self.confirming = None;
         }
-    }
-
-    /// Enter the same inline confirmation used by the screen menu.
-    pub fn request_dismiss(&mut self) {
-        self.searching = false;
-        self.query.clear();
-        self.confirming = Some(Confirm::Dismiss);
     }
 
     /// Select a page for the read-only preview command-line entry point.
@@ -817,6 +816,12 @@ impl MobileLibraryUi {
                 }
             });
         });
+        if !placed.zoomable() {
+            ui.label("此应用使用自己的字号设置。");
+            ui.collapsing("为什么不能在这里调字号？", |ui| {
+                ui.label("Snug 为已适配的终端和编辑器调整字号。浏览器可用 Ctrl + 加号或减号缩放网页；其他应用请在“视图”或“设置”中调整。");
+            });
+        }
     }
 
     fn running_page(
@@ -1166,10 +1171,9 @@ impl MobileLibraryUi {
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.horizontal(|ui| {
                                 let preview_width = if preview { 88.0 } else { 0.0 };
-                                let unpin = self.is_primary_screen && !preview;
-                                let unpin_width = if unpin { 82.0 } else { 0.0 };
+                                let settings_width = 80.0;
                                 let width =
-                                    (ui.available_width() - TARGET - preview_width - unpin_width).max(0.0);
+                                    (ui.available_width() - TARGET - preview_width - settings_width).max(0.0);
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(width, TARGET),
                                     egui::Sense::click(),
@@ -1208,8 +1212,8 @@ impl MobileLibraryUi {
                                         action = Some(LibraryAction::ReturnPlaced);
                                     }
                                 }
-                                if unpin && ui.add_sized([unpin_width, TARGET], egui::Button::new("取消主屏")).clicked() {
-                                    action = Some(LibraryAction::ClearPrimary);
+                                if ui.add_sized([settings_width, TARGET], egui::Button::new("屏幕设置")).clicked() {
+                                    action = Some(LibraryAction::Settings);
                                 }
                                 if preview
                                     && ui
@@ -1240,37 +1244,6 @@ impl MobileLibraryUi {
                                     action = Some(LibraryAction::Screens);
                                 }
                             });
-                            if self.confirming == Some(Confirm::Dismiss) {
-                                ui.label(
-                                    egui::RichText::new("退出这块屏并还原窗口？连连控和 CrossDesk 会保留屏幕供再次选取。")
-                                        .size(13.0),
-                                );
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .add_sized(
-                                            [56.0, TARGET],
-                                            egui::Button::new("取消").frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.confirming = None;
-                                    }
-                                    if ui
-                                        .add_sized(
-                                            [112.0, TARGET],
-                                            egui::Button::new(
-                                                egui::RichText::new("确认退出屏幕")
-                                                    .size(13.0)
-                                                    .color(ui.visuals().error_fg_color),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        action = Some(LibraryAction::Dismiss);
-                                    }
-                                });
-                            }
                         });
                     }
                     if let Some(work) = &state.work {
@@ -1685,15 +1658,7 @@ mod tests {
         let mut library = fixture();
         let state = DeskState::default();
         let size = egui::vec2(320.0, 800.0);
-        let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
-        for label in ["新建", "退出", "关闭", "设置", "退出屏幕"] {
-            assert!(
-                output
-                    .shapes
-                    .iter()
-                    .all(|shape| text_rect(&shape.shape, label).is_none())
-            );
-        }
+        assert_eq!(click("屏幕设置", &ctx, &mut view, &mut library, &state, size), Some(LibraryAction::Settings));
         assert_eq!(
             click_id(
                 control_id("new-window", 991234),
@@ -1796,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn quitting_and_dismissing_require_inline_confirmation_and_can_be_cancelled() {
+    fn quitting_requires_inline_confirmation_and_can_be_cancelled() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
         let mut view = MobileLibraryUi::default();
@@ -1833,12 +1798,6 @@ mod tests {
         assert_eq!(
             click("确认退出", &ctx, &mut view, &mut library, &state, size),
             Some(LibraryAction::QuitApp(library.running()[0].clone()))
-        );
-        view.request_dismiss();
-        assert_eq!(view.confirming, Some(Confirm::Dismiss));
-        assert_eq!(
-            click("确认退出屏幕", &ctx, &mut view, &mut library, &state, size),
-            Some(LibraryAction::Dismiss)
         );
     }
 

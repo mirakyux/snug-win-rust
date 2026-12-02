@@ -156,6 +156,7 @@ impl SettingsWindow {
                 }
             });
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+            changed |= super::super::screen_behavior_controls(ui, &mut screen);
             changed |= self.edit_model(ui, &mut screen);
 
             let draft = self

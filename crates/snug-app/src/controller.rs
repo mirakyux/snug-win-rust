@@ -261,7 +261,7 @@ pub(crate) struct TouchPane {
 impl TouchPane {
     pub(crate) fn for_display(state: &DeskState, full: Rect, panel: Rect) -> Option<Self> {
         let display = state.display_id?;
-        if state.screen_phase != PhoneScreenPhase::Ready { return None; }
+        if state.screen_phase != PhoneScreenPhase::Ready || state.behavior == snug_core::ScreenBehavior::Computer { return None; }
         let application = !state.list_visible && state.placed.is_some();
         let browser = application && state.placed.as_ref().and_then(|placed| placed.window.app_id.as_deref())
             .is_some_and(snug_win::touch::is_browser_exe);
@@ -370,6 +370,7 @@ impl Controller {
         let options = DeskSetOptions {
             timeline: None,
             default_zoom: config.zoom_steps,
+            tablet_default_zoom: config.tablet_zoom_steps,
             events,
         };
 
@@ -731,9 +732,6 @@ impl Controller {
                         if asklink_active != previous_sources[3] || asklink_ended && asklink_active {
                             crate::info!("连连控：{}", if asklink_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
                         }
-                        if asklink_active != previous_sources[3] || asklink_ended && asklink_active {
-                            crate::info!("连连控：{}", if asklink_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
-                        }
                         if sunlogin_active != previous_sources[2] || sunlogin_ended && sunlogin_active {
                             crate::info!("向日葵：{}", if sunlogin_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
                         }
@@ -1075,7 +1073,12 @@ impl Controller {
             *stored = config.clone();
             self.screen_policy_changed.store(true, Ordering::Release);
         }
-        self.set_default_zoom(config.zoom_steps);
+        let phone_zoom = config.zoom_steps;
+        let tablet_zoom = config.tablet_zoom_steps;
+        self.enqueue(move |desks| {
+            desks.set_default_zoom(phone_zoom);
+            desks.set_tablet_default_zoom(tablet_zoom);
+        });
     }
 
     pub(crate) fn unpin_screen(&self, config: &AppConfig, id: &str) {
@@ -1194,11 +1197,6 @@ impl Controller {
     fn wants_phone_display(&self) -> bool {
         let mode = self.config.lock().map(|config| config.phone_screen_mode());
         mode.is_ok_and(|mode| wants_phone_display(mode, self.in_session()))
-    }
-
-    /// 默认字号档位（设置窗的 zoom 滑杆）。
-    pub fn set_default_zoom(&self, steps: i32) {
-        self.enqueue(move |desks| desks.set_default_zoom(steps));
     }
 
     pub fn restore_placed(&self, screen_id: Option<&str>) {
@@ -1374,9 +1372,12 @@ impl Controller {
 
     pub fn focus_window(&self, key: snug_core::windows::WindowKey, screen: Rect) {
         use snug_core::desk::services::WindowControl;
+        use snug_win::window::{WinDesktop, WindowApi};
         self.enqueue(move |_| {
             let windows = snug_win::WinWindows::new();
-            if windows.look(key).is_some_and(|window| !window.minimized && screen.contains(window.frame.center())) {
+            if windows.look(key).is_some_and(|window| !window.minimized)
+                && WinDesktop.monitor_rect_of(key.handle).is_some_and(|bounds| screen.contains(bounds.center()))
+            {
                 windows.focus(key);
             }
         });

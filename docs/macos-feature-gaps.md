@@ -1,6 +1,10 @@
 # macOS 原版功能跟进清单
 
-2026 年 12 月 2 日核对了 macOS Snug v2.11.2。该版修复部分手机和平板横屏连接时字号过小的问题，成因与同时登记的两个 HiDPI 档位有关。Windows 版建屏时只向驱动登记当前选择的物理分辨率，已用回归测试核对默认及自定义分辨率的登记结果。下表保留 Windows v1.5.0 的功能与验收记录。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.2) · [Windows 建屏配置](../crates/snug-core/src/screen_plan.rs)
+## Windows v1.5.1 候选版
+
+- macOS v2.12.0 加入了逐屏选择触摸或桌面模式。Windows 候选版支持在桌面设置、触摸屏设置和桌面模式资源库中切换。同屏切换、归还失败后的重试和保留虚拟屏编号已有回归测试。真实远控连接中的手势、键鼠和焦点仍待双端验证。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.12.0)
+- 手机和平板的默认字号及应用记忆分开保存。旧的默认字号和应用记忆会用于手机，电脑的触摸模式使用平板档。桌面资源库按窗口位置分组，显示屏幕名称和最小化状态。
+- macOS v2.11.2 修复的横屏字号问题与同时登记的两个 HiDPI 档位有关。Windows 版建屏时只向驱动登记当前选择的物理分辨率，已用回归测试核对默认及自定义分辨率的登记结果。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.2) · [Windows 建屏配置](../crates/snug-core/src/screen_plan.rs)
 
 ## Windows v1.5.0 功能跟进
 
