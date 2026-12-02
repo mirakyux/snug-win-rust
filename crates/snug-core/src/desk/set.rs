@@ -489,6 +489,13 @@ impl DeskSet {
         }
     }
 
+    pub fn finish_disconnected_session(&self, keep_windows: bool, pin: Option<&str>) {
+        let pin = pin.map(DeskHub::key);
+        for (id, desk) in &self.desks {
+            desk.queue_session_cleanup(keep_windows || pin.as_ref() == Some(id), true);
+        }
+    }
+
     /// 把一行日志送进 set 级的 log 通道（`DeskSetEvents::log`）。
     fn log(&self, message: impl Into<String>) {
         if let Some(sink) = &self.events.log {
@@ -1542,6 +1549,35 @@ mod tests {
         assert_eq!(harness.windows.frame_of(key), Some(original));
         assert_eq!(harness.displays.create_calls().len(), 1);
         assert_eq!(harness.displays.retire_calls(), 0);
+    }
+
+    #[test]
+    fn queued_disconnect_leaves_the_reconnected_window_in_place() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_remote(true);
+        harness.set.set_wishes(vec![harness.wish("a")]);
+        harness.set.idle();
+        let key = WindowKey::new(45, 0x103);
+        let original = Rect::new(10.0, 20.0, 900.0, 600.0);
+        harness.windows.insert(key, original);
+        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness.set.idle();
+        let placed = harness.windows.frame_of(key);
+        assert_ne!(placed, Some(original));
+
+        let (release, wait) = std::sync::mpsc::channel();
+        harness.set.lane.run(move |_| wait.recv().unwrap());
+        harness.set.set_remote(false);
+        harness.set.finish_disconnected_session(false, None);
+        harness.set.set_remote(true);
+        release.send(()).unwrap();
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), placed);
+        assert!(harness.set.state_of("a").unwrap().placed.is_some());
+
+        harness.set.restore_cached_screen("a");
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
     }
 
     #[test]

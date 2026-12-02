@@ -174,6 +174,63 @@ fn verified_desktop_sources(outputs: &[Output]) -> bool {
     sources.values().filter(|(position, _, _)| *position == [0, 0]).count() == 1
 }
 
+/// CCD lists every target in a cloned source. GDI can collapse the primary
+/// source to a single monitor and hide the connector we are about to release.
+pub(super) fn can_retire_connector(id: u32) -> bool {
+    let Ok((paths, modes)) = query_display_config(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE)
+        else { return false; };
+    let mut possible_primary = Vec::new();
+    let mut physical_primary = Vec::new();
+    for path in &paths {
+        let source = endpoint(path.sourceInfo.adapterId, path.sourceInfo.id);
+        let target = endpoint(path.targetInfo.adapterId, path.targetInfo.id);
+        let (index, _) = mode_indices(path);
+        let position = modes.get(index).filter(|mode| {
+            mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE && endpoint(mode.adapterId, mode.id) == source
+        }).map(|mode| {
+            let point = unsafe { mode.Anonymous.sourceMode.position };
+            [point.x, point.y]
+        });
+        if position.is_some_and(|point| point != [0, 0]) { continue; }
+        let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: std::mem::size_of_val(&info) as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        };
+        let interface = if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0 {
+            from_wide(&info.monitorDevicePath)
+        } else {
+            String::new()
+        };
+        if !primary_path_excludes_connector(&interface, id, virtual_display_id_from_device_path) {
+            possible_primary.push((source, target));
+        } else if path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0 && path.targetInfo.targetAvailable.as_bool()
+            && physical_target(path, &interface)
+        {
+            physical_primary.push((source, target));
+        }
+    }
+    removal_preserves_primary(&possible_primary, &physical_primary)
+}
+
+fn removal_preserves_primary(possible: &[(Endpoint, Endpoint)], physical: &[(Endpoint, Endpoint)]) -> bool {
+    possible.iter().all(|(source, target)| {
+        physical.iter().any(|(other_source, other_target)| other_source == source && other_target != target)
+    })
+}
+
+fn primary_path_excludes_connector(interface: &str, id: u32, read_id: impl FnOnce(&str) -> Option<u32>) -> bool {
+    if interface.is_empty() { return false; }
+    if !interface.get(..CHERRY_MONITOR_INTERFACE_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(CHERRY_MONITOR_INTERFACE_PREFIX))
+    {
+        return true;
+    }
+    read_id(interface).is_some_and(|connector| connector != id)
+}
+
 struct NativeDesktop {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
@@ -595,6 +652,30 @@ mod tests {
             scaling: 1,
             refresh: [60, 1],
         }
+    }
+
+    #[test]
+    fn primary_clone_targets_can_only_exclude_provably_distinct_connectors() {
+        let physical = r"\\?\DISPLAY#DEL428B#first";
+        let virtual_path = format!("{CHERRY_MONITOR_INTERFACE_PREFIX}second{CHERRY_MONITOR_INTERFACE_SUFFIX}");
+        assert!(primary_path_excludes_connector(physical, 2, |_| panic!("unrelated target")));
+        assert!(primary_path_excludes_connector(&virtual_path, 2, |_| Some(1)));
+        assert!(!primary_path_excludes_connector(&virtual_path, 2, |_| Some(2)));
+        assert!(!primary_path_excludes_connector(&virtual_path, 2, |_| None));
+        assert!(!primary_path_excludes_connector("", 2, |_| panic!("unidentified target")));
+    }
+
+    #[test]
+    fn sole_virtual_primary_waits_but_its_physical_clone_can_stay_online() {
+        let source = (4, 0, 1);
+        let virtual_target = (5, 0, 7);
+        let physical_target = (4, 0, 3);
+        let possible = [(source, virtual_target)];
+        assert!(!removal_preserves_primary(&possible, &[]));
+        assert!(removal_preserves_primary(&possible, &[(source, physical_target)]));
+        assert!(!removal_preserves_primary(&possible, &[((4, 0, 2), physical_target)]));
+        assert!(!removal_preserves_primary(&possible, &[(source, virtual_target)]));
+        assert!(removal_preserves_primary(&[], &[]), "offline connector");
     }
 
     fn plan() -> PrimaryPlan {

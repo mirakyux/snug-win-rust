@@ -354,13 +354,10 @@ pub fn pick_new_monitor(
     monitors: &[MonitorSnapshot],
     driver_id: u32,
 ) -> Option<MonitorSnapshot> {
-    let matches: Vec<&MonitorSnapshot> = monitors
-        .iter()
-        .filter(|m| !existing.contains(&normalized(&m.device_name)))
-        .filter(|m| m.virtual_display_id == Some(driver_id))
-        .take(2)
-        .collect();
-    (matches.len() == 1).then(|| matches[0].clone())
+    let mut matches = monitors.iter().filter(|m| m.virtual_display_id == Some(driver_id));
+    let found = matches.next()?;
+    (matches.next().is_none() && !existing.contains(&normalized(&found.device_name)))
+        .then(|| found.clone())
 }
 
 /// 建屏时下发给驱动的模式表（每个档位 60Hz，物理像素）。
@@ -392,6 +389,7 @@ fn normalized(name: &str) -> String {
 pub trait DisplayApi: Send {
     /// 当前在线的所有显示器。
     fn active_monitors(&self) -> Vec<MonitorSnapshot>;
+    fn can_retire_connector(&self, id: u32) -> bool;
     fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> { None }
     fn primary_container(&self, _monitor: &MonitorSnapshot) -> Option<String> { None }
     fn recovery_topology(&self, _target: u32, _present: bool, _owned: &[u32]) -> Option<Vec<String>> { None }
@@ -598,6 +596,7 @@ struct PhoneScreen<A: DisplayApi, V: VirtualDisplays> {
     /// Desktop retirement can finish before the driver can confirm removal.
     /// Keep unconfirmed IDs reserved even after their active mappings are gone.
     removals: HashMap<u32, RemoveDisposition>,
+    startup_retries: Vec<(u32, String)>,
     /// Request tokens guard both pending creations and confirmed V2 entries.
     owners: HashMap<u32, String>,
     /// PnP instance seen at Ready, pinned independently of the reusable connector and GDI name.
@@ -629,6 +628,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             last_modeset: None,
             maps,
             removals: HashMap::new(),
+            startup_retries: Vec::new(),
             owners: HashMap::new(),
             primary_containers: HashMap::new(),
             recovery: HashMap::new(),
@@ -643,15 +643,30 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
     }
 
     fn check_physical_displays(&self, before: &[MonitorSnapshot]) -> Result<(), String> {
+        self.confirm_display_topology(before, |_| Ok(())).map_err(|error| error.detail)
+    }
+
+    fn confirm_display_topology<T>(
+        &self,
+        before: &[MonitorSnapshot],
+        check_target: impl Fn(&[MonitorSnapshot]) -> Result<T, PhoneScreenException>,
+    ) -> Result<T, PhoneScreenException> {
         let deadline = Instant::now() + self.timings.physical_loss_confirmation;
-        while let Some(display) = lost_physical_display(before, &self.api.active_monitors()) {
+        loop {
+            let current = self.api.active_monitors();
+            let result = match lost_physical_display(before, &current) {
+                Some(display) => Err(PhoneScreenException::with_detail(
+                    PhoneScreenErrorKind::PhysicalDisplayLost,
+                    format!("实体屏 {} 已离线或原主屏身份发生变化", display.friendly_name),
+                )),
+                None => check_target(&current),
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(format!("实体屏 {} 已离线或原主屏身份发生变化", display.friendly_name));
+            if result.is_ok() || remaining.is_zero() {
+                return result;
             }
             sleep_for(remaining.min(Duration::from_millis(100)));
         }
-        Ok(())
     }
 
     /// 启动时清掉上次崩溃留下的虚拟屏（C# v1.3.0 `CleanupOrphansAsync`）。
@@ -685,13 +700,37 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         }
         let mut removed = Vec::new();
         for id in ids {
-            if self.retire(id) && !self.removals.contains_key(&id) {
+            let Ok(Some(owner)) = self.owner_of(id) else {
+                crate::warn(&format!("启动清理无法取得手机屏 #{id} 的归属凭据，已保留记录"));
+                continue;
+            };
+            if self.retire_owned(id, &owner) && !self.removals.contains_key(&id) {
                 removed.push(id);
+            } else if !self.startup_retries.iter().any(|entry| entry.0 == id) {
+                self.startup_retries.push((id, owner));
             }
         }
         if !removed.is_empty() {
             crate::info(&cleanup_log_line(&removed));
         }
+    }
+
+    fn retry_startup_orphans(&mut self) -> bool {
+        for (id, owner) in std::mem::take(&mut self.startup_retries) {
+            // A connector may have been reused since startup. Never adopt the
+            // newer receipt or retire a display that this process has created.
+            if self.owners.contains_key(&id) { continue; }
+            match self.owner_of(id) {
+                Ok(Some(current)) if current == owner => {
+                    if !self.retire_owned(id, &owner) {
+                        self.startup_retries.push((id, owner));
+                    }
+                }
+                Err(_) => self.startup_retries.push((id, owner)),
+                _ => {}
+            }
+        }
+        !self.startup_retries.is_empty()
     }
 
     /// 建屏（C# `CreateAsync`）。
@@ -941,24 +980,50 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                     .with_pending_display(candidate)
                 })?;
             }
-            let physical_error = |detail| PhoneScreenException::with_detail(
-                PhoneScreenErrorKind::PhysicalDisplayLost, detail,
-            );
-            let mode = self.check_physical_displays(&before_monitors).map_err(physical_error).and_then(|()| {
+            let independent_target = |current: &[MonitorSnapshot]| {
+                pick_new_monitor(&existing, current, candidate)
+                    .filter(|monitor| !monitor.is_primary)
+                    .ok_or_else(|| PhoneScreenException::with_detail(
+                        PhoneScreenErrorKind::NeverOnline,
+                        format!("手机屏 #{candidate} 未能确认为独立的扩展副屏"),
+                    ))
+            };
+            let ready = self.confirm_display_topology(&before_monitors, independent_target).and_then(|_| {
                 if !self.set_width(candidate, fit.base_width()) {
                     return Err(PhoneScreenException::with_detail(
                         PhoneScreenErrorKind::CreateFailed,
                         format!("手机屏 #{candidate} 未能应用并确认目标分辨率 {base_width}×{base_height} @ 60 Hz"),
                     ));
                 }
-                self.check_physical_displays(&before_monitors).map_err(physical_error)
+                // A modeset may briefly give the target a shared source or take it offline
+                // after mode readback. Confirm both sides in the same desktop snapshot.
+                self.confirm_display_topology(&before_monitors, |current| {
+                    let monitor = independent_target(current)?;
+                    let target = DisplayModeInfo {
+                        width: base_width, height: base_height, refresh_rate: 60.0, ..monitor.mode
+                    };
+                    if !resolution_matches(monitor.mode, target) {
+                        return Err(PhoneScreenException::with_detail(
+                            PhoneScreenErrorKind::CreateFailed,
+                            format!("手机屏 #{candidate} 就绪前活动模式已偏离 {base_width}×{base_height} @ 60 Hz"),
+                        ));
+                    }
+                    Ok(monitor)
+                })
             });
-            if let Err(error) = mode {
-                if !self.retire(candidate) {
-                    crate::warn(&format!("手机屏 #{candidate} 建屏失败后尚未下线，保留归属以便重试"));
+            let snapshot = match ready {
+                Ok(monitor) => monitor,
+                Err(error) => {
+                    if error.kind == PhoneScreenErrorKind::NeverOnline {
+                        self.api.record_monitor_timeout(candidate);
+                    }
+                    if !self.retire(candidate) {
+                        crate::warn(&format!("手机屏 #{candidate} 建屏失败后尚未下线，保留归属以便重试"));
+                    }
+                    return Err(error.with_pending_display(candidate));
                 }
-                return Err(error.with_pending_display(candidate));
-            }
+            };
+            lock_maps(&self.maps).device_names.insert(candidate, snapshot.device_name.clone());
             self.remember_ready_display(candidate, vdd_name);
             if let Some(container) = self.api.primary_container(&snapshot) {
                 self.primary_containers.insert(candidate, container);
@@ -1151,6 +1216,10 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             ));
             return false;
         };
+        self.retire_owned(display_id, &owner_token)
+    }
+
+    fn retire_owned(&mut self, display_id: u32, owner_token: &str) -> bool {
         let device_name = {
             let maps = lock_maps(&self.maps);
             maps.device_names.get(&display_id).cloned()
@@ -1163,13 +1232,16 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         if self.removals.get(&display_id) == Some(&RemoveDisposition::NotOwned)
             || (!online && self.removals.get(&display_id) == Some(&RemoveDisposition::Confirmed))
         {
-            if !self.finish_retirement(display_id, &owner_token) {
+            if !self.finish_retirement(display_id, owner_token) {
                 return false;
             }
             self.restore_cursor_if_stranded();
             return true;
         }
-        let removed = self.ipc.remove_owned(&[display_id], &owner_token);
+        if !self.api.can_retire_connector(display_id) {
+            return false;
+        }
+        let removed = self.ipc.remove_owned(&[display_id], owner_token);
         match removed {
             Ok(disposition) => {
                 self.removals.insert(display_id, disposition);
@@ -1190,7 +1262,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 || !retirement_is_online(
                 &self.api.active_monitors(), display_id, device_name.as_deref(),
             ) {
-                if !self.finish_retirement(display_id, &owner_token) {
+                if !self.finish_retirement(display_id, owner_token) {
                     return false;
                 }
                 self.restore_cursor_if_stranded();
@@ -2293,7 +2365,9 @@ impl WinDisplay {
 
             let mut width = bounds.width as i32;
             let mut height = bounds.height as i32;
-            let mut refresh_rate = 60.0;
+            let virtual_display_id = source.and_then(|source| source.virtual_display_id);
+            // A missing VDD readback must not satisfy the 60 Hz readiness check.
+            let mut refresh_rate = if virtual_display_id.is_some() { 0.0 } else { 60.0 };
             let wide_name = to_wide(&device_name);
             let mut dev_mode = DEVMODEW::default();
             dev_mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
@@ -2335,8 +2409,6 @@ impl WinDisplay {
                 .get(&normalized(&device_name))
                 .cloned()
                 .unwrap_or_default();
-            let virtual_display_id = source.and_then(|source| source.virtual_display_id);
-
             let monitor = MonitorSnapshot {
                 stable_id: stable_id(&device_name, adapter_id, source_id),
                 device_name,
@@ -2366,6 +2438,9 @@ impl WinDisplay {
 }
 
 impl DisplayApi for WinDisplay {
+    fn can_retire_connector(&self, id: u32) -> bool {
+        primary::can_retire_connector(id)
+    }
     fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> {
         uu_super::detect(self)
     }
@@ -2875,8 +2950,15 @@ impl WinPhoneDisplays {
     }
 
     /// 启动时清掉残留的虚拟屏（C# `CleanupOrphansAsync`）。
-    pub fn cleanup_orphans(&self) {
-        self.with_ops(|screen| screen.cleanup_orphans());
+    pub fn cleanup_orphans(&self) -> bool {
+        self.with_ops(|screen| {
+            screen.cleanup_orphans();
+            !screen.startup_retries.is_empty()
+        })
+    }
+
+    pub fn retry_startup_orphans(&self) -> bool {
+        self.with_ops(|screen| screen.retry_startup_orphans())
     }
 
     /// Home Bar 区域（C# `PhoneDisplayService.HomeBarAreaOf`）。
@@ -3729,6 +3811,8 @@ mod tests {
         assert!(pick_new_monitor(&existing, &[phone.clone()], 1).is_none());
         let mut duplicate = phone.clone();
         duplicate.device_name = r"\\.\DISPLAY4".into();
+        let old_name = HashSet::from([normalized(&duplicate.device_name)]);
+        assert!(pick_new_monitor(&old_name, &[phone.clone(), duplicate.clone()], 2).is_none());
         assert!(pick_new_monitor(&existing, &[phone, duplicate], 2).is_none());
         assert!(pick_new_monitor(&existing, &[], 2).is_none());
     }
@@ -3820,6 +3904,7 @@ mod tests {
         /// 每次 Notify/ReplaceLegacy 带上去的显示名（v2 协议字段 `name`）。
         notified_names: Vec<Vec<String>>,
         removed: Vec<u32>,
+        timeout_candidates: Vec<u32>,
         remove_error: bool,
         keep_online_on_remove: HashSet<u32>,
         remove_all_calls: usize,
@@ -3844,6 +3929,7 @@ mod tests {
         guarded_replacements: Vec<(Vec<u32>, String)>,
         guarded_mode_requests: Vec<Vec<VddMonitor>>,
         owner_checks: usize,
+        after_mode_readback: Option<fn(&mut World)>,
         foreign_owner_on_check: Option<usize>,
         owner_check_error: bool,
         reserve_ack_lost: bool,
@@ -3902,6 +3988,15 @@ mod tests {
     struct FakeApi(Arc<Mutex<World>>);
 
     impl DisplayApi for FakeApi {
+        fn can_retire_connector(&self, id: u32) -> bool {
+            self.0.lock().unwrap().monitors.iter().all(|m| {
+                !m.is_primary || m.virtual_display_id != Some(id)
+            })
+        }
+        fn record_monitor_timeout(&self, display_id: u32) {
+            let mut world = self.0.lock().unwrap();
+            world.timeout_candidates.push(display_id);
+        }
         fn uu_super_screen(&self) -> Option<(CcdTargetIdentity, MonitorSnapshot)> {
             self.0.lock().unwrap().external.clone()
         }
@@ -3918,7 +4013,11 @@ mod tests {
             if std::mem::take(&mut world.omit_next_snapshot) {
                 return Vec::new();
             }
-            world.monitors.clone()
+            let snapshot = world.monitors.clone();
+            if world.owner_checks > 0 && let Some(change) = world.after_mode_readback.take() {
+                change(&mut world);
+            }
+            snapshot
         }
 
         fn has_display_mode(&self, device_name: &str, width: i32, height: i32) -> bool {
@@ -4753,6 +4852,46 @@ mod tests {
     }
 
     #[test]
+    fn create_checks_the_target_and_physical_baseline_together_after_mode_readback() {
+        fn check(change: fn(&mut World), expected: PhoneScreenErrorKind) {
+            let mut world = world_with_phone(&[0]);
+            world.after_mode_readback = Some(change);
+            let (mut display, shared) = screen(world);
+            let error = display.create(ScreenFit::standard()).unwrap_err();
+            assert_eq!(error.kind, expected);
+            assert_eq!(error.pending_display_id, Some(0));
+            assert!(!display.recovery.contains_key(&0));
+            let world = shared.lock().unwrap();
+            if expected == PhoneScreenErrorKind::PhysicalDisplayLost {
+                assert!(world.removed.is_empty());
+                assert!(world.monitors.iter().any(|m| m.virtual_display_id == Some(0) && m.is_primary));
+            } else {
+                assert_eq!(world.removed, vec![0]);
+            }
+            assert_eq!(world.timeout_candidates.contains(&0), expected == PhoneScreenErrorKind::NeverOnline);
+        }
+        // CCD withholds the virtual ID once the target shares the physical desktop source.
+        check(|world| world.monitors.retain(|m| m.virtual_display_id.is_none()), PhoneScreenErrorKind::NeverOnline);
+        check(|world| world.monitors.last_mut().unwrap().mode.refresh_rate = 30.0, PhoneScreenErrorKind::CreateFailed);
+        check(|world| world.monitors.last_mut().unwrap().mode.refresh_rate = 0.0, PhoneScreenErrorKind::CreateFailed);
+        check(|world| {
+            for monitor in &mut world.monitors {
+                monitor.is_primary = monitor.virtual_display_id.is_some();
+            }
+        }, PhoneScreenErrorKind::PhysicalDisplayLost);
+    }
+
+    #[test]
+    fn create_accepts_a_transient_gap_in_the_final_readback() {
+        let mut world = world_with_phone(&[0]);
+        world.after_mode_readback = Some(|world| world.omit_next_snapshot = true);
+        let (mut display, shared) = screen(world);
+        display.timings.physical_loss_confirmation = Duration::from_millis(200);
+        assert_eq!(display.create(ScreenFit::standard()).unwrap(), 0);
+        assert!(shared.lock().unwrap().removed.is_empty());
+    }
+
+    #[test]
     fn create_retires_the_verified_virtual_display_when_the_physical_primary_disappears() {
         let mut world = world_with_phone(&[0, 1]);
         world.primary_change_on_arrival = Some(PrimaryChange::Remove);
@@ -5099,6 +5238,46 @@ mod tests {
         let (mut screen, shared) = screen(world_with_phone(&[0]));
         assert!(!screen.retire(9), "没有 owner token 的编号不能确认已撤除");
         assert!(shared.lock().unwrap().removed.is_empty(), "未归属的编号不能发 Remove");
+    }
+
+    #[test]
+    fn primary_orphan_waits_for_a_safe_retry_and_never_adopts_a_reused_id() {
+        for reused in [false, true] {
+            let path = owned_path(if reused { "primary-orphan-reused" } else { "primary-orphan" });
+            let store = OwnedDisplayStore::new(&path);
+            let mut world = world_with_phone(&[0]);
+            record_v2_owned(&store, &mut world, 0);
+            world.primary_change_on_arrival = Some(PrimaryChange::SwitchToVirtual);
+            world.driver_online(0);
+            let (mut screen, shared) = screen_with_owned(world, &path);
+            screen.cleanup_orphans();
+            assert!(screen.retry_startup_orphans());
+            assert!(shared.lock().unwrap().guarded_removals.is_empty());
+            let old_owner = store.try_owner(0).unwrap().unwrap();
+            {
+                let mut world = shared.lock().unwrap();
+                for monitor in &mut world.monitors {
+                    monitor.is_primary = monitor.virtual_display_id.is_none();
+                }
+                if reused {
+                    assert!(store.try_release_owned_if_owner(0, &old_owner).unwrap());
+                    let replacement = "f".repeat(32);
+                    store.try_reserve(0, &replacement).unwrap();
+                    world.driver_owners.insert(0, replacement);
+                }
+            }
+            assert!(!screen.retry_startup_orphans());
+            assert!(!screen.retry_startup_orphans());
+            let world = shared.lock().unwrap();
+            if reused {
+                assert!(world.guarded_removals.is_empty());
+                assert_eq!(store.try_owner(0).unwrap(), Some("f".repeat(32)));
+            } else {
+                assert_eq!(world.guarded_removals, vec![(vec![0], old_owner)]);
+                assert_eq!(store.try_owner(0).unwrap(), None);
+            }
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # macOS 原版功能跟进清单
 
-本页对照 macOS Snug v2.11.1 与 Snug for Windows v1.5.0，记录原版各项功能首次出现的版本和 Windows 的验收情况。核对时间为 2026 年 12 月 1 日，macOS 发布后截至 `662b606d` 的 4 个提交只更新维护记录。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.1) · [发布后的改动](https://github.com/zephyr4123/snug/compare/v2.11.1...662b606d)
+2026 年 12 月 2 日核对了 macOS Snug v2.11.2。该版修复部分手机和平板横屏连接时字号过小的问题，成因与同时登记的两个 HiDPI 档位有关。Windows 版建屏时只向驱动登记当前选择的物理分辨率，已用回归测试核对默认及自定义分辨率的登记结果。下表保留 Windows v1.5.0 的功能与验收记录。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.2) · [Windows 建屏配置](../crates/snug-core/src/screen_plan.rs)
 
 ## Windows v1.5.0 功能跟进
 

@@ -1028,8 +1028,20 @@ impl Desk {
     }
 
     pub(crate) fn finish_retained_screen_session(&self, keep_windows: bool) {
-        self.inner.shared.session_generation.fetch_add(1, Ordering::SeqCst);
+        self.queue_session_cleanup(keep_windows, false);
+    }
+
+    pub(super) fn queue_session_cleanup(&self, keep_windows: bool, only_if_disconnected: bool) {
+        let generation = self.inner.shared.session_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         self.inner.slot.run(move |core| {
+            // A retained display may already serve a new session when this lane job starts.
+            if only_if_disconnected
+                && (core.remote() || core.shared.session_generation.load(Ordering::SeqCst) != generation)
+            {
+                return;
+            }
             core.cancel_watches();
             core.recent_windows.clear();
             core.replaced = None;
