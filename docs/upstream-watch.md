@@ -1,20 +1,36 @@
-# 原版跟随清单
+# 上游功能跟进清单
 
-我们移植的两个原版项目、它们最近的改动、以及**哪些坑我们也踩**。
-每次对原版做完一轮检查就更新这里，不靠记性。
+本清单记录 macOS 主库和四个社区分支的功能来源、采纳情况与验收边界。每轮检查后更新提交基线，并保留历史记录供追溯。
 
-## 两个原版
+## 五个跟踪源
 
-| 项目 | 地址 | 默认分支 | 本仓库参考位置 |
+| 项目 | 地址 | 参考用途 |
+| --- | --- | --- |
+| macOS 主库 | [zephyr4123/snug](https://github.com/zephyr4123/snug) | 功能设计与交互基线。 |
+| Windows 社区分支 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | Windows 设置、逐屏模式及窗口归还。 |
+| C# / .NET / WPF 社区分支 | [nicocart/snug-win](https://github.com/nicocart/snug-win) | Windows 显示生命周期与远控客户端适配。 |
+| Sunlogin 社区分支 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | 向日葵会话集成。 |
+| RustDesk 社区分支 | [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | RustDesk 会话和扩展画布协议。 |
+
+新功能以 macOS 主库为基线，Windows 实现同时参考社区分支。这里的五库是功能跟踪源；本地 Git 当前只配置了 `origin`，仓库内没有随附 `references/` 源码快照。
+
+## 五个上游的当前对齐矩阵
+
+截至 **2026-12-08**，本轮对照的提交和版本如下。这里的“已吸收”表示当前源码已有对应实现或兼容边界；“待对齐”表示仍需代码改动或真实环境验收，不代表功能已经完成。
+
+| 仓库 | 对照版本 | 本轮已吸收或保留 | 仍需对齐或验收 |
 | --- | --- | --- | --- |
-| C# / .NET 10 / WPF（主参考） | https://github.com/nicocart/snug-win | `main` | `references/ref-snug-win/`（1.2.0，git checkout）、`references/ref-snug-win-130/`（v1.3.0 快照） |
-| macOS 原版（功能源头） | https://github.com/zephyr4123/snug | `main` | `references/ref-snug-swift/` |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | `main` `31a6d1dbfe`，v2.15.0 | 逐屏触摸/桌面模式、模式切换前归还窗口、手机/平板字号分档、桌面资源库按窗口位置分组；资源库置顶、最近激活和打开期间稳定排序；逐屏选择远控比例并填入草稿 | 远控比例和画布适配仍需真实客户端验证；保留显式应用分辨率的产品约定；macOS Dock 处理不适用于 Windows |
+| [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | `4d133ac340`，v0.2.52 | Windows 设置、窗口归还和桌面/触摸模式接线的参考；当前候选源码已吸收逐屏模式、设置重开修复和字号跟随 | 远控中的模式切换、焦点和输入仍需真实客户端验证 |
+| [nicocart/snug-win](https://github.com/nicocart/snug-win) | `6d5b6f899c`，v1.9.0 | CrossDesk 1.7.8 的 slot 0 新轮次重枚举、会话断线输入复位，以及已有的显示身份保护和有限重试 | CrossDesk 手机端选屏、键鼠和多屏切换仍需双端实测；严格的进程、输入标记和拓扑身份校验继续保留 |
+| [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | `be7d7c1e9c`，v2.7.5 | 向日葵作为独立实验客户端接入；保留按被控桌面会话建屏/收屏和诊断信息的边界 | 不把日志增长单独当成新连接证据；向日葵真实连接、断开和触控仍未完成双端验收 |
+| [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | `f06b3b69a2`，v2.13.0 | 普通 RustDesk 只读会话检测；TangSY 扩展的真实画布可用于显式填写 RustDesk 视口 | 普通 RustDesk 没有画布协议，画布身份不明时显示 Unknown；分辨率只填草稿，必须由用户显式应用 |
 
-C# 版的功能大多是从 macOS 原版同步过来的（`sync upstream v2.6.0`），所以**新功能先看 macOS 版，落地实现看 C# 版**。
+本轮整合记录和源码证据路径为 [`docs/upstream-integration-20261208.md`](upstream-integration-20261208.md)。完整测试仍以当前根分支的统一结果为准；本矩阵不把构造测试当作真实手机远控验收。
 
-### 怎么拉最新（本机 git fetch 会握手失败）
+### 历史下载方法
 
-`git fetch` 走 schannel 在本机会 `SSL/TLS connection failed`，走代理也一样。可用做法：
+2026-11-22 检查时，本机 `git fetch` 经 schannel 出现 `SSL/TLS connection failed`，当时使用下列 ZIP 下载方式。这是历史排障记录，当前网络和代理地址需另行核验。
 
 ```powershell
 $ProgressPreference='SilentlyContinue'
@@ -23,9 +39,11 @@ Invoke-WebRequest -Uri "https://codeload.github.com/nicocart/snug-win/zip/refs/h
 Expand-Archive "$env:TEMP\snug-win-main.zip" -DestinationPath "$env:TEMP\snugwin"
 ```
 
-GitHub API（`api.github.com`）直连可用，查提交列表用它最快。
+也可使用 GitHub API（`api.github.com`）查询提交列表。
 
-## 最近一次检查
+## 历史检查记录
+
+以下结论只描述对应日期的代码；当前状态以顶部五库矩阵和本轮整合记录为准。
 
 **2026-11-22**：核对 Windows C# v1.3.2 和 macOS v2.7.4。吸收了建屏时的 EDID 身份绑定、窗口跨屏搬移中转重试及旧机型名兼容。
 

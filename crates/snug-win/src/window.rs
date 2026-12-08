@@ -344,6 +344,9 @@ pub trait WindowApi: Send + Sync {
     }
     /// 单个窗口的状态；窗口已经没了（或不是窗口）返回 `None`。
     fn probe(&self, handle: u64) -> Option<WindowProbe>;
+    fn window_pid(&self, handle: u64) -> Option<i32> {
+        self.probe(handle).map(|probe| probe.pid)
+    }
     fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _handle: u64) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _handle: u64, _saved: SavedWindowPlacement) -> bool { false }
@@ -507,9 +510,7 @@ impl<A: WindowApi> WindowControl for Windows<A> {
 
     fn exists(&self, window: WindowKey) -> bool {
         // C#：先 IsWindow，再核对 PID，防止句柄被系统复用。
-        self.api
-            .probe(window.handle)
-            .is_some_and(|probe| probe.pid == window.pid)
+        self.api.window_pid(window.handle) == Some(window.pid)
     }
 
     fn saved_placement(&self, window: WindowKey) -> Option<SavedWindowPlacement> {
@@ -564,9 +565,15 @@ impl<A: WindowApi> WindowControl for Windows<A> {
             let (raw, extended) = self.api.raw_and_extended(window.handle);
             let margins = shadow_margins(raw, extended);
             let (x, y, width, height) = window_rect_for_target(target, margins);
+            if !self.exists(window) {
+                return None;
+            }
             self.api.set_window_rect(window.handle, x, y, width, height);
             sleep_for(self.timings.move_retry);
 
+            if !self.exists(window) {
+                return None;
+            }
             if let Some(got) = self.api.visible_bounds(window.handle) {
                 if accept_moved_frame(attempt, target, got, last) {
                     return Some(got);
@@ -993,6 +1000,12 @@ fn file_description(path: &str) -> Option<String> {
 }
 
 impl WindowApi for WinDesktop {
+    fn window_pid(&self, handle: u64) -> Option<i32> {
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd(handle), Some(&mut pid)) };
+        (thread != 0).then_some(pid as i32)
+    }
+
     fn focused_text_input(&self, window: WindowKey) -> bool {
         use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO, ES_READONLY, WS_DISABLED};
         let root = hwnd(window.handle);
@@ -1600,6 +1613,7 @@ mod tests {
     struct FakeState {
         windows: Vec<FakeWindow>,
         set_calls: Vec<(u64, i32, i32, i32, i32)>,
+        replace_pid_on_set: Option<i32>,
         shows: Vec<(u64, ShowCommand)>,
         focuses: Vec<u64>,
         closes: Vec<u64>,
@@ -1665,6 +1679,7 @@ mod tests {
             let mut state = self.0.lock().unwrap();
             let index = state.set_calls.len();
             state.set_calls.push((handle, x, y, width, height));
+            let replacement = state.replace_pid_on_set.take();
             let offset = if index < state.honor_after {
                 ((index + 1) * 10) as f64
             } else {
@@ -1672,6 +1687,9 @@ mod tests {
             };
             for window in state.windows.iter_mut() {
                 if window.probe.handle == handle {
+                    if let Some(pid) = replacement {
+                        window.probe.pid = pid;
+                    }
                     window.applied = Some(Rect::new(
                         x as f64 + offset,
                         y as f64,
@@ -1813,6 +1831,20 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.set_calls.len(), 3, "两次摆偏 + 一次到位");
         assert_eq!(state.set_calls[0], (0x10, 100, 50, 540, 960));
+    }
+
+    #[test]
+    fn move_window_stops_when_the_handle_is_reused_during_settle() {
+        let origin = Rect::new(0.0, 0.0, 540.0, 960.0);
+        let (service, state) = make(vec![fake_window(0x10, 100, origin)]);
+        {
+            let mut state = state.lock().unwrap();
+            state.replace_pid_on_set = Some(200);
+            state.honor_after = 2;
+        }
+        let target = Rect::new(100.0, 50.0, 540.0, 960.0);
+        assert_eq!(service.move_window(WindowKey::new(100, 0x10), target), None);
+        assert_eq!(state.lock().unwrap().set_calls.len(), 1);
     }
 
     #[test]

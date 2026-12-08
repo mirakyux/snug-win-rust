@@ -444,8 +444,9 @@ impl std::error::Error for UpdateError {}
 /// 从重定向后的地址里抠 tag（C# `FallbackCheckViaRedirectAsync`）。
 pub fn tag_from_release_url(url: &str) -> Option<String> {
     const MARKER: &str = "/releases/tag/";
-    let index = url.to_lowercase().find(MARKER)?;
-    let tag = url[index + MARKER.len()..].trim_matches('/').trim();
+    let path = url.split(['?', '#']).next()?;
+    let index = path.to_ascii_lowercase().find(MARKER)?;
+    let tag = path[index + MARKER.len()..].trim_matches('/').trim();
     if tag.is_empty() { None } else { Some(tag.to_string()) }
 }
 
@@ -1057,6 +1058,8 @@ mod tests {
         );
         assert_eq!(tag_from_release_url("https://github.com/nicocart/snug-win"), None);
         assert_eq!(tag_from_release_url("https://x/releases/tag/"), None);
+        assert_eq!(tag_from_release_url("https://x/İ/RELEASES/TAG/v1.2.0?download=1#notes").as_deref(), Some("v1.2.0"));
+        assert_eq!(tag_from_release_url("https://x/?next=/releases/tag/v9"), None);
         assert_eq!(tag_from_release_url(""), None);
     }
 

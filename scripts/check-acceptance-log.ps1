@@ -25,7 +25,7 @@ param(
     # 只从某个时刻开始看（`HH:mm:ss`）。
     [string]$Since,
     # 只核对某几组（1..8）。
-    [int[]]$Group
+    [ValidateRange(1, 8)][int[]]$Group
 )
 
 Set-StrictMode -Version Latest
@@ -70,7 +70,7 @@ $rules = @(
             @{ label = '手机连入'; text = '远程会话：已连入' }
             @{ label = '屏就绪'; text = '已就绪（' }
             @{ label = '断开'; text = '远程会话：已断开' }
-            @{ label = '撤屏'; text = '本次会话结束，撤掉手机屏' }
+            @{ label = '撤屏'; text = '已撤掉手机屏 #' }
         ) }
     [pscustomobject]@{ n = 2; title = '建屏期间界面不卡'
         must = @(
@@ -91,20 +91,20 @@ $rules = @(
         note = '纯界面，无日志可核；照 acceptance.md 第 4 组手点。' }
     [pscustomobject]@{ n = 5; title = '多屏与设备'
         must = @(
-            @{ label = '屏配置变化'; text = '屏配置变化：' }
+            @{ label = '屏配置已保存'; text = '设置：屏幕设置已保存' }
             @{ label = '切换屏幕'; text = '切换屏幕：' }
         ) }
     [pscustomobject]@{ n = 6; title = '重入胶囊'
         must = @(
-            @{ label = '确认退出'; text = '界面：确认退出手机屏' }
+            @{ label = '已退出'; text = '手机上退出了手机屏' }
             @{ label = '收起屏'; text = '收起手机屏：' }
             @{ label = '胶囊重入'; text = '重入胶囊：进入手机屏' }
-            @{ label = '会话内恢复建屏'; text = '同会话重新进入手机屏：恢复建屏' }
+            @{ label = '会话内恢复建屏'; text = '重新进入手机屏：恢复建屏' }
         ) }
     [pscustomobject]@{ n = 7; title = '桌面预览'
         must = @(
             @{ label = '打开预览'; text = '预览：打开桌面预览' }
-            @{ label = '只读拦截'; text = '预览：只读模式，忽略这次操作' }
+            @{ label = '只读拦截'; text = '预览：只读模式，未执行应用或显示器操作' }
             @{ label = '关闭预览'; text = '预览：关闭' }
         ) }
     [pscustomobject]@{ n = 8; title = '退出与残留'
@@ -135,6 +135,7 @@ function Find-FirstHit {
 
 $total = 0
 $missed = 0
+$forbiddenHits = 0
 foreach ($rule in $rules) {
     Write-Host ''
     Write-Host ("== 第 {0} 组：{1} ==" -f $rule.n, $rule.title) -ForegroundColor Cyan
@@ -155,6 +156,7 @@ foreach ($rule in $rules) {
         foreach ($item in $rule.forbid) {
             $hit = Find-FirstHit -Lines $lines -Text $item.text
             if ($hit) {
+                $forbiddenHits++
                 Write-Host ("  WARN  {0}  [{1}] {2}" -f $item.label, $hit.Time, $hit.Text) -ForegroundColor Red
             } else {
                 Write-Host ("  OK    {0}  未出现（符合预期）" -f $item.label) -ForegroundColor Green
@@ -173,9 +175,9 @@ if ($warnLines.Count -gt 0) {
 }
 
 Write-Host ''
-if ($missed -eq 0) {
+if ($missed -eq 0 -and $forbiddenHits -eq 0) {
     Write-Host ("{0}/{0} 条关键行都出现了。" -f $total) -ForegroundColor Green
     exit 0
 }
-Write-Host ("{0}/{1} 条关键行出现，缺 {2} 条（没点那步，或功能没生效）。" -f ($total - $missed), $total, $missed) -ForegroundColor Yellow
+Write-Host ("{0}/{1} 条关键行出现，缺 {2} 条，命中 {3} 项禁止项。" -f ($total - $missed), $total, $missed, $forbiddenHits) -ForegroundColor Yellow
 exit 2

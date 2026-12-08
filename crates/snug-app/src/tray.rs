@@ -181,7 +181,7 @@ impl Tray {
             }
         }
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(event, TrayIconEvent::DoubleClick { .. }) {
+            if matches!(event, TrayIconEvent::DoubleClick { ref id, button: tray_icon::MouseButton::Left, .. } if id == self._icon.id()) {
                 out.push(TrayCommand::OpenSettings(0));
             }
         }

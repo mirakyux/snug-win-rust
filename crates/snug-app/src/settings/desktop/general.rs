@@ -56,17 +56,21 @@ impl SettingsWindow {
                     });
                 ui.end_row();
 
-                ui.label("应用字号");
-                egui::ComboBox::from_id_salt("desktop-zoom")
-                    .selected_text(zoom_label(cfg.zoom_steps))
-                    .show_ui(ui, |ui| {
-                        for steps in 0..=4 {
-                            ui.selectable_value(&mut cfg.zoom_steps, steps, zoom_label(steps));
-                        }
-                    })
-                    .response
-                    .on_hover_text("对支持缩放的手机、平板应用窗口生效");
-                ui.end_row();
+                for (label, steps) in [
+                    ("手机应用字号", &mut cfg.zoom_steps),
+                    ("平板应用字号", &mut cfg.tablet_zoom_steps),
+                ] {
+                    let label_id = ui.label(label).id;
+                    egui::ComboBox::from_id_salt(label)
+                        .selected_text(zoom_label(*steps))
+                        .show_ui(ui, |ui| {
+                            for value in 0..=4 {
+                                ui.selectable_value(steps, value, zoom_label(value));
+                            }
+                        }).response.labelled_by(label_id)
+                        .on_hover_text("终端与代码编辑器按应用记忆字号。电脑屏使用触摸模式时沿用平板字号。");
+                    ui.end_row();
+                }
             });
 
         ui.separator();
@@ -85,6 +89,8 @@ impl SettingsWindow {
         ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
         ui.weak("尚未经过真机远控测试。手机端请使用绝对鼠标。");
         self.crossdesk_restart_controls(ui, cfg);
+        ui.checkbox(&mut cfg.rustdesk_enabled, "启用 RustDesk（实验性）");
+        ui.weak("检测当前 Windows 会话的受控桌面连接。画布适配需要支持 Snug 视口协议的客户端。");
         ui.checkbox(&mut cfg.asklink_enabled, "启用连连控（实验性）")
             .on_hover_text("识别被控悬浮窗。建议提前建屏，连接后使用触控模式。");
         ui.checkbox(&mut cfg.sunlogin_enabled, "启用向日葵（实验性）");

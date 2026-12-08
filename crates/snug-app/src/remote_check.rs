@@ -15,6 +15,7 @@ enum Remote {
     CrossDesk,
     Sunlogin,
     AskLink,
+    RustDesk,
 }
 
 impl Remote {
@@ -24,6 +25,7 @@ impl Remote {
             "crossdesk" => Some(Self::CrossDesk),
             "sunlogin" => Some(Self::Sunlogin),
             "asklink" => Some(Self::AskLink),
+            "rustdesk" => Some(Self::RustDesk),
             _ => None,
         }
     }
@@ -34,6 +36,7 @@ impl Remote {
             Self::CrossDesk => "CrossDesk",
             Self::Sunlogin => "向日葵",
             Self::AskLink => "连连控",
+            Self::RustDesk => "RustDesk",
         }
     }
 }
@@ -69,11 +72,21 @@ if($versions.Count -eq 1){ "process=$($versions[0])" }
             r"^(向日葵(远程控制(软件)?)?(客户端|个人版)?|Sunlogin(\s*Client)?|AweSun)([\s(（-]|$)"
         }
         Remote::AskLink => r"^(连连控|AskLink)(\s|$)",
+        Remote::RustDesk => r"^RustDesk(\s|$)",
     };
     let out = Command::new(snug_win::system_paths::powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command", QUERY])
         .env("SNUG_REMOTE_CHECK_PATTERN", pattern)
-        .env("SNUG_REMOTE_PROCESS_NAME", match remote { Remote::Uu => "GameViewer", Remote::CrossDesk => "CrossDesk", Remote::Sunlogin => "SunloginClient", Remote::AskLink => "AskLink" })
+        .env(
+            "SNUG_REMOTE_PROCESS_NAME",
+            match remote {
+                Remote::Uu => "GameViewer",
+                Remote::CrossDesk => "CrossDesk",
+                Remote::Sunlogin => "SunloginClient",
+                Remote::AskLink => "AskLink",
+                Remote::RustDesk => "rustdesk",
+            },
+        )
         .creation_flags(0x0800_0000)
         .stdin(Stdio::null())
         .output()?;
@@ -98,7 +111,11 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
     writeln!(out, "运行文件版本：{}", actual.unwrap_or("无法确认"))?;
     let reference = match remote {
         Remote::Uu => Some(("4.48.4.6020", "本机进程和日志文件读取")),
-        Remote::CrossDesk => Some(("1.7.7", "Windows 桌面端共享、屏幕切换日志格式")),
+        Remote::CrossDesk => Some(("1.7.8", "上游源码及日志格式回归，尚未完成远端设备实测")),
+        Remote::RustDesk => Some((
+            "1.5.3",
+            "普通版只读会话协议及 TangSY 画布扩展，尚未完成远端设备实测",
+        )),
         _ => None,
     };
     if let Some((version, evidence)) = reference {
@@ -171,6 +188,25 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
             writeln!(out, "被控悬浮窗：{:?}", snug_win::asklink::sample())?;
             present
         }
+        Remote::RustDesk => {
+            use snug_win::rustdesk::SessionSample;
+            let sample = snug_win::rustdesk::sample();
+            match sample {
+                SessionSample::Active { viewport, .. } => {
+                    writeln!(out, "会话：已确认本 Windows 会话正在被控桌面")?;
+                    if let Some((width, height)) = viewport.and_then(|v| v.display_mode()) {
+                        writeln!(out, "控制端画布建议：{width} × {height}（仅供手动应用）")?;
+                    } else {
+                        writeln!(out, "控制端画布：不可用（普通版不提供此协议）")?;
+                    }
+                }
+                SessionSample::Idle => writeln!(out, "会话：已确认当前未被控桌面")?,
+                SessionSample::Unavailable => {
+                    writeln!(out, "会话：身份、协议或日志信息不足，当前无法确认")?
+                }
+            }
+            !matches!(sample, SessionSample::Unavailable)
+        }
     };
     let historical = history::write(remote, detailed, out)?;
     Ok(seen || historical || matches!(installation, Ok((Some(_),_))))
@@ -182,11 +218,13 @@ fn running(present: bool) -> &'static str {
 
 pub fn run(args: &[String]) -> i32 {
     let [mode, name] = args else {
-        eprintln!("用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin");
+        eprintln!(
+            "用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin|rustdesk"
+        );
         return 2;
     };
     let Some(remote) = Remote::parse(name) else {
-        eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin");
+        eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin、rustdesk");
         return 2;
     };
     let detailed = mode == "--dump-remote";
@@ -222,6 +260,7 @@ mod tests {
         assert_eq!(Remote::parse("UU"), Some(Remote::Uu));
         assert_eq!(Remote::parse("asklink"), Some(Remote::AskLink));
         assert_eq!(Remote::parse("sunlogin"), Some(Remote::Sunlogin));
+        assert_eq!(Remote::parse("RustDesk"), Some(Remote::RustDesk));
         assert_eq!(Remote::parse("all"), None);
     }
 }

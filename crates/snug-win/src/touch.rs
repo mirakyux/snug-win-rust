@@ -52,6 +52,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::window::{on_screen_z_order, WinDesktop, WindowApi};
 
+mod crossdesk;
+#[cfg(test)]
+mod crossdesk_tests;
+use crossdesk::{CrossDeskTouch, FingerInput, PointerEvent, PointerKind};
+
 /// 自己注入的事件带这个标记（C# `ReplayMarker`，ASCII "SNUG"）。
 pub const REPLAY_MARKER: usize = 0x534E_5547;
 /// 滚动像素 → 滚轮档位的换算（C# `WheelScaleFactor`：120/48 点，正好一比一跟手）。
@@ -203,6 +208,27 @@ impl HookOutcome {
     }
 }
 
+struct HookBatch {
+    pass_original: bool,
+    actions: Vec<ReplayAction>,
+    dismiss_bubble: bool,
+}
+
+impl HookBatch {
+    fn pass() -> Self {
+        Self {
+            pass_original: true,
+            actions: Vec::new(),
+            dismiss_bubble: false,
+        }
+    }
+
+    fn append(&mut self, mut other: Self) {
+        self.actions.append(&mut other.actions);
+        self.dismiss_bubble |= other.dismiss_bubble;
+    }
+}
+
 /// C# `HookCallback` 去掉 Win32 之后的部分：注入标记、放行判定、交给翻译器。
 ///
 /// 时间由调用方给（`time`），所以整条判定链可以离线单测。
@@ -223,6 +249,8 @@ pub struct HookEngine {
     asklink_enabled: bool,
     crossdesk_pressed: bool,
     crossdesk_replay_point: Option<Point>,
+    crossdesk_touch: CrossDeskTouch,
+    crossdesk_slide_bypass: bool,
 }
 
 impl Default for HookEngine {
@@ -242,6 +270,8 @@ impl Default for HookEngine {
             asklink_enabled: false,
             crossdesk_pressed: false,
             crossdesk_replay_point: None,
+            crossdesk_touch: CrossDeskTouch::default(),
+            crossdesk_slide_bypass: false,
         }
     }
 }
@@ -299,6 +329,8 @@ impl HookEngine {
         self.passthrough_browser_chrome = false;
         self.crossdesk_pressed = false;
         self.crossdesk_replay_point = None;
+        self.crossdesk_touch = CrossDeskTouch::default();
+        self.crossdesk_slide_bypass = false;
     }
 
     /// 单区域便捷入口（C# `SetRegion`）：`None` 等价于空列表。
@@ -417,6 +449,156 @@ impl HookEngine {
             dismiss_bubble,
             coasting: self.translator.is_coasting(),
             press_origin,
+        }
+    }
+
+    fn crossdesk_event(&mut self, kind: TouchInputKind, point: Point, time: f64) -> HookBatch {
+        // A pointer can race the replay timer. Finish every due synthetic edge
+        // before the next raw event, just as the protocol's standalone timer does.
+        let mut batch = self.crossdesk_tick(time);
+        let pointer_kind = match kind {
+            TouchInputKind::Press => {
+                self.crossdesk_pressed = true;
+                PointerKind::Down
+            }
+            TouchInputKind::Drag if self.crossdesk_pressed => PointerKind::Drag,
+            TouchInputKind::Drag => PointerKind::Move,
+            TouchInputKind::Release => {
+                self.crossdesk_pressed = false;
+                PointerKind::Up
+            }
+        };
+        let normalized = self.crossdesk_touch.normalize(PointerEvent {
+            kind: pointer_kind,
+            point,
+            time,
+        });
+        for input in normalized.before {
+            batch.append(self.crossdesk_input(input, true));
+        }
+        if let Some(input) = normalized.current {
+            let current = self.crossdesk_input(input, false);
+            batch.pass_original = current.pass_original;
+            batch.append(current);
+        }
+        batch
+    }
+
+    fn crossdesk_tick(&mut self, time: f64) -> HookBatch {
+        let inputs = self.crossdesk_touch.tick(time);
+        let mut batch = HookBatch::pass();
+        for input in inputs {
+            batch.append(self.crossdesk_input(input, true));
+        }
+        batch
+    }
+
+    fn crossdesk_input(&mut self, input: FingerInput, synthetic: bool) -> HookBatch {
+        let input = match input {
+            FingerInput::Touch(input) => input,
+            FingerInput::Hold | FingerInput::Slide => {
+                if matches!(input, FingerInput::Slide) && !self.options.allow_scroll {
+                    self.crossdesk_slide_bypass = true;
+                    return HookBatch::pass();
+                }
+                if self.crossdesk_slide_bypass
+                    || self.held_press_point.is_none()
+                    || self.passthrough_browser_chrome
+                {
+                    return HookBatch::pass();
+                }
+                let response = match input {
+                    FingerInput::Hold => self.translator.recognize_hold(),
+                    FingerInput::Slide => self.translator.recognize_slide(self.options),
+                    FingerInput::Touch(_) => unreachable!(),
+                };
+                return HookBatch {
+                    pass_original: response.pass_original,
+                    actions: response
+                        .commands
+                        .into_iter()
+                        .filter_map(|command| match command {
+                            TouchCommand::Scroll(step) => Some(ReplayAction::Scroll(step)),
+                            _ => None,
+                        })
+                        .collect(),
+                    dismiss_bubble: false,
+                };
+            }
+        };
+        if synthetic && input.kind == TouchInputKind::Press {
+            // A move-only stream has no original button to replay. When scrolling
+            // is disabled its moves remain native, instead of fabricating a click.
+            self.crossdesk_slide_bypass = !self.options.allow_scroll;
+        }
+        if self.crossdesk_slide_bypass {
+            if input.kind == TouchInputKind::Release {
+                self.crossdesk_slide_bypass = false;
+                self.active_region = None;
+                self.passthrough_browser_chrome = false;
+                self.translator = TouchTranslator::default();
+                self.held_press_point = None;
+            }
+            return HookBatch::pass();
+        }
+        let hit = self.passthrough_hit(input.location);
+        let mut outcome = self.on_event(
+            input.kind,
+            input.location,
+            input.time,
+            true,
+            false,
+            |_, _| hit,
+        );
+        if synthetic {
+            outcome.dismiss_bubble = false;
+        }
+        if synthetic && input.kind == TouchInputKind::Press && outcome.pass_original {
+            self.crossdesk_slide_bypass = true;
+        }
+        let mut actions = plan_replay(
+            &outcome.commands,
+            input.kind,
+            outcome.press_origin,
+            input.location,
+        );
+        if synthetic {
+            // Synthetic edges only delimit a slide. They can never press a button.
+            actions.retain(|action| matches!(action, ReplayAction::Scroll(_)));
+        } else {
+            match input.kind {
+                TouchInputKind::Drag => {
+                    if let Some(previous) = self.crossdesk_replay_point {
+                        if input.location != previous {
+                            actions.insert(
+                                0,
+                                ReplayAction::Injection(Injection::MoveTo(input.location)),
+                            );
+                            self.crossdesk_replay_point = Some(input.location);
+                        }
+                        outcome.pass_original = false;
+                    } else if outcome.commands.contains(&TouchCommand::ReplayPress) {
+                        self.crossdesk_replay_point = Some(input.location);
+                    }
+                }
+                TouchInputKind::Release if self.crossdesk_replay_point.take().is_some() => {
+                    actions.insert(
+                        0,
+                        ReplayAction::Injection(Injection::Button {
+                            at: input.location,
+                            down: false,
+                            right: false,
+                        }),
+                    );
+                    outcome.pass_original = false;
+                }
+                _ => {}
+            }
+        }
+        HookBatch {
+            pass_original: outcome.pass_original,
+            actions,
+            dismiss_bubble: outcome.dismiss_bubble,
         }
     }
 }
@@ -769,6 +951,10 @@ impl HookContext {
     ///
     /// 返回 `Some(swallow)`：`true` = 吞掉这次事件，`false`/`None` = 交给下一个钩子。
     fn dispatch(&self, message: u32, info: *const MSLLHOOKSTRUCT) -> Option<bool> {
+        self.dispatch_at(message, info, self.started.elapsed().as_secs_f64())
+    }
+
+    fn dispatch_at(&self, message: u32, info: *const MSLLHOOKSTRUCT, now: f64) -> Option<bool> {
         let kind = hook_input_kind(message)?;
         let info = unsafe { &*info };
         let point = Point::new(info.pt.x as f64, info.pt.y as f64);
@@ -783,9 +969,7 @@ impl HookContext {
         {
             return Some(false);
         }
-        let now = self.started.elapsed().as_secs_f64();
-
-        let (outcome, route, replay_button_event) = {
+        let (batch, route, wake_deadline) = {
             let mut engine = match self.engine.lock() {
                 Ok(engine) => engine,
                 Err(poisoned) => poisoned.into_inner(),
@@ -794,62 +978,56 @@ impl HookContext {
             if crossdesk != (route & CROSSDESK_ROUTE != 0) {
                 return Some(false);
             }
-            if crossdesk {
-                match kind {
-                    TouchInputKind::Press => engine.crossdesk_pressed = true,
-                    TouchInputKind::Release if engine.crossdesk_pressed => engine.crossdesk_pressed = false,
-                    _ if !engine.crossdesk_pressed => return Some(false),
-                    _ => {}
-                }
-            }
-            let hit = if kind == TouchInputKind::Press {
-                engine.passthrough_hit(point)
+            let previous_deadline = crossdesk
+                .then(|| engine.crossdesk_touch.deadline())
+                .flatten();
+            let batch = if crossdesk {
+                engine.crossdesk_event(kind, point, now)
             } else {
-                BubbleHit::default()
-            };
-            let mut outcome = engine.on_event(kind, point, now, injected, replay_marked, |_, _| hit);
-            let mut replay_button_event = None;
-            if crossdesk && kind == TouchInputKind::Drag {
-                if let Some(previous) = engine.crossdesk_replay_point {
-                    // SendInput can emit a stationary WM_MOUSEMOVE immediately before button-up.
-                    // The replay already placed the pointer here, so only pass the later release.
-                    if point == previous {
-                        return Some(true);
-                    }
-                    engine.crossdesk_replay_point = Some(point);
-                    replay_button_event = Some(Injection::MoveTo(point));
-                    outcome.pass_original = false;
-                } else if outcome.commands.contains(&TouchCommand::ReplayPress) {
-                    engine.crossdesk_replay_point = Some(point);
+                let hit = engine.passthrough_hit(point);
+                let outcome =
+                    engine.on_event(kind, point, now, injected, replay_marked, |_, _| hit);
+                HookBatch {
+                    pass_original: outcome.pass_original,
+                    actions: plan_replay(&outcome.commands, kind, outcome.press_origin, point),
+                    dismiss_bubble: outcome.dismiss_bubble,
                 }
-            }
-            if crossdesk
-                && kind == TouchInputKind::Release
-                && engine.crossdesk_replay_point.take().is_some()
-            {
-                replay_button_event = Some(Injection::Button { at: point, down: false, right: false });
-                outcome.pass_original = false;
-            }
-            (outcome, route, replay_button_event)
+            };
+            let wake_deadline = crossdesk
+                && engine.crossdesk_touch.deadline().is_some_and(|deadline| {
+                    previous_deadline.is_none_or(|previous| deadline < previous)
+                });
+            (batch, route, wake_deadline)
         };
 
-        if outcome.dismiss_bubble {
+        if batch.dismiss_bubble {
             self.events.selection_dismissed();
         }
-        if !outcome.commands.is_empty() || replay_button_event.is_some() {
-            let mut actions = plan_replay(&outcome.commands, kind, outcome.press_origin, point);
-            if let Some(injection) = replay_button_event {
-                actions.insert(0, ReplayAction::Injection(injection));
-            }
-            // 队列满了就丢这一批，和 C# `TryAdd` 返回 false 一样，绝不阻塞钩子。
-            let queued = self.replay.try_send(ReplayJob { actions, route });
-            if queued.is_err() && matches!(replay_button_event, Some(Injection::Button { down: false, .. })) {
-                // The replay worker releases the button even if the queue cannot accept its up event.
-                let _ = self.input_route.compare_exchange(route, route.wrapping_add(NEXT_GENERATION), Ordering::AcqRel, Ordering::Acquire);
+        if !batch.actions.is_empty() || wake_deadline {
+            let has_release = batch.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    ReplayAction::Injection(Injection::Button { down: false, .. })
+                )
+            });
+            // Empty jobs wake a worker waiting for a newly scheduled protocol
+            // deadline. The hook never waits for that deadline itself.
+            let queued = self.replay.try_send(ReplayJob {
+                actions: batch.actions,
+                route,
+            });
+            if queued.is_err() && has_release {
+                // The replay worker releases the button even if its up cannot queue.
+                let _ = self.input_route.compare_exchange(
+                    route,
+                    route.wrapping_add(NEXT_GENERATION),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
 
-        Some(!outcome.pass_original)
+        Some(!batch.pass_original)
     }
 }
 
@@ -986,6 +1164,15 @@ impl TouchHook {
         }
     }
 
+    /// End a remote session without changing its selected provider or regions.
+    /// Queued input from the previous session must never reach a new controller.
+    pub fn reset_session(&self) {
+        let mut engine = self.lock_engine();
+        self.input_route
+            .fetch_add(NEXT_GENERATION, Ordering::AcqRel);
+        engine.reset_gesture();
+    }
+
     /// Select the CrossDesk input route for an experimental CrossDesk session.
     pub fn set_crossdesk_enabled(&self, enabled: bool) {
         let selected = u32::from(enabled);
@@ -1088,6 +1275,7 @@ impl TouchHook {
         let replay_injector = self.injector.clone();
         let replay_events = self.events.clone();
         let replay_desktop = self.desktop;
+        let replay_started = context.started;
         let input_route = self.input_route.clone();
         let replay_thread = std::thread::Builder::new()
             .name("SnugWin.TouchReplay".to_string())
@@ -1097,14 +1285,16 @@ impl TouchHook {
                 let mut buttons = ReplayButtons { input_route, route, held: [false; 2] };
                 loop {
                     buttons.accept(buttons.route, replay_injector.as_ref());
-                    let coasting = match replay_engine.lock() {
-                        Ok(engine) => engine.is_coasting(),
-                        Err(poisoned) => poisoned.into_inner().is_coasting(),
-                    };
-                    let timeout = if coasting || buttons.held.iter().any(|held| *held) {
-                        frame_interval()
-                    } else {
-                        Duration::from_secs(30)
+                    let timeout = {
+                        let engine = match replay_engine.lock() {
+                            Ok(engine) => engine,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        replay_timeout(
+                            &engine,
+                            buttons.held.iter().any(|held| *held),
+                            replay_started.elapsed().as_secs_f64(),
+                        )
                     };
                     match replay_rx.recv_timeout(timeout) {
                         Ok(job) => run_actions(
@@ -1117,16 +1307,37 @@ impl TouchHook {
                             &mut buttons,
                         ),
                         Err(RecvTimeoutError::Timeout) => {
-                            let step = {
+                            let (batch, route) = {
                                 let mut engine = match replay_engine.lock() {
                                     Ok(engine) => engine,
                                     Err(poisoned) => poisoned.into_inner(),
                                 };
-                                engine.momentum_frame()
+                                let route = buttons.input_route.load(Ordering::Acquire);
+                                let mut batch = if route & CROSSDESK_ROUTE != 0 {
+                                    engine.crossdesk_tick(replay_started.elapsed().as_secs_f64())
+                                } else {
+                                    HookBatch::pass()
+                                };
+                                if let Some(step) = engine.momentum_frame() {
+                                    batch.actions.push(ReplayAction::Scroll(step));
+                                }
+                                (batch, route)
                             };
-                            if let Some(step) = step {
-                                apply_scroll(&replay_injector, &mut accumulator, &step);
+                            if batch.dismiss_bubble {
+                                replay_events.selection_dismissed();
                             }
+                            run_actions(
+                                &replay_injector,
+                                &replay_engine,
+                                &replay_desktop,
+                                &replay_events,
+                                &mut accumulator,
+                                &ReplayJob {
+                                    actions: batch.actions,
+                                    route,
+                                },
+                                &mut buttons,
+                            );
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
@@ -1189,6 +1400,19 @@ impl Drop for TouchHook {
 /// 惯性滚动的一帧间隔（C# `1000.0 / Momentum.FrameRate`）。
 fn frame_interval() -> Duration {
     Duration::from_millis((1000.0 / Momentum::FRAME_RATE).round() as u64)
+}
+
+fn replay_timeout(engine: &HookEngine, held: bool, now: f64) -> Duration {
+    let base = if engine.is_coasting() || held {
+        frame_interval()
+    } else {
+        Duration::from_secs(30)
+    };
+    engine
+        .crossdesk_touch
+        .deadline()
+        .map(|deadline| base.min(Duration::from_secs_f64((deadline - now).max(0.0))))
+        .unwrap_or(base)
 }
 
 /// 执行一批重放动作（重放线程里跑）。
@@ -1381,21 +1605,30 @@ mod tests {
         info.pt.y = 350;
         info.flags = LLMHF_INJECTED;
         info.dwExtraInfo = CROSSDESK_MOUSE_MARKER;
-        assert_eq!(context.dispatch(WM_LBUTTONDOWN, &info), Some(false));
+        let mut time = 0.0;
+        let mut dispatch = |message, info: &MSLLHOOKSTRUCT| {
+            time += 0.001;
+            context.dispatch_at(message, info, time)
+        };
+        assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(false));
 
         hook.set_crossdesk_enabled(true);
-        assert_eq!(context.dispatch(WM_MOUSEMOVE, &info), Some(false));
-        assert_eq!(context.dispatch(WM_LBUTTONUP, &info), Some(false));
-        assert_eq!(context.dispatch(WM_LBUTTONDOWN, &info), Some(true));
-        assert_eq!(context.dispatch(WM_MOUSEMOVE, &info), Some(true));
-        assert_eq!(context.dispatch(WM_LBUTTONUP, &info), Some(true));
+        // Virtual mouse-bar buttons have no immediately preceding landing move.
+        assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(false));
+        assert_eq!(dispatch(WM_LBUTTONUP, &info), Some(false));
+        // Android absolute touch has a landing move, a stationary move and down.
+        assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(false));
+        assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(false));
+        assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(true));
+        assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(true));
+        assert_eq!(dispatch(WM_LBUTTONUP, &info), Some(true));
         assert!(receiver.try_recv().is_ok(), "one translated tap");
         assert!(receiver.try_recv().is_err(), "no duplicate tap from the preceding cursor move");
 
         info.dwExtraInfo = 0;
-        assert_eq!(context.dispatch(WM_LBUTTONDOWN, &info), Some(false));
+        assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(false));
         hook.set_crossdesk_enabled(false);
-        assert_eq!(context.dispatch(WM_LBUTTONDOWN, &info), Some(true));
+        assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(true));
     }
 
     #[test]
@@ -1423,14 +1656,21 @@ mod tests {
             started: Instant::now(),
         };
         let mut info = MSLLHOOKSTRUCT { flags: LLMHF_INJECTED, dwExtraInfo: CROSSDESK_MOUSE_MARKER, ..Default::default() };
+        let mut time = 0.0;
+        let mut dispatch = |message, info: &MSLLHOOKSTRUCT| {
+            time += 0.001;
+            context.dispatch_at(message, info, time)
+        };
         let mut start_drag = || {
             info.pt.x = 300;
             info.pt.y = 350;
-            assert_eq!(context.dispatch(WM_LBUTTONDOWN, &info), Some(true));
+            assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(false));
+            assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(false));
+            assert_eq!(dispatch(WM_LBUTTONDOWN, &info), Some(true));
             info.pt.y = 410;
-            assert_eq!(context.dispatch(WM_MOUSEMOVE, &info), Some(true));
-            assert_eq!(context.dispatch(WM_MOUSEMOVE, &info), Some(true));
-            assert_eq!(context.dispatch(WM_LBUTTONUP, &info), Some(true));
+            assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(true));
+            assert_eq!(dispatch(WM_MOUSEMOVE, &info), Some(true));
+            assert_eq!(dispatch(WM_LBUTTONUP, &info), Some(true));
             let drag = receiver.try_recv().unwrap();
             let release = receiver.try_recv().unwrap();
             assert!(receiver.try_recv().is_err(), "stationary input must not enqueue a replay");
@@ -1462,9 +1702,44 @@ mod tests {
         hook.set_crossdesk_enabled(false);
         replay(&up);
         replay(&down);
+        let mut output = record.0.lock().unwrap();
+        assert_eq!(
+            std::mem::take(&mut *output),
+            vec![
+                Injection::Button { at: Point::new(300.0, 350.0), down: true, right: false },
+                Injection::MoveTo(Point::new(300.0, 410.0)),
+                Injection::ReleaseButton { right: false },
+            ],
+            "provider switch must release the replayed down and discard stale jobs"
+        );
+        drop(output);
+
+        hook.set_crossdesk_enabled(true);
+        let (down, up) = start_drag();
+        replay(&down);
+        hook.reset_session();
+        replay(&up);
+        replay(&down);
         let output = record.0.lock().unwrap();
-        assert_eq!(output.len(), 3, "stale jobs must not move or press again");
-        assert_eq!(output.last(), Some(&Injection::ReleaseButton { right: false }));
+        assert_eq!(
+            *output,
+            vec![
+                Injection::Button { at: Point::new(300.0, 350.0), down: true, right: false },
+                Injection::MoveTo(Point::new(300.0, 410.0)),
+                Injection::ReleaseButton { right: false },
+            ],
+            "session reset must release the replayed down and discard stale jobs"
+        );
+        let engine = hook.engine.lock().unwrap();
+        assert_eq!(engine.crossdesk_touch.feed, crossdesk::FeedKind::Unknown);
+        assert!(engine.crossdesk_touch.deadline().is_none());
+        assert!(engine.crossdesk_replay_point.is_none());
+        assert_eq!(engine.regions(), &[region()]);
+        assert!(!engine.options().allow_scroll);
+        assert_ne!(
+            hook.input_route.load(Ordering::Acquire) & CROSSDESK_ROUTE,
+            0
+        );
     }
 
     #[test]

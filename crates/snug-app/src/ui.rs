@@ -30,6 +30,16 @@ enum MobileSheet {
     Screens,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelDestination { Remote, Preview, Reentry, Offscreen }
+
+fn panel_destination(ready: bool, preview: bool, settings_open: bool, reentry: bool) -> PanelDestination {
+    if ready { PanelDestination::Remote }
+    else if preview { PanelDestination::Preview }
+    else if reentry && !settings_open { PanelDestination::Reentry }
+    else { PanelDestination::Offscreen }
+}
+
 /// 手机屏窗口的标题。托盘生命周期里靠它找到自己的 `HWND`（eframe 不对外暴露句柄），
 /// 改这里必须和 `main.rs` 里 `ViewportBuilder::with_title` 保持一致。
 pub const WINDOW_TITLE: &str = "Snug 手机屏";
@@ -1069,6 +1079,9 @@ impl PhoneHomeApp {
         let saved = error.is_none();
         self.settings.set_config_save_error(error);
         self.desktop_settings.sync_runtime_from(&self.settings);
+        for pane in self.secondary.values_mut() {
+            pane.settings.sync_runtime_from(&self.settings);
+        }
         saved
     }
 
@@ -1082,7 +1095,7 @@ impl PhoneHomeApp {
         ctx: &egui::Context,
         phone_layout: Option<(snug_core::Rect, snug_core::Rect)>,
         computer_screen: bool,
-    ) {
+    ) -> bool {
         let state = self.state();
         let ready = state.screen_phase == PhoneScreenPhase::Ready;
         // 有窗口铺在手机屏上时，我们只留底部那条指示条（C# 里 `PhoneHomeWindow` 隐、
@@ -1110,7 +1123,8 @@ impl PhoneHomeApp {
             self.apply_ui_scale(ctx, if computer_screen { 1.0 } else { zoom }, "屏幕界面");
         }
         let computer_dock = computer_screen && !self.settings.is_open() && self.mobile_sheet.is_none();
-        let bounds = if ready {
+        let bounds = match panel_destination(ready, self.preview.is_some(), self.settings.is_open(), self.pill_mode()) {
+          PanelDestination::Remote => {
             if computer_dock {
                 phone_layout.map(|(screen, _)| {
                     self.computer_library.bounds(screen, ctx.pixels_per_point() as f64)
@@ -1120,22 +1134,10 @@ impl PhoneHomeApp {
             } else {
                 phone_layout.map(|(full, _)| full)
             }
-        } else if self.preview.is_some() {
-            self.preview_rect(ctx)
-        } else if self.settings.is_open() {
-            // 手机屏收起/没连，但用户从托盘打开了设置：设置是画在窗口里的，
-            // 窗口只有胶囊那么大就会被裁掉，所以临时按"主屏上的整块手机界面"显示。
-            match self.desktop_layout(ctx) {
-                Some((rect, scale)) => {
-                    self.apply_ui_scale(ctx, scale, "设置（无手机屏）");
-                    Some(rect)
-                }
-                None => None,
-            }
-        } else if self.pill_mode() {
-            self.pill_rect(ctx)
-        } else {
-            None
+          }
+          PanelDestination::Preview => self.preview_rect(ctx),
+          PanelDestination::Reentry => self.pill_rect(ctx),
+          PanelDestination::Offscreen => None,
         };
 
         let Some(bounds) = bounds else {
@@ -1150,16 +1152,17 @@ impl PhoneHomeApp {
             if self.last_offscreen != Some(true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
-            if let Some(hwnd) = self.phone_window
-                && self.last_offscreen != Some(true)
-            {
+            if let Some(hwnd) = self.phone_window {
                 let far = snug_core::Rect::new(-30_000.0, -30_000.0, 540.0, 800.0);
-                if snug_win::apply_placement(hwnd, &snug_win::PlacementRequest::new(far)) {
+                let mut request = snug_win::PlacementRequest::new(far);
+                request.no_activate = true;
+                if (self.last_offscreen != Some(true) || !snug_win::placement_matches(hwnd, &request, 2.0))
+                    && snug_win::placement::apply_background(hwnd, &request) {
                     crate::info!("手机屏未就绪：界面窗口挪到屏幕外待命");
                     self.last_offscreen = Some(true);
                 }
             }
-            return;
+            return false;
         };
         self.last_offscreen = Some(false);
 
@@ -1167,8 +1170,8 @@ impl PhoneHomeApp {
             self.phone_window = snug_win::find_own_window(WINDOW_TITLE);
         }
         let Some(hwnd) = self.phone_window else {
-            crate::warn!("找不到自己的窗口「{WINDOW_TITLE}」，手机屏界面暂留主屏");
-            return;
+            crate::warn!("找不到自己的窗口「{WINDOW_TITLE}」，等待确认手机屏位置");
+            return false;
         };
 
         // 除了"我们想要的矩形变了"，还要核对"窗口实际还在不在那里"：显示器 DPI 变化
@@ -1227,8 +1230,11 @@ impl PhoneHomeApp {
                 self.last_phone_rect = Some(bounds);
             } else {
                 crate::warn!("搬动手机屏界面失败（SetWindowPos 返回失败）");
+                self.last_phone_rect = None;
+                return false;
             }
         }
+        placed_ok || snug_win::placement_matches(hwnd, &request, 2.0)
     }
 
     /// 预览窗该摆在哪：主屏工作区里按机型比例居中。
@@ -1303,16 +1309,15 @@ impl PhoneHomeApp {
         });
         self.computer_library.expanded = self.selected_computer_screen();
         if self.preview_rect(ctx).is_none() {
-            crate::warn!("预览：拿不到主屏工作区，无法摆放预览窗");
-            self.preview = None;
+            crate::warn!("预览：暂未取得主屏工作区，等待下一次布局采样");
         }
         ctx.request_repaint();
     }
 
-    /// 命令行预览可直接打开全部应用或搜索页，便于检查实际渲染。
-    pub(crate) fn set_preview_library(&mut self, all: bool, search: Option<String>) {
+    /// 命令行预览可直接打开全部应用、搜索或置顶管理页，便于检查实际渲染。
+    pub(crate) fn set_preview_library(&mut self, all: bool, search: Option<String>, pins: bool) {
         if self.preview.is_some() {
-            self.library_ui.set_preview_page(all, search);
+            self.library_ui.set_preview_page(all, search, pins);
         }
     }
 
@@ -1447,7 +1452,8 @@ impl PhoneHomeApp {
 
     /// 把界面读到的运行态喂给设置窗（对应 C# 每次打开设置窗时的 `Refresh`）。
     fn refresh_settings_status(&mut self, ctx: &egui::Context) {
-        let needs_logs = self.settings.needs_logs() || self.desktop_settings.needs_logs();
+        let needs_logs = self.settings.needs_logs() || self.desktop_settings.needs_logs()
+            || self.secondary.values().any(|pane| pane.settings.needs_logs());
         self.poll_driver_probe(ctx, needs_logs);
         let state = self.state();
         let failed_resolution_screen = failed_resolution_screen(
@@ -1476,6 +1482,7 @@ impl PhoneHomeApp {
             failed_resolution_screen,
             windows_primary_status: self.controller.windows_primary_status(),
             crossdesk_restart: self.controller.restart_status(),
+            rustdesk_viewport: self.controller.rustdesk_viewport(),
             elevated: self.elevated,
             protected_login_copy: self.protected_login_copy,
             phone_screen_ready: state.screen_phase == PhoneScreenPhase::Ready,
@@ -1526,6 +1533,9 @@ impl PhoneHomeApp {
         let saved = self.save_config();
         if !saved && let Some(attempted) = revert_unsaved_primary_edit(&mut self.config, before) {
             self.settings.sync_committed_screens(&attempted, &self.config);
+            for pane in self.secondary.values_mut() {
+                pane.settings.sync_committed_screens(&attempted, &self.config);
+            }
             self.desktop_settings.sync_config(&self.config);
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
@@ -1536,6 +1546,9 @@ impl PhoneHomeApp {
             self.controller.set_phone_screen_mode(mode);
         }
         self.settings.sync_committed_screens(before, &self.config);
+        for pane in self.secondary.values_mut() {
+            pane.settings.sync_committed_screens(before, &self.config);
+        }
         self.desktop_settings.sync_config(&self.config);
         if repair_removed_screen_selection(&mut self.active_screen, &self.config) {
             self.controller.set_active_screen(self.active_screen.clone());
@@ -1550,10 +1563,7 @@ impl PhoneHomeApp {
             crate::info!("设置：{hint}");
         }
         match impact {
-            ChangeImpact::RebuildPhoneScreen => {
-                self.controller.apply_screens(&self.config);
-                self.controller.set_default_zoom(self.config.zoom_steps);
-            }
+            ChangeImpact::RebuildPhoneScreen => self.controller.apply_screens(&self.config),
             ChangeImpact::ReloadGestures => self.controller.apply_gesture_settings(&self.config),
             ChangeImpact::Screens => self.controller.apply_screens(&self.config),
             ChangeImpact::Theme | ChangeImpact::RefreshHomeBar | ChangeImpact::None => {}
@@ -1742,8 +1752,8 @@ impl PhoneHomeApp {
                 self.start_display_diagnostics(ctx, CaptureTrigger::Manual);
             }
             SettingsAction::StopDisplayDiagnostics => self.stop_display_diagnostics(),
-            SettingsAction::RetryPhoneScreen => {
-                self.controller.retry_exhausted_screen(self.active_screen.as_deref());
+            SettingsAction::RetryPhoneScreen(screen) => {
+                self.controller.retry_exhausted_screen(screen.as_deref().or(self.active_screen.as_deref()));
             }
             SettingsAction::OpenWindowsDisplaySettings => {
                 if let Err(error) = snug_win::apps::open_display_settings() {
@@ -1788,6 +1798,12 @@ impl PhoneHomeApp {
                 self.start_driver_task(ctx, crate::driver::retry_connection);
             }
             SettingsAction::RetryResolution(id) => self.controller.retry_resolution(id),
+            SettingsAction::UnpinScreenById(id) => {
+                if self.preview.is_none() { self.clear_primary_screen(&id, ctx); }
+            }
+            SettingsAction::DismissScreenById(id) => {
+                if self.preview.is_none() { self.dismiss_displayed_screen(Some(&id), ctx); }
+            }
             SettingsAction::RetrySaveConfig => {
                 self.save_config();
             }
@@ -1852,6 +1868,7 @@ impl eframe::App for PhoneHomeApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.library.set_pins(&self.config.pinned_apps);
         // 主题：每帧核对一次（`Auto` 还要看系统设置变没变），变了才重建样式。
         let dark = crate::theme::resolve_dark(self.config.theme);
         if dark != self.dark || self.palette.dark != dark {
@@ -2023,7 +2040,7 @@ impl eframe::App for PhoneHomeApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
         // 界面窗口跟着手机屏走（对应 C# 里 PhoneHomeWindow 一直待在虚拟屏上）。
-        self.sync_window(ctx, phone_layout, computer_screen);
+        let root_positioned = self.sync_window(ctx, phone_layout, computer_screen);
         let mut touch = self.show_secondary_screens(ctx, &secondary);
         if !computer_screen
             && let (Some((full, _)), Some(panel)) = (phone_layout, self.last_phone_rect)
@@ -2053,7 +2070,8 @@ impl eframe::App for PhoneHomeApp {
         if let Some(trigger) = automatic_capture_trigger(&state, &mut self.captured_display_failure) {
             self.start_display_diagnostics(ctx, trigger);
         }
-        let settings_open = self.settings.is_open() || self.desktop_settings.is_open();
+        let settings_open = self.settings.is_open() || self.desktop_settings.is_open()
+            || self.secondary.values().any(|pane| pane.settings.is_open());
         self.poll_autostart(ctx, settings_open);
         if settings_open {
             self.refresh_settings_status(ctx);
@@ -2069,6 +2087,19 @@ impl eframe::App for PhoneHomeApp {
         // 设置窗画在手机屏这块界面上：用户是在手机（UU 远程）上操作的，独立窗口开在
         // 电脑主屏反而看不见。顶部有「返回」可以关掉，标题栏的 X 也能关。
         let showing_settings = self.settings.is_open();
+        if self.settings.live_screen().is_some_and(|screen| {
+            crate::controller::selected_screen_id(&self.config, self.active_screen.as_deref()).as_deref() != Some(screen)
+        }) {
+            self.settings.close();
+            ctx.request_repaint();
+            return;
+        }
+        if showing_settings && !root_positioned {
+            self.library_ui.hide();
+            self.computer_library.hide();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         let before = self.config.clone();
         let outcome = self.settings.show(ctx, &mut self.config);
         self.apply_settings_change(ctx, &before, outcome);
@@ -2079,22 +2110,33 @@ impl eframe::App for PhoneHomeApp {
             return;
         }
         if showing_settings || self.settings.is_open() {
-            if !self.settings.is_open() { ctx.request_repaint(); }
+            self.library_ui.hide();
+            self.computer_library.hide();
+            if !self.settings.is_open() {
+                ctx.request_repaint();
+            }
             return;
         }
 
         // 手机屏被收起、还能重进：窗口缩成主屏右下角的小胶囊（C# `PhoneReentryWindow`）。
         if self.pill_mode() {
+            self.library_ui.hide();
+            self.computer_library.hide();
             self.draw_pill(ctx);
             return;
         }
         let computer_bounds = phone_layout.map(|(full, _)| full)
             .or_else(|| self.preview.as_ref().and(self.last_phone_rect));
         if computer_screen && let Some(screen) = computer_bounds {
+            self.library_ui.hide();
             if self.mobile_sheet.is_some() {
+                self.computer_library.hide();
                 self.draw_screen_picker(ctx);
             } else {
                 let state = self.state();
+                if let Some(config) = selected_screen_config(&self.config, displayed_screen(&self.active_screen, &self.preview)) {
+                    self.computer_library.screen_name = config.name;
+                }
                 match self.computer_library.show(ctx, &mut self.library, screen, state.work.is_some(), &state.borrowed, self.preview.is_some()) {
                     Some(ComputerAction::Focus(window)) if self.preview.is_none() => {
                         self.controller.focus_window(window.key, screen);
@@ -2110,13 +2152,20 @@ impl eframe::App for PhoneHomeApp {
             return;
         }
 
+        self.computer_library.hide();
         // 有窗口铺在手机屏上时，界面只剩底部指示条（C#：PhoneHomeWindow 隐、HomeBarWindow 显）。
         // 和 `sync_window` 同一个条件：点了「‹ 资源库」之后 `list_visible=true`，即使窗口
         // 还铺在手机屏上，也必须回到资源库列表。
         let bar_state = self.state();
-        if bar_state.placed.is_some() && !bar_state.list_visible && !self.settings.is_open()
-            && self.mobile_sheet.is_none() {
-            if !self.shots.is_open() { self.draw_home_bar(ctx); }
+        if bar_state.placed.is_some()
+            && !bar_state.list_visible
+            && !self.settings.is_open()
+            && self.mobile_sheet.is_none()
+        {
+            self.library_ui.hide();
+            if !self.shots.is_open() {
+                self.draw_home_bar(ctx);
+            }
             return;
         }
 
@@ -2126,8 +2175,12 @@ impl eframe::App for PhoneHomeApp {
 
 impl PhoneHomeApp {
     fn selected_computer_screen(&self) -> bool {
+        let state = self.state();
+        if self.preview.is_none() && state.display_id.is_some() {
+            return state.behavior == snug_core::ScreenBehavior::Computer;
+        }
         selected_screen_config(&self.config, displayed_screen(&self.active_screen, &self.preview))
-            .is_some_and(|screen| screen.enabled && screen.device.kind == snug_core::DeviceKind::Computer)
+            .is_some_and(|screen| screen.enabled && screen.effective_behavior() == snug_core::ScreenBehavior::Computer)
     }
 
     fn dismiss_active_screen(&mut self, ctx: &egui::Context) {
@@ -2224,6 +2277,11 @@ impl PhoneHomeApp {
     }
 
     fn draw_mobile_home(&mut self, ctx: &egui::Context) {
+        if self.mobile_sheet.is_some() {
+            self.library_ui.hide();
+            self.draw_screen_picker(ctx);
+            return;
+        }
         let state = self.state();
         let screens = self.controller.enabled_screens();
         let selected_screen = crate::controller::selected_screen_id(
@@ -2235,8 +2293,6 @@ impl PhoneHomeApp {
             .or_else(|| screens.first())
             .map(|(_, name)| name.as_str())
             .unwrap_or("手机屏");
-        self.library_ui.is_primary_screen = selected_screen.is_some()
-            && self.config.windows_primary_screen == selected_screen;
         let action = self.library_ui.show(
             ctx,
             &mut self.library,
@@ -2258,7 +2314,6 @@ impl PhoneHomeApp {
         let mut close = false;
         let mut chosen = None;
         let mut settings = false;
-        let mut dismiss = false;
         let selected_screen = crate::controller::selected_screen_id(
             &self.config, displayed_screen(&self.active_screen, &self.preview),
         );
@@ -2285,10 +2340,6 @@ impl PhoneHomeApp {
             }
             ui.label("归属保护模式保留 Windows 当前缩放比例，如需调整请在 Windows 显示设置中修改。");
             ui.add_space(8.0);
-            if self.preview.is_none() && touch_button(ui, "退出这块屏…").clicked() {
-                dismiss = true;
-                close = true;
-            }
             if touch_button(ui, "取消").clicked() {
                 close = true;
             }
@@ -2311,10 +2362,6 @@ impl PhoneHomeApp {
         if settings {
             self.apply_library_action(LibraryAction::Settings, ctx);
         }
-        if dismiss {
-            self.library_ui.request_dismiss();
-            ctx.request_repaint();
-        }
     }
 
     fn apply_library_action(&mut self, action: LibraryAction, ctx: &egui::Context) {
@@ -2322,12 +2369,19 @@ impl PhoneHomeApp {
             crate::info!("预览：只读模式，未执行应用或显示器操作");
             return;
         }
-        let screen = self.active_screen.clone();
+        let screen = displayed_screen(&self.active_screen, &self.preview).map(str::to_owned);
         self.apply_library_action_for(action, ctx, screen.as_deref());
     }
 
     fn apply_library_action_for(&mut self, action: LibraryAction, ctx: &egui::Context, screen: Option<&str>) {
         match action {
+            LibraryAction::TogglePin(app_id) => {
+                if self.preview.is_none() {
+                    self.config.pinned_apps = self.library.toggle_pin(&app_id);
+                    self.save_config();
+                    self.desktop_settings.sync_config(&self.config);
+                }
+            }
             LibraryAction::App(AppAction::Pull(window)) => self.controller.pull(screen, window),
             LibraryAction::App(AppAction::Open(app)) => self.controller.open(screen, app),
             LibraryAction::NewWindow(app) => self.controller.new_window(screen, app),
@@ -2335,9 +2389,14 @@ impl PhoneHomeApp {
             LibraryAction::CloseWindow(window) => self.controller.close_window(screen, window),
             LibraryAction::ReturnPlaced => self.controller.return_to_placed_of(screen),
             LibraryAction::RestorePlaced => self.controller.restore_placed(screen),
-            LibraryAction::ClearPrimary => {
+            LibraryAction::SwitchToTouch => {
                 if let Some(id) = crate::controller::selected_screen_id(&self.config, screen) {
-                    self.clear_primary_screen(&id, ctx);
+                    let before = self.config.clone();
+                    self.config = self.config.with_screen_updated(&id, |mut screen| {
+                        screen.behavior = Some(snug_core::ScreenBehavior::TouchScreen);
+                        screen
+                    });
+                    self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
                 }
             }
             LibraryAction::ZoomIn => self.controller.adjust_zoom(screen, 1),
@@ -2346,8 +2405,10 @@ impl PhoneHomeApp {
             LibraryAction::DismissNotice => self.controller.dismiss_notice(screen),
             LibraryAction::ConfirmManualZoomReset => self.controller.confirm_manual_zoom_reset(screen),
             LibraryAction::Settings => {
-                self.settings.select_tab(SettingsTab::Screens);
-                self.settings.open();
+                if let Some(config) = selected_screen_config(&self.config, screen) {
+                    self.settings.open_screen_detail(&config, self.preview.is_none());
+                    self.last_phone_rect = None;
+                }
             }
             LibraryAction::Screens => {
                 self.mobile_sheet = Some(MobileSheet::Screens);
@@ -2465,24 +2526,17 @@ fn return_bar(
                 ui.data_mut(|data| data.insert_temp(id, placed.zoom));
             }
         }
+        if placed.is_some_and(|window| !window.zoomable()) {
+            ui.small("应用内调字号").on_hover_text("可在应用的“视图”或“设置”中调整，浏览器支持 Ctrl + 加号或减号。");
+        }
         if screenshot {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(48.0, height), egui::Sense::click());
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "截图当前窗口")
             });
-            let camera = egui::Rect::from_center_size(rect.center(), egui::vec2(23.0, 16.0));
-            ui.painter().rect_stroke(
-                camera,
-                3.0,
-                egui::Stroke::new(1.8_f32, palette.text_weak),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().circle_stroke(
-                camera.center(),
-                4.0,
-                egui::Stroke::new(1.8_f32, palette.text_weak),
-            );
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "截图",
+                egui::FontId::proportional(14.0), palette.text);
             if response.on_hover_text("截图当前窗口").clicked() {
                 action = Some(ReturnBarAction::Capture);
             }
@@ -2495,20 +2549,8 @@ fn return_bar(
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "返回 App 资源库")
         });
         let center = rect.center();
-        ui.painter().line_segment(
-            [
-                center + egui::vec2(-9.0, 3.0),
-                center + egui::vec2(0.0, -3.0),
-            ],
-            egui::Stroke::new(2.5_f32, palette.text_weak),
-        );
-        ui.painter().line_segment(
-            [
-                center + egui::vec2(0.0, -3.0),
-                center + egui::vec2(9.0, 3.0),
-            ],
-            egui::Stroke::new(2.5_f32, palette.text_weak),
-        );
+        ui.painter().text(center, egui::Align2::CENTER_CENTER, "资源库",
+            egui::FontId::proportional(14.0), palette.text);
         if constrained {
             ui.painter().text(
                 rect.right_center() - egui::vec2(18.0, 0.0),
@@ -2807,6 +2849,7 @@ mod mobile_layout_tests {
             },
             LibraryAction::DismissNotice,
             LibraryAction::ConfirmManualZoomReset,
+            LibraryAction::TogglePin("fixture.exe".into()),
         ] {
             assert!(library_action_changes_desktop(&action));
         }
@@ -2817,6 +2860,16 @@ mod mobile_layout_tests {
         ] {
             assert!(!library_action_changes_desktop(&action));
         }
+    }
+
+    #[test]
+    fn remote_settings_wait_offscreen_until_their_display_is_ready() {
+        use PanelDestination::*;
+        assert_eq!(panel_destination(false, false, true, true), Offscreen);
+        assert_eq!(panel_destination(false, false, true, false), Offscreen);
+        assert_eq!(panel_destination(true, false, true, true), Remote);
+        assert_eq!(panel_destination(false, true, true, false), Preview);
+        assert_eq!(panel_destination(false, false, false, true), Reentry);
     }
 
     #[test]

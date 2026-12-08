@@ -1,9 +1,10 @@
 use super::*;
 use crate::controller::TouchPane;
-use snug_core::{DeviceKind, ScreenConfig};
+use snug_core::ScreenConfig;
 
 pub(super) struct SecondaryPane {
     mobile: MobileLibraryUi,
+    pub(super) settings: SettingsWindow,
     computer: ComputerLibrary,
     shots: crate::shots::Shots,
 }
@@ -12,6 +13,7 @@ impl Default for SecondaryPane {
     fn default() -> Self {
         Self {
             mobile: MobileLibraryUi::default(),
+            settings: SettingsWindow::default(),
             computer: ComputerLibrary::default(),
             shots: crate::shots::Shots::new(Arc::new(|| {})),
         }
@@ -71,14 +73,20 @@ impl PhoneHomeApp {
                 .display_id
                 .and_then(|id| self.display_layout.phone_bounds(id))
             else {
+                if let Some(pane) = self.secondary.get_mut(&screen.id) {
+                    pane.mobile.hide();
+                    pane.computer.hide();
+                }
                 continue;
             };
             let (viewport, title, builder) = viewport_for(&screen.id);
             let pane = self.secondary.entry(screen.id.clone()).or_default();
-            pane.mobile.is_primary_screen = self.config.windows_primary_screen.as_ref() == Some(&screen.id);
+            pane.computer.screen_name.clone_from(&screen.name);
             let mut action = None;
             let mut bar_action = None;
-            let computer = screen.device.kind == DeviceKind::Computer;
+            let settings_before = pane.settings.is_open().then(|| self.config.clone());
+            let mut settings_outcome = SettingsOutcome::Idle;
+            let computer = state.behavior == snug_core::ScreenBehavior::Computer;
             ctx.show_viewport_immediate(viewport, builder, |child, class| {
                 if class == egui::ViewportClass::Embedded {
                     return;
@@ -90,7 +98,9 @@ impl PhoneHomeApp {
                 pane.shots.poll();
                 let showing_bar =
                     state.placed.is_some() && !state.list_visible && !pane.shots.is_open();
-                let bounds = if computer {
+                let bounds = if pane.settings.is_open() {
+                    full
+                } else if computer {
                     pane.computer.bounds(full, child.pixels_per_point() as f64)
                 } else if showing_bar {
                     bar
@@ -98,7 +108,9 @@ impl PhoneHomeApp {
                     full
                 };
                 let mut request = snug_win::PlacementRequest::new(bounds);
-                request.no_activate = if computer {
+                request.no_activate = if pane.settings.is_open() {
+                    false
+                } else if computer {
                     !pane.computer.expanded
                 } else {
                     showing_bar
@@ -109,11 +121,20 @@ impl PhoneHomeApp {
                     return;
                 };
                 if !snug_win::placement_matches(window, &request, 2.0)
-                    && !snug_win::placement::apply_background(window, &request)
+                    && (!snug_win::placement::apply_background(window, &request)
+                        || !snug_win::placement_matches(window, &request, 2.0))
                 {
                     return;
                 }
+                if pane.settings.is_open() {
+                    pane.mobile.hide();
+                    pane.computer.hide();
+                    pane.settings.sync_runtime_from(&self.settings);
+                    settings_outcome = pane.settings.show(child, &mut self.config);
+                    return;
+                }
                 if computer {
+                    pane.mobile.hide();
                     action = pane.computer.show(
                         child,
                         &mut self.library,
@@ -124,12 +145,15 @@ impl PhoneHomeApp {
                     );
                     return;
                 }
+                pane.computer.hide();
                 if let Some(region) = TouchPane::for_display(state, full, bounds) {
                     touch.push(region);
                 }
                 if pane.shots.is_open() {
+                    pane.mobile.hide();
                     pane.shots.show(child);
                 } else if showing_bar {
+                    pane.mobile.hide();
                     let constrained = matches!(
                         state.notice,
                         Some(snug_core::desk::DeskNotice::WindowTooLarge { .. })
@@ -173,6 +197,21 @@ impl PhoneHomeApp {
                     ReturnBarAction::Zoom(steps) => self.controller.set_placed_zoom(Some(&screen.id), placed.window.key, steps),
                 }
             }
+            if matches!(
+                action,
+                Some(ComputerAction::Library(LibraryAction::Settings))
+            ) {
+                pane.mobile.hide();
+                pane.computer.hide();
+                pane.settings.open_screen_detail(screen, true);
+                ctx.request_repaint();
+                continue;
+            }
+            let settings_actions = pane.settings.take_actions();
+            if let Some(before) = settings_before {
+                self.apply_settings_change(ctx, &before, settings_outcome);
+            }
+            for queued in settings_actions { self.apply_setting(queued, ctx); }
             match action {
                 Some(ComputerAction::Focus(window)) => {
                     self.controller.focus_window(window.key, full)
@@ -181,7 +220,7 @@ impl PhoneHomeApp {
                     self.controller.return_borrowed(Some(&screen.id), key)
                 }
                 Some(ComputerAction::Library(action)) => {
-                    if matches!(action, LibraryAction::Screens | LibraryAction::Settings) {
+                    if matches!(action, LibraryAction::Screens) {
                         self.active_screen = Some(screen.id.clone());
                         self.controller
                             .set_active_screen(self.active_screen.clone());

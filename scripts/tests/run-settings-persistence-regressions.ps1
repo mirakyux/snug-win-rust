@@ -7,9 +7,10 @@ $output = [IO.Path]::GetFullPath((Join-Path $repo $OutputDirectory))
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $source = [IO.File]::ReadAllText((Join-Path $repo 'crates/snug-app/src/ui.rs'))
 $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'settings-persistence-harness.template.rs'))
-$methods = @('fn save_config', 'fn apply_settings_change') | ForEach-Object { Get-RustItem $source $_ }
+$methods = @('fn save_config', 'fn report_config_save', 'fn apply_settings_change') | ForEach-Object { Get-RustItem $source $_ }
 $generated = $template.Replace('/* PRODUCTION_METHODS */', ($methods -join "`n"))
-$generated = $generated.Replace('/* PRODUCTION_SELECTION_HELPER */', (Get-RustItem $source 'fn repair_removed_screen_selection'))
+$helpers = @('fn repair_removed_screen_selection', 'fn revert_unsaved_primary_edit') | ForEach-Object { Get-RustItem $source $_ }
+$generated = $generated.Replace('/* PRODUCTION_HELPERS */', ($helpers -join "`n"))
 $harness = Join-Path $output 'settings-persistence.rs'
 [IO.File]::WriteAllText($harness, $generated)
 foreach ($profile in @('debug', 'release')) {

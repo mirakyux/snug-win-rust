@@ -156,6 +156,7 @@ impl SettingsWindow {
                 }
             });
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+            changed |= super::super::screen_behavior_controls(ui, &mut screen);
             changed |= self.edit_model(ui, &mut screen);
 
             let draft = self
@@ -163,6 +164,12 @@ impl SettingsWindow {
                 .entry(id.clone())
                 .or_insert_with(|| ResolutionDraft::from_screen(&screen));
             desktop_resolution(ui, draft);
+            super::super::resolution::remote_controls(
+                ui,
+                draft,
+                &screen,
+                self.status.rustdesk_viewport,
+            );
             super::super::resolution::clarity_controls(ui, draft, &screen);
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -342,7 +349,7 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(720.0, 620.0),
+                    egui::vec2(720.0, 900.0),
                 )),
                 events,
                 ..Default::default()

@@ -90,9 +90,17 @@ where
         }
         let json = serde_json::to_string_pretty(value)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension(format!("tmp-{}-{}", std::process::id(), timestamp()));
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (tmp, mut file) = loop {
+            let serial = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = self.path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => break (tmp, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
         let result = (|| {
-            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             drop(file);
@@ -454,6 +462,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("snug-store-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
         dir.join("data.json")
+    }
+
+    #[test]
+    fn save_leaves_a_preexisting_temp_file_untouched() {
+        const CHILD: &str = "SNUG_STORE_TEMP_COLLISION_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "store::tests::save_leaves_a_preexisting_temp_file_untouched"])
+                .env(CHILD, "1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let path = temp_path("temp-collision");
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let existing = path.with_extension(format!("tmp-{}-0", std::process::id()));
+        fs::write(&existing, b"another write").unwrap();
+        let store = JsonFileStore::new(&path);
+        store.save(&Demo { value: 17 }).unwrap();
+        assert_eq!(store.try_load_strict().unwrap(), Some(Demo { value: 17 }));
+        assert_eq!(fs::read(existing).unwrap(), b"another write");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

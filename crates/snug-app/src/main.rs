@@ -20,6 +20,7 @@ mod privileged;
 mod primary_session;
 mod projection;
 mod remote_check;
+mod rustdesk_session;
 mod settings;
 mod theme;
 mod shots;
@@ -38,17 +39,9 @@ fn main() -> eframe::Result<()> {
     if arguments.first().is_some_and(|arg| matches!(arg.as_str(), "--check-remote" | "--dump-remote")) {
         std::process::exit(remote_check::run(&arguments));
     }
-    let preview_settings = arguments.iter().find_map(|argument| {
-        argument
-            .strip_prefix("--preview-settings=")
-            .map(|tab| match tab {
-                "general" => settings::SettingsTab::Home,
-                "interaction" => settings::SettingsTab::Gestures,
-                "diagnostics" => settings::SettingsTab::Diagnostics,
-                _ => settings::SettingsTab::Screens,
-            })
-    });
+    let preview_settings = arguments.iter().find_map(|argument| phone_settings_preview(argument));
     let preview_all = arguments.iter().any(|argument| argument == "--preview-all");
+    let preview_pins = arguments.iter().any(|argument| argument == "--preview-pins");
     let preview_desktop_settings = arguments.iter().any(|argument| argument == "--preview-desktop-settings");
     let preview_search = arguments
         .iter()
@@ -60,6 +53,7 @@ fn main() -> eframe::Result<()> {
         .map(std::path::PathBuf::from);
     let phone_preview_requested = preview_settings.is_some()
         || preview_all
+        || preview_pins
         || preview_search.is_some()
         || preview_output.is_some()
         || arguments.iter().any(|argument| argument == "--preview");
@@ -123,12 +117,6 @@ fn main() -> eframe::Result<()> {
     snug_win::set_warn_sink(|message| crate::warn!("{message}"));
     // 信息通道同理：平台层的成功路径（如"已按归属记录清理残留手机屏"）也要进日志。
     snug_win::set_info_sink(|message| crate::info!("{message}"));
-    // 主线程要调 shell COM（App 图标走 IShellItemImageFactory）：先初始化 STA。
-    // 返回 true 表示这次是我们初始化的，退出前必须配对释放；false 表示线程早已初始化过。
-    let com_owned = snug_win::init_sta();
-    if !com_owned {
-        crate::info!("主线程 COM 已由别处初始化，跳过 STA 初始化");
-    }
     crate::info!("SnugWin (Rust) 启动 v{}", env!("CARGO_PKG_VERSION"));
     crate::info!("进程权限：{}", if elevated { "管理员" } else { "普通用户" });
 
@@ -140,6 +128,12 @@ fn main() -> eframe::Result<()> {
             return Ok(());
         }
     };
+
+    // The GUI thread uses Shell COM for icons. Each successful STA request owns one reference.
+    let com_owned = snug_win::init_sta();
+    if !com_owned {
+        crate::warn!("无法在主线程初始化 STA，部分应用图标可能不可用");
+    }
 
     // Global startup tasks must not be rewritten by an isolated test instance.
     if elevated && !isolated && !start_minimized && !preview_requested && !update_mode
@@ -202,15 +196,15 @@ fn main() -> eframe::Result<()> {
         .with_taskbar(false)
         .with_inner_size([logical.width as f32, logical.height as f32])
         .with_min_inner_size([540.0, 800.0]);
-    if start_minimized {
-        // 开机自启时**别在主屏上闪一下**：先建在屏幕外，等手机屏就绪由 `sync_window`
-        // 摆到虚拟屏上。这里不用 `Visible(false)`——真机验证过，窗口一隐藏 eframe
-        // 就不再出帧，托盘点击、退出请求、搬窗会全部失效。
-        viewport = viewport.with_position([-30_000.0, -30_000.0]);
+    if !update_mode {
+        // The root belongs to the remote screen. Its first native frame must wait
+        // off the desktop until the target or an explicit preview is positioned.
+        viewport = viewport.with_position([-30_000.0, -30_000.0]).with_active(false);
     }
 
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         // Decouple both windows from the display's next vblank, including an off-screen root.
         vsync: false,
         ..Default::default()
@@ -257,7 +251,7 @@ fn main() -> eframe::Result<()> {
             }
             if phone_preview_requested {
                 app.open_preview(&cc.egui_ctx);
-                app.set_preview_library(preview_all, preview_search);
+                app.set_preview_library(preview_all, preview_search, preview_pins);
             }
             if let Some(tab) = preview_settings {
                 app.settings.select_tab(tab);
@@ -284,6 +278,19 @@ fn main() -> eframe::Result<()> {
     }
     logging::shutdown();
     result
+}
+
+fn phone_settings_preview(argument: &str) -> Option<settings::SettingsTab> {
+    let tab = match argument {
+        "--preview-settings" => "",
+        other => other.strip_prefix("--preview-settings=")?,
+    };
+    Some(match tab {
+        "general" => settings::SettingsTab::Home,
+        "interaction" => settings::SettingsTab::Gestures,
+        "diagnostics" => settings::SettingsTab::Diagnostics,
+        _ => settings::SettingsTab::Screens,
+    })
 }
 
 fn load_config(paths: &Paths) -> AppConfig {
@@ -335,6 +342,7 @@ fn load_catalog_from(external: Option<&std::path::Path>) -> Option<PhoneCatalog>
 
 /// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
 fn install_fonts(ctx: &egui::Context) -> std::io::Result<()> {
+    ctx.on_end_pass("snug-viewport-font-atlas", std::sync::Arc::new(embedded_fonts::sync_viewport_font_atlas));
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyhl.ttc",
@@ -416,6 +424,14 @@ fn has_minimized_flag(args: impl IntoIterator<Item = String>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mobile_settings_preview_flags_do_not_select_the_desktop_window() {
+        use crate::settings::SettingsTab;
+        assert_eq!(super::phone_settings_preview("--preview-settings"), Some(SettingsTab::Screens));
+        assert_eq!(super::phone_settings_preview("--preview-settings=general"), Some(SettingsTab::Home));
+        assert_eq!(super::phone_settings_preview("--preview"), None);
+        assert_eq!(super::phone_settings_preview("--preview-desktop-settings"), None);
+    }
     use super::{has_minimized_flag, load_catalog_from};
 
     #[test]

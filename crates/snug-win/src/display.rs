@@ -152,14 +152,13 @@ fn is_virtual_monitor(monitor: &MonitorSnapshot) -> bool {
         || friendly.contains("virtual")
 }
 
+fn contains_screen_pixel(bounds: Rect, point: Point) -> bool {
+    point.x >= bounds.min_x() && point.x < bounds.max_x()
+        && point.y >= bounds.min_y() && point.y < bounds.max_y()
+}
+
 fn monitor_at_point(monitors: &[MonitorSnapshot], point: Point) -> Option<&MonitorSnapshot> {
-    let mut matching = monitors.iter().filter(|monitor| {
-        // Windows coordinates put the shared edge on the display to its right or below.
-        point.x >= monitor.bounds.min_x()
-            && point.x < monitor.bounds.max_x()
-            && point.y >= monitor.bounds.min_y()
-            && point.y < monitor.bounds.max_y()
-    });
+    let mut matching = monitors.iter().filter(|m| contains_screen_pixel(m.bounds, point));
     let first = matching.next()?;
     matching.next().is_none().then_some(first)
 }
@@ -331,7 +330,7 @@ pub fn cursor_rescue_point(cursor: Point, monitors: &[MonitorSnapshot]) -> Optio
     if monitors.is_empty() {
         return None;
     }
-    if monitors.iter().any(|m| m.bounds.contains(cursor)) {
+    if monitors.iter().any(|m| contains_screen_pixel(m.bounds, cursor)) {
         return None;
     }
     let target = monitors
@@ -3123,9 +3122,8 @@ pub fn driver_pipe_name() -> &'static str {
 }
 
 fn interrupted_cursor_destination(cursor: Point, monitors: &[MonitorSnapshot]) -> Option<(u32, Point)> {
-    let mut under = monitors.iter().filter(|monitor| monitor.bounds.contains(cursor));
-    let source = under.next()?;
-    if under.next().is_some() || source.is_primary { return None; }
+    let source = monitor_at_point(monitors, cursor)?;
+    if source.is_primary { return None; }
     let id = source.virtual_display_id?;
     let mut primaries = monitors.iter().filter(|monitor| monitor.is_primary);
     let primary = primaries.next()?;
@@ -4525,6 +4523,9 @@ mod tests {
         let mut monitors = vec![main, phone];
         assert_eq!(interrupted_cursor_destination(b.center(), &monitors), Some((2, Point::new(50.0, 40.0))));
         assert_eq!(interrupted_cursor_destination(a.center(), &monitors), None);
+        let seam = Point::new(100.0, 50.0);
+        assert_eq!(interrupted_cursor_destination(seam, &monitors), Some((2, Point::new(50.0, 40.0))));
+        assert_eq!(cursor_rescue_point(seam, &monitors[..1]), Some(a.center()));
         monitors.push(monitors[1].clone());
         assert_eq!(interrupted_cursor_destination(b.center(), &monitors), None);
         monitors.pop();

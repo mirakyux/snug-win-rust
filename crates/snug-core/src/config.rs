@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::screen_plan::{ScreenBehavior, ScreenPlan};
+
 use crate::phone_models::{
     DeviceKind, PHONE_SCREEN_NAME, PhoneCatalog, PhoneChoice, PhoneScreenSpec, ScreenOrientation,
 };
@@ -134,6 +136,9 @@ impl ScreenResolution {
 /// 一块（虚拟）屏的配置，对应 C# `ScreenConfig`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreenConfig {
+    /// Last explicitly applied remote fitting profile; never overrides saved pixels.
+    pub fit_remote: Option<crate::remote_viewport::FitRemote>,
+    pub behavior: Option<ScreenBehavior>,
     pub id: String,
     pub orientation: ScreenOrientation,
     pub device: PhoneChoice,
@@ -160,7 +165,13 @@ impl ScreenConfig {
             name: PHONE_SCREEN_NAME.to_string(),
             resolution: Some(ScreenResolution::DEFAULT),
             alternate_resolution: None,
+            behavior: None,
+            fit_remote: None,
         }
+    }
+
+    pub fn effective_behavior(&self) -> ScreenBehavior {
+        self.behavior.unwrap_or_else(|| ScreenPlan::behavior_of(self.device.kind))
     }
 
     pub fn default_resolution_for_editor(&self, orientation: ScreenOrientation) -> ScreenResolution {
@@ -215,8 +226,22 @@ impl ScreenConfig {
 
     /// 兜底：空 id 生成新的、无效规格回落标准屏、电脑强制横屏、空名字用建议名。
     pub fn sanitize(self) -> Self {
-        let Self { id, orientation, device, enabled, name, resolution, alternate_resolution } = self;
-        let id = if id.trim().is_empty() { new_guid() } else { crate::paths::safe_screen_id(id.trim()).into_owned() };
+        let Self {
+            id,
+            orientation,
+            device,
+            enabled,
+            name,
+            resolution,
+            alternate_resolution,
+            behavior,
+            fit_remote,
+        } = self;
+        let id = if id.trim().is_empty() {
+            new_guid()
+        } else {
+            crate::paths::safe_screen_id(id.trim()).into_owned()
+        };
         let kind = device.kind;
         let screen = if device.screen.is_valid() {
             device.screen
@@ -240,7 +265,17 @@ impl ScreenConfig {
         let alternate_resolution = alternate_resolution.filter(|value| {
             kind.is_touch() && value.is_valid() && value.orientation() != active_orientation
         });
-        Self { id, orientation, device, enabled, name, resolution, alternate_resolution }
+        Self {
+            id,
+            orientation,
+            device,
+            enabled,
+            name,
+            resolution,
+            alternate_resolution,
+            behavior,
+            fit_remote,
+        }
     }
 }
 
@@ -254,6 +289,8 @@ impl Default for ScreenConfig {
             name: PHONE_SCREEN_NAME.to_string(),
             resolution: Some(ScreenResolution::DEFAULT),
             alternate_resolution: None,
+            behavior: None,
+            fit_remote: None,
         }
     }
 }
@@ -273,6 +310,7 @@ pub struct AppConfig {
     pub asklink_enabled: bool,
     pub crossdesk_restart_when_idle: bool,
     pub sunlogin_enabled: bool,
+    pub rustdesk_enabled: bool,
     pub uu_background_wait: bool,
     pub gestures: bool,
     pub gesture_scroll: bool,
@@ -282,6 +320,9 @@ pub struct AppConfig {
     pub screenshot: bool,
     pub auto_check_updates: bool,
     pub zoom_steps: i32,
+    pub tablet_zoom_steps: i32,
+    /// App identities in the order the user pinned them; independent of running processes.
+    pub pinned_apps: Vec<String>,
     pub theme: AppThemeMode,
     /// 旧版单屏字段：保留给应用层，迁移/兜底后与 `screens` 里的主手机屏保持一致。
     pub phone: PhoneChoice,
@@ -305,6 +346,7 @@ impl Default for AppConfig {
             asklink_enabled: false,
             crossdesk_restart_when_idle: false,
             sunlogin_enabled: false,
+            rustdesk_enabled: false,
             uu_background_wait: false,
             gestures: true,
             gesture_scroll: true,
@@ -314,6 +356,8 @@ impl Default for AppConfig {
             screenshot: false,
             auto_check_updates: true,
             zoom_steps: 2,
+            tablet_zoom_steps: 0,
+            pinned_apps: Vec::new(),
             theme: AppThemeMode::Light,
             phone: PhoneChoice::standard(),
             screens: None,
@@ -385,6 +429,14 @@ impl AppConfig {
             .cloned();
 
         self.zoom_steps = self.zoom_steps.clamp(MIN_ZOOM_STEPS, MAX_ZOOM_STEPS);
+        self.tablet_zoom_steps = self.tablet_zoom_steps.clamp(MIN_ZOOM_STEPS, MAX_ZOOM_STEPS);
+        let mut pinned = HashSet::new();
+        self.pinned_apps = self
+            .pinned_apps
+            .into_iter()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && pinned.insert(id.to_ascii_lowercase()))
+            .collect();
         self.phone = legacy_phone
             .as_ref()
             .map(|s| s.device.clone())
@@ -451,6 +503,8 @@ impl AppConfig {
             name: clean_name,
             resolution: Some(ScreenResolution::default_for(clean_orientation)),
             alternate_resolution: None,
+            behavior: None,
+            fit_remote: None,
         }
         .sanitize();
         list.push(screen);
@@ -514,7 +568,9 @@ impl AppConfig {
         cfg.phone_safe_area = get_bool(obj, "phonesafearea").unwrap_or(false);
         cfg.simultaneous_screens = get_bool(obj, "simultaneousscreens").unwrap_or(false);
         cfg.asklink_enabled = get_bool(obj, "asklinkenabled").unwrap_or(false);
-        cfg.crossdesk_restart_when_idle = get_bool(obj, "crossdeskrestartwhenidle").unwrap_or(false);
+        cfg.crossdesk_restart_when_idle =
+            get_bool(obj, "crossdeskrestartwhenidle").unwrap_or(false);
+        cfg.rustdesk_enabled = get_bool(obj, "rustdeskenabled").unwrap_or(false);
         cfg.crossdesk_enabled = get_bool(obj, "crossdeskenabled").unwrap_or(false);
         cfg.sunlogin_enabled = get_bool(obj, "sunloginenabled").unwrap_or(false);
         cfg.uu_background_wait = get_bool(obj, "uubackgroundwait").unwrap_or(false);
@@ -529,7 +585,21 @@ impl AppConfig {
         cfg.screenshot = get_bool(obj, "screenshot").unwrap_or(cfg.screenshot);
         cfg.auto_check_updates =
             get_bool(obj, "autocheckupdates").unwrap_or(cfg.auto_check_updates);
-        cfg.zoom_steps = get_i64(obj, "zoomsteps").map(|v| v as i32).unwrap_or(cfg.zoom_steps);
+        let read_zoom = |key, fallback| get_i64(obj, key)
+            .map(|v| v.clamp(MIN_ZOOM_STEPS.into(), MAX_ZOOM_STEPS.into()) as i32)
+            .unwrap_or(fallback);
+        cfg.zoom_steps = read_zoom("zoomsteps", cfg.zoom_steps);
+        cfg.tablet_zoom_steps = read_zoom("tabletzoomsteps", cfg.tablet_zoom_steps);
+        cfg.pinned_apps = get_value(obj, "pinnedapps")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         cfg.welcomed = get_bool(obj, "welcomed").unwrap_or(cfg.welcomed);
         cfg.last_version = get_string(obj, "lastversion");
         if let Some(theme) = get_value(obj, "theme").and_then(AppThemeMode::parse) {
@@ -596,6 +666,15 @@ impl AppConfig {
                 value["resolution"] = serde_json::json!({
                     "width": resolution.width, "height": resolution.height,
                 });
+                if let Some(remote) = screen.fit_remote {
+                    value["fitRemote"] = Value::from(remote.name());
+                }
+                if let Some(behavior) = screen.behavior {
+                    value["behavior"] = Value::from(match behavior {
+                        ScreenBehavior::TouchScreen => "touchScreen",
+                        ScreenBehavior::Computer => "computer",
+                    });
+                }
                 if let Some(other) = screen.alternate_resolution {
                     value["alternateResolution"] = serde_json::json!({
                         "width": other.width, "height": other.height,
@@ -616,6 +695,7 @@ impl AppConfig {
             "CrossDeskRestartWhenIdle": self.crossdesk_restart_when_idle,
             "CrossDeskEnabled": self.crossdesk_enabled,
             "SunloginEnabled": self.sunlogin_enabled,
+            "RustDeskEnabled": self.rustdesk_enabled,
             "UuBackgroundWait": self.uu_background_wait,
             "Gestures": self.gestures,
             "GestureScroll": self.gesture_scroll,
@@ -625,6 +705,8 @@ impl AppConfig {
             "Screenshot": self.screenshot,
             "AutoCheckUpdates": self.auto_check_updates,
             "ZoomSteps": self.zoom_steps,
+            "TabletZoomSteps": self.tablet_zoom_steps,
+            "PinnedApps": self.pinned_apps,
             "Theme": self.theme.label(),
             "Phone": phone_choice_json(&self.phone),
             "Screens": screens,
@@ -714,10 +796,11 @@ fn parse_phone_choice(value: &Value) -> Option<PhoneChoice> {
     let kind = get_value(obj, "kind").and_then(parse_device_kind).unwrap_or(DeviceKind::Phone);
     let screen_value = get_value(obj, "screen")?;
     let screen_obj = screen_value.as_object()?;
-    let width = get_i64(screen_obj, "width")? as i32;
-    let height = get_i64(screen_obj, "height")? as i32;
-    let points = get_i64(screen_obj, "points").map(|p| p as i32);
-    let notch = get_i64(screen_obj, "notch").map(|n| n as i32);
+    let dimension = |key| get_i64(screen_obj, key).and_then(|value| i32::try_from(value).ok());
+    let width = dimension("width")?;
+    let height = dimension("height")?;
+    let points = dimension("points");
+    let notch = dimension("notch");
     let mut screen = PhoneScreenSpec::new(width, height, points).with_notch(notch);
     screen.uses_native_aspect_ratio = get_bool(screen_obj, "usesNativeAspectRatio").unwrap_or(false);
     Some(PhoneChoice {
@@ -745,7 +828,25 @@ fn parse_screen_config(value: &Value) -> Option<ScreenConfig> {
     }).filter(|resolution| resolution.is_valid());
     let resolution = read_resolution("resolution");
     let alternate_resolution = read_resolution("alternateResolution");
-    let mut screen = ScreenConfig { id, orientation, device, enabled, name, resolution, alternate_resolution };
+    let behavior =
+        get_string(obj, "behavior").and_then(|name| match name.to_ascii_lowercase().as_str() {
+            "touchscreen" => Some(ScreenBehavior::TouchScreen),
+            "computer" => Some(ScreenBehavior::Computer),
+            _ => None,
+        });
+    let fit_remote =
+        get_string(obj, "fitRemote").and_then(|s| crate::remote_viewport::FitRemote::parse(&s));
+    let mut screen = ScreenConfig {
+        id,
+        orientation,
+        device,
+        enabled,
+        name,
+        resolution,
+        alternate_resolution,
+        behavior,
+        fit_remote,
+    };
     if get_value(obj, "resolution").is_none() {
         // 按清理后的旧规格求精确像素，迁移后不再跟着机型库变动。
         let normalized = screen.clone().sanitize();
@@ -944,6 +1045,7 @@ mod tests {
         assert!(cfg.gestures);
         assert!(!cfg.screenshot);
         assert_eq!(cfg.zoom_steps, 2);
+        assert_eq!(cfg.tablet_zoom_steps, 0);
         assert_eq!(cfg.phone, PhoneChoice::standard());
         assert_eq!(cfg.theme, AppThemeMode::Light);
         assert!(cfg.screens.is_none(), "默认还没有屏列表，等 sanitize 迁移");
@@ -1051,6 +1153,95 @@ mod tests {
     fn zoom_steps_are_clamped() {
         assert_eq!(AppConfig::from_json_or_default(r#"{"ZoomSteps": 99}"#).zoom_steps, MAX_ZOOM_STEPS);
         assert_eq!(AppConfig::from_json_or_default(r#"{"ZoomSteps": -5}"#).zoom_steps, MIN_ZOOM_STEPS);
+        for (wide, expected) in [(i64::MAX, MAX_ZOOM_STEPS), (i64::MIN, MIN_ZOOM_STEPS)] {
+            let config = AppConfig::from_json_or_default(&format!(r#"{{"ZoomSteps":{wide},"TabletZoomSteps":{wide}}}"#));
+            assert_eq!((config.zoom_steps, config.tablet_zoom_steps), (expected, expected));
+        }
+        let old = AppConfig::from_json_or_default(r#"{"ZoomSteps": 3}"#);
+        assert_eq!((old.zoom_steps, old.tablet_zoom_steps), (3, 0));
+        let new = AppConfig::from_json_or_default(r#"{"ZoomSteps": 3, "TabletZoomSteps": 99}"#);
+        let back = AppConfig::from_json_or_default(&new.to_json());
+        assert_eq!((back.zoom_steps, back.tablet_zoom_steps), (3, MAX_ZOOM_STEPS));
+    }
+
+    #[test]
+    fn app_pins_preserve_user_order_and_survive_legacy_and_unknown_values() {
+        assert!(AppConfig::from_json_or_default("{}").pinned_apps.is_empty());
+        let config = AppConfig::from_json_or_default(
+            r#"{"pInNeDaPpS":[" Code.exe ",null,"qq.exe","CODE.EXE",42,"","  ","not-installed.exe"]}"#,
+        );
+        assert_eq!(
+            config.pinned_apps,
+            ["Code.exe", "qq.exe", "not-installed.exe"]
+        );
+        let restored = AppConfig::from_json_or_default(&config.to_json());
+        assert_eq!(restored.pinned_apps, config.pinned_apps);
+        assert_eq!(
+            restored.effective_screens(),
+            config.effective_screens(),
+            "pins must not alter screens"
+        );
+        assert!(
+            AppConfig::from_json_or_default(r#"{"PinnedApps":"invalid"}"#)
+                .pinned_apps
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn remote_profiles_are_opt_in_metadata_and_never_rewrite_saved_pixels() {
+        use crate::remote_viewport::FitRemote;
+        let old = AppConfig::from_json_or_default("{}");
+        assert!(!old.rustdesk_enabled);
+        assert!(
+            old.effective_screens()
+                .iter()
+                .all(|screen| screen.fit_remote.is_none())
+        );
+        let mut config = old.clone();
+        config.screens = Some(old.effective_screens());
+        let pixels = ScreenResolution {
+            width: 900,
+            height: 1600,
+        };
+        config.screens.as_mut().unwrap()[0].resolution = Some(pixels);
+        config.screens.as_mut().unwrap()[0].fit_remote = Some(FitRemote::RustDesk);
+        config.rustdesk_enabled = true;
+        let restored = AppConfig::from_json_or_default(&config.to_json());
+        assert!(restored.rustdesk_enabled);
+        assert_eq!(
+            restored.effective_screens()[0].fit_remote,
+            Some(FitRemote::RustDesk)
+        );
+        assert_eq!(restored.effective_screens()[0].applied_resolution(), pixels);
+        assert_eq!(
+            crate::ScreenPlan::fit_of(&restored.effective_screens()[0]).pixel_size(
+                crate::ScreenPlan::fit_of(&restored.effective_screens()[0]).base_width()
+            ),
+            (900, 1600)
+        );
+        let mut json = config.to_value();
+        json["Screens"][0]["fitRemote"] = serde_json::json!(42);
+        let malformed = AppConfig::from_json_or_default(&json.to_string());
+        assert_eq!(malformed.effective_screens()[0].fit_remote, None);
+        assert_eq!(
+            malformed.effective_screens()[0].applied_resolution(),
+            pixels
+        );
+    }
+
+    #[test]
+    fn out_of_range_device_dimensions_do_not_wrap_to_a_different_model() {
+        let wide = 4_294_968_096_i64; // narrowing to i32 would produce 800
+        let mut device = serde_json::json!({"model":"Custom","screen":{"width":800,"height":1600}});
+        for field in ["width", "height"] {
+            let mut invalid = device.clone();
+            invalid["screen"][field] = wide.into();
+            assert!(parse_phone_choice(&invalid).is_none());
+        }
+        for field in ["points", "notch"] { device["screen"][field] = wide.into(); }
+        let screen = parse_phone_choice(&device).unwrap().screen;
+        assert_eq!((screen.width, screen.height, screen.points, screen.notch), (800, 1600, None, None));
     }
 
     #[test]
@@ -1209,6 +1400,8 @@ mod tests {
             name: "   ".into(),
             resolution: None,
             alternate_resolution: None,
+            behavior: None,
+            fit_remote: None,
         };
         let clean = screen.sanitize();
         assert_eq!(clean.device.screen, PhoneChoice::standard().screen, "坏规格回落标准屏");

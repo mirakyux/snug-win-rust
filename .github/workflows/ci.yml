@@ -34,6 +34,9 @@ jobs:
       - name: Test driver extraction on Windows PowerShell
         run: pwsh -File scripts/tests/test-driver-install-archive.ps1
 
+      - name: Test settings persistence
+        run: pwsh -File scripts/tests/run-settings-persistence-regressions.ps1
+
       - name: Test debug profile
         shell: pwsh
         env:

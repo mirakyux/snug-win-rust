@@ -94,6 +94,15 @@ fn remote_episode_replaced<const N: usize>(previous: [bool; N], current: [bool; 
         && !(0..N).any(|i| previous[i] && current[i] && !ended[i])
 }
 
+/// Input continuity ends immediately, independently of the display's reconnect grace.
+fn input_session_reset<const N: usize>(
+    previous: [bool; N],
+    interrupted: [bool; N],
+    ended: [bool; N],
+) -> bool {
+    ended.contains(&true) || (0..N).any(|i| interrupted[i] && !previous[i])
+}
+
 #[derive(Default)]
 struct CrossDeskSession {
     episode: SessionEpisode,
@@ -103,12 +112,15 @@ struct CrossDeskSession {
 /// Identifies the exact interruptions the tray offered to end.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ReconnectTicket {
-    since: [Option<f64>; 4],
+    since: [Option<f64>; 5],
 }
 
 impl ReconnectTicket {
-    fn current(episodes: [&SessionEpisode; 4]) -> Option<Self> {
-        if episodes.iter().any(|e| e.is_active() && e.interrupted_since().is_none()) {
+    fn current(episodes: [&SessionEpisode; 5]) -> Option<Self> {
+        if episodes
+            .iter()
+            .any(|e| e.is_active() && e.interrupted_since().is_none())
+        {
             return None;
         }
         let since = episodes.map(SessionEpisode::interrupted_since);
@@ -124,9 +136,24 @@ struct ReconnectControl {
 
 impl ReconnectControl {
     /// Recheck every source so a queued click cannot end a resumed connection.
-    fn reconcile(&mut self, uu: &mut snug_core::RemoteSession, crossdesk: &mut CrossDeskSession, sunlogin: &mut SessionEpisode, asklink: &mut SessionEpisode) -> bool {
-        self.offered = ReconnectTicket::current([uu.episode(), &crossdesk.episode, sunlogin, asklink]);
-        let Some(requested) = self.requested.take() else { return false };
+    fn reconcile(
+        &mut self,
+        uu: &mut snug_core::RemoteSession,
+        crossdesk: &mut CrossDeskSession,
+        sunlogin: &mut SessionEpisode,
+        asklink: &mut SessionEpisode,
+        rustdesk: &mut SessionEpisode,
+    ) -> bool {
+        self.offered = ReconnectTicket::current([
+            uu.episode(),
+            &crossdesk.episode,
+            sunlogin,
+            asklink,
+            rustdesk,
+        ]);
+        let Some(requested) = self.requested.take() else {
+            return false;
+        };
         if self.offered != Some(requested) {
             return false;
         }
@@ -134,6 +161,7 @@ impl ReconnectControl {
         crossdesk.episode.end_if_interrupted();
         sunlogin.end_if_interrupted();
         asklink.end_if_interrupted();
+        rustdesk.end_if_interrupted();
         self.offered = None;
         true
     }
@@ -261,7 +289,7 @@ pub(crate) struct TouchPane {
 impl TouchPane {
     pub(crate) fn for_display(state: &DeskState, full: Rect, panel: Rect) -> Option<Self> {
         let display = state.display_id?;
-        if state.screen_phase != PhoneScreenPhase::Ready { return None; }
+        if state.screen_phase != PhoneScreenPhase::Ready || state.behavior == snug_core::ScreenBehavior::Computer { return None; }
         let application = !state.list_visible && state.placed.is_some();
         let browser = application && state.placed.as_ref().and_then(|placed| placed.window.app_id.as_deref())
             .is_some_and(snug_win::touch::is_browser_exe);
@@ -309,6 +337,8 @@ pub struct Controller {
     observed_uu_device: Arc<std::sync::Mutex<Option<(std::time::Instant, String)>>>,
     other_remote_in_episode: Arc<AtomicBool>,
     sunlogin: Arc<std::sync::Mutex<crate::sunlogin_session::SunloginSession>>,
+    rustdesk: Arc<std::sync::Mutex<crate::rustdesk_session::RustDeskSession>>,
+    clock: std::time::Instant,
     reconnect: Arc<std::sync::Mutex<ReconnectControl>>,
     crossdesk_new_screen: Arc<AtomicBool>,
     crossdesk_restart: Arc<std::sync::Mutex<restart::Restart>>,
@@ -370,6 +400,7 @@ impl Controller {
         let options = DeskSetOptions {
             timeline: None,
             default_zoom: config.zoom_steps,
+            tablet_default_zoom: config.tablet_zoom_steps,
             events,
         };
 
@@ -445,6 +476,15 @@ impl Controller {
         let other_remote_worker = other_remote_in_episode.clone();
         let sunlogin = crate::sunlogin_session::start(config.lock().unwrap_or_else(|e| e.into_inner()).sunlogin_enabled, clock, running.clone());
         let sunlogin_worker = sunlogin.clone();
+        let rustdesk = crate::rustdesk_session::start(
+            config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rustdesk_enabled,
+            clock,
+            running.clone(),
+        );
+        let rustdesk_worker = rustdesk.clone();
         let reconnect = Arc::new(std::sync::Mutex::new(ReconnectControl::default()));
         let reconnect_worker = reconnect.clone();
         let crossdesk_new_screen = Arc::new(AtomicBool::new(false));
@@ -507,7 +547,9 @@ impl Controller {
                 let mut last_crossdesk_activity = CrossDeskActivity::Unknown;
                 let mut asklink_session = CrossDeskSession::default();
                 let mut asklink_screens = None;
-                let mut previous_sources = [false; 4];
+                let mut previous_sources = [false; 5];
+                let mut previous_interruptions = [false; 5];
+                let mut previous_crossdesk_host = None;
                 let mut replaced_episode = false;
                 let mut in_episode = false;
                 let mut was_in_episode = false;
@@ -684,24 +726,47 @@ impl Controller {
                         let asklink_ended = asklink_session.update(asklink_enabled, asklink_reading, now);
                         let mut sunlogin = sunlogin_worker.lock().unwrap_or_else(|e| e.into_inner());
                         let sunlogin_ended = sunlogin.take_ended(now);
+                        let mut rustdesk = rustdesk_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        let rustdesk_ended = rustdesk.take_ended(now);
+                        let rustdesk_replaced = rustdesk.take_replaced();
+                        let rustdesk_interrupted = rustdesk.take_interrupted();
                         let (uu_in_episode, entered_grace) = {
                             let mut uu = session_worker.lock().unwrap_or_else(|e| e.into_inner());
                             let mut reconnect = reconnect_worker.lock().unwrap_or_else(|e| e.into_inner());
                             let was_waiting = reconnect.offered.is_some();
-                            if reconnect.reconcile(&mut uu, &mut crossdesk_session, &mut sunlogin.episode, &mut asklink_session.episode) {
+                            if reconnect.reconcile(&mut uu, &mut crossdesk_session, &mut sunlogin.episode, &mut asklink_session.episode, &mut rustdesk.episode) {
                                 crate::info!("用户在等待重连时结束了本次远程");
                             }
                             (uu.in_episode(), !was_waiting && reconnect.offered.is_some())
                         };
                         let crossdesk_active = crossdesk_session.episode.is_active();
                         let sunlogin_active = sunlogin.episode.is_active();
+                        let rustdesk_active = rustdesk.episode.is_active();
+                        let interruptions = [
+                            session_worker.lock().unwrap_or_else(|e| e.into_inner()).episode().interrupted_since().is_some(),
+                            crossdesk_session.episode.interrupted_since().is_some(),
+                            sunlogin.episode.interrupted_since().is_some(),
+                            asklink_session.episode.interrupted_since().is_some(),
+                            rustdesk.episode.interrupted_since().is_some(),
+                        ];
+                        let crossdesk_host = crossdesk_reading.as_ref().and_then(|r| r.host.clone());
+                        let host_replaced = crossdesk_host.as_ref().is_some_and(|host| previous_crossdesk_host.as_ref().is_some_and(|old| old != host));
+                        if crossdesk_host.is_some() { previous_crossdesk_host = crossdesk_host; }
+                        let ended_sources = [ended, crossdesk_ended, sunlogin_ended, asklink_ended, rustdesk_ended];
+                        if input_session_reset(previous_interruptions, interruptions, ended_sources)
+                            || rustdesk_replaced || rustdesk_interrupted || host_replaced
+                        {
+                            touch_worker.reset_session();
+                        }
+                        previous_interruptions = interruptions;
+                        drop(rustdesk);
                         drop(sunlogin);
                         if manage_system_primary && entered_grace {
                             startup_displays.return_interrupted_cursor();
                         }
                         let asklink_active = asklink_session.episode.is_active();
-                        let crossdesk_exclusive = crossdesk_active && !uu_in_episode && !sunlogin_active && !asklink_active;
-                        let asklink_exclusive = asklink_reading == CrossDeskActivity::Active && !uu_in_episode && !sunlogin_active && !crossdesk_active;
+                        let crossdesk_exclusive = crossdesk_activity == CrossDeskActivity::Active && !uu_in_episode && !sunlogin_active && !asklink_active && !rustdesk_active;
+                        let asklink_exclusive = asklink_reading == CrossDeskActivity::Active && !uu_in_episode && !sunlogin_active && !crossdesk_active && !rustdesk_active;
                         keep_on_dismiss_worker.store(crossdesk_active || asklink_active, Ordering::Release);
                         let ready_screens = if crossdesk_enabled || asklink_enabled {
                             let states = snapshots_worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,14 +788,11 @@ impl Controller {
                             }).collect::<Option<Vec<_>>>()?;
                             snug_win::crossdesk::any_unreachable(slots, &display.active_monitors(), &ready)
                         });
-                        let show_notice = confirmed_unreachable.unwrap_or(late_screen) && !uu_in_episode && !sunlogin_active && !asklink_active;
+                        let show_notice = confirmed_unreachable.unwrap_or(late_screen) && !uu_in_episode && !sunlogin_active && !asklink_active && !rustdesk_active;
                         if crossdesk_new_screen_worker.swap(show_notice, Ordering::Relaxed) != show_notice {
                             on_change();
                         }
-                        other_remote_worker.store(crossdesk_active || sunlogin_active || asklink_active, Ordering::Relaxed);
-                        if asklink_active != previous_sources[3] || asklink_ended && asklink_active {
-                            crate::info!("连连控：{}", if asklink_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
-                        }
+                        other_remote_worker.store(crossdesk_active || sunlogin_active || asklink_active || rustdesk_active, Ordering::Relaxed);
                         if asklink_active != previous_sources[3] || asklink_ended && asklink_active {
                             crate::info!("连连控：{}", if asklink_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
                         }
@@ -744,7 +806,10 @@ impl Controller {
                             last_crossdesk_activity = crossdesk_activity;
                         }
                         touch_worker.set_crossdesk_enabled(crossdesk_exclusive);
-                        let sources = [uu_in_episode, crossdesk_active, sunlogin_active, asklink_active];
+                        if rustdesk_active != previous_sources[4] || rustdesk_ended && rustdesk_active {
+                            crate::info!("RustDesk：{}", if rustdesk_active { "检测到被控桌面会话" } else { "本次远程会话结束" });
+                        }
+                        let sources = [uu_in_episode, crossdesk_active, sunlogin_active, asklink_active, rustdesk_active];
                         in_episode = sources.contains(&true);
                         let restart = restart_worker.lock().unwrap_or_else(|e| e.into_inner()).observe(
                             crossdesk_reading.as_ref(), manage_system_primary && !in_episode
@@ -752,7 +817,7 @@ impl Controller {
                             auto_restart, confirmed_unreachable, &ready_screens,
                         );
                         if let Some(host) = restart { restart::Restart::launch(&restart_worker, host); }
-                        replaced_episode |= remote_episode_replaced(previous_sources, sources, [ended, crossdesk_ended, sunlogin_ended, asklink_ended]);
+                        replaced_episode |= remote_episode_replaced(previous_sources, sources, [ended, crossdesk_ended, sunlogin_ended, asklink_ended, rustdesk_ended]);
                         previous_sources = sources;
                         if let Ok(desks) = desks_worker.lock() {
                             desks.verify_input_placement(crossdesk_exclusive);
@@ -855,21 +920,22 @@ impl Controller {
                             }
                             desks.set_remote(in_episode);
                             desks.set_wishes(wishes);
-                            if mode == PhoneScreenMode::WhileConnected && (replaced_episode || was_in_episode && !in_episode)
-                                && let Some(pin) = pin.as_deref() {
-                                desks.finish_pinned_session(pin);
-                            }
-                            if mode == PhoneScreenMode::Always {
-                                let episode_ended = replaced_episode || was_in_episode && !in_episode;
-                                if episode_ended || !in_episode && previously_kept_windows && !keep_windows {
-                                    if let Some(pin) = pin.as_deref() && !keep_windows {
-                                        desks.finish_pinned_session(pin);
-                                    } else {
-                                        desks.finish_retained_screen_session(keep_windows);
-                                    }
-                                } else if was_in_episode != in_episode || last_mode != mode {
-                                    desks.reset_retained_screen_session(false);
+                            let episode_ended = replaced_episode || was_in_episode && !in_episode;
+                            let retention_disabled = mode == PhoneScreenMode::Always && !in_episode
+                                && previously_kept_windows && !keep_windows;
+                            let screens_retained = mode == PhoneScreenMode::Always
+                                || mode == PhoneScreenMode::WhileConnected && pin.is_some();
+                            if screens_retained && (episode_ended || retention_disabled) {
+                                let keep_all = mode == PhoneScreenMode::Always && keep_windows;
+                                if !replaced_episode && !retention_disabled {
+                                    desks.finish_disconnected_session(keep_all, pin.as_deref());
+                                } else if let Some(pin) = pin.as_deref() && !keep_all {
+                                    desks.finish_pinned_session(pin);
+                                } else {
+                                    desks.finish_retained_screen_session(keep_all);
                                 }
+                            } else if mode == PhoneScreenMode::Always && (was_in_episode != in_episode || last_mode != mode) {
+                                desks.reset_retained_screen_session(false);
                             }
                             for id in to_dismiss {
                                 if desks.state_of(&id).is_some() { desks.dismiss_screen(&id); }
@@ -985,6 +1051,8 @@ impl Controller {
             uu_panel_target,
             other_remote_in_episode,
             sunlogin,
+            rustdesk,
+            clock,
             reconnect,
             crossdesk_new_screen,
             crossdesk_restart,
@@ -1061,7 +1129,14 @@ impl Controller {
         config.use_uu_super_screen = self.displays.borrows_existing_screen();
         if config.use_uu_super_screen { config.windows_primary_screen = None; }
         self.displays.set_phone_safe_area(config.phone_safe_area);
-        self.sunlogin.lock().unwrap_or_else(|e| e.into_inner()).set_enabled(config.sunlogin_enabled);
+        self.sunlogin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_enabled(config.sunlogin_enabled);
+        self.rustdesk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_enabled(config.rustdesk_enabled);
         if let Ok(mut stored) = self.config.lock() {
             if stored.windows_primary_screen != config.windows_primary_screen {
                 self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).primary_changed(
@@ -1074,7 +1149,12 @@ impl Controller {
             *stored = config.clone();
             self.screen_policy_changed.store(true, Ordering::Release);
         }
-        self.set_default_zoom(config.zoom_steps);
+        let phone_zoom = config.zoom_steps;
+        let tablet_zoom = config.tablet_zoom_steps;
+        self.enqueue(move |desks| {
+            desks.set_default_zoom(phone_zoom);
+            desks.set_tablet_default_zoom(tablet_zoom);
+        });
     }
 
     pub(crate) fn unpin_screen(&self, config: &AppConfig, id: &str) {
@@ -1136,6 +1216,14 @@ impl Controller {
         (state.offered.clone(), state.status.clone())
     }
 
+    pub(crate) fn rustdesk_viewport(&self) -> Option<(u32, u32)> {
+        self.rustdesk
+            .lock()
+            .ok()?
+            .viewport(self.clock.elapsed().as_secs_f64())?
+            .display_mode()
+    }
+
     pub(crate) fn request_crossdesk_restart(&self, host: (u32, String)) {
         self.crossdesk_restart.lock().unwrap_or_else(|e| e.into_inner()).requested = Some(host);
     }
@@ -1193,11 +1281,6 @@ impl Controller {
     fn wants_phone_display(&self) -> bool {
         let mode = self.config.lock().map(|config| config.phone_screen_mode());
         mode.is_ok_and(|mode| wants_phone_display(mode, self.in_session()))
-    }
-
-    /// 默认字号档位（设置窗的 zoom 滑杆）。
-    pub fn set_default_zoom(&self, steps: i32) {
-        self.enqueue(move |desks| desks.set_default_zoom(steps));
     }
 
     pub fn restore_placed(&self, screen_id: Option<&str>) {
@@ -1373,9 +1456,12 @@ impl Controller {
 
     pub fn focus_window(&self, key: snug_core::windows::WindowKey, screen: Rect) {
         use snug_core::desk::services::WindowControl;
+        use snug_win::window::{WinDesktop, WindowApi};
         self.enqueue(move |_| {
             let windows = snug_win::WinWindows::new();
-            if windows.look(key).is_some_and(|window| !window.minimized && screen.contains(window.frame.center())) {
+            if windows.look(key).is_some_and(|window| !window.minimized)
+                && WinDesktop.monitor_rect_of(key.handle).is_some_and(|bounds| screen.contains(bounds.center()))
+            {
                 windows.focus(key);
             }
         });
@@ -1662,7 +1748,51 @@ fn active_wishes(
 
 #[cfg(test)]
 mod tests {
-    use super::{CrossDeskActivity, CrossDeskSession, UuReading, active_wishes, read_uu_sample, panel_recovery_bounds};
+    #[test]
+    fn interruptions_clear_input_before_the_display_grace_ends() {
+        assert!(super::input_session_reset(
+            [false; 5],
+            [false, true, false, false, false],
+            [false; 5]
+        ));
+        assert!(!super::input_session_reset(
+            [false, true, false, false, false],
+            [false, true, false, false, false],
+            [false; 5]
+        ));
+        assert!(super::input_session_reset(
+            [false; 5],
+            [false; 5],
+            [false, false, false, false, true]
+        ));
+    }
+
+    #[test]
+    fn rustdesk_reconnect_ticket_cannot_end_a_newly_resumed_session() {
+        use super::*;
+        let mut uu = snug_core::RemoteSession::default();
+        let mut cross = CrossDeskSession::default();
+        let mut sun = SessionEpisode::default();
+        let mut ask = SessionEpisode::default();
+        let mut rust = SessionEpisode::default();
+        let mut control = ReconnectControl::default();
+        rust.connected(0.);
+        rust.disconnected(1.);
+        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
+        control.requested = control.offered;
+        rust.connected(2.);
+        assert!(!control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
+        assert!(rust.is_active());
+        rust.disconnected(3.);
+        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
+        control.requested = control.offered;
+        assert!(control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
+        assert!(!rust.is_active());
+    }
+    use super::{
+        CrossDeskActivity, CrossDeskSession, UuReading, active_wishes, panel_recovery_bounds,
+        read_uu_sample,
+    };
 
     #[test]
     fn closing_the_primary_waits_for_restore_and_respects_reselection() {
@@ -1756,6 +1886,7 @@ mod tests {
         let mut uu = RemoteSession::new();
         let mut other = CrossDeskSession::default();
         let mut asklink = super::SessionEpisode::default();
+        let mut rustdesk = super::SessionEpisode::default();
         let mut control = super::ReconnectControl::default();
         let mut sunlogin = super::SessionEpisode::default();
         let mut signals = UUSignals {
@@ -1767,22 +1898,67 @@ mod tests {
         uu.update(&signals, 0.0);
         signals.controllers = ControllerTable::from_names(Vec::<String>::new());
         uu.update(&signals, 2.0);
-        control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink);
+        control.reconcile(
+            &mut uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk,
+        );
         let first = control.offered.expect("UU is waiting for reconnection");
         control.requested = Some(first);
         other.update(true, CrossDeskActivity::Active, 3.0);
-        assert!(!control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink), "a live remote has priority");
+        assert!(
+            !control.reconcile(
+                &mut uu,
+                &mut other,
+                &mut sunlogin,
+                &mut asklink,
+                &mut rustdesk
+            ),
+            "a live remote has priority"
+        );
         assert!(uu.in_episode() && other.episode.is_active());
         assert!(control.offered.is_none());
 
         other.update(true, CrossDeskActivity::Inactive, 4.0);
-        control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink);
+        control.reconcile(
+            &mut uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk,
+        );
         let both = control.offered.unwrap();
         control.requested = Some(first);
-        assert!(!control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink), "the set of interrupted sessions changed");
+        assert!(
+            !control.reconcile(
+                &mut uu,
+                &mut other,
+                &mut sunlogin,
+                &mut asklink,
+                &mut rustdesk
+            ),
+            "the set of interrupted sessions changed"
+        );
         control.requested = Some(both);
-        assert!(control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink));
-        assert!(!control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink), "only one cleanup transition");
+        assert!(control.reconcile(
+            &mut uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk
+        ));
+        assert!(
+            !control.reconcile(
+                &mut uu,
+                &mut other,
+                &mut sunlogin,
+                &mut asklink,
+                &mut rustdesk
+            ),
+            "only one cleanup transition"
+        );
         assert!(!uu.in_episode() && !other.episode.is_active());
         assert!(uu.episode_began_at().is_none() && uu.episode_controllers(4.0).is_empty());
 
@@ -1791,23 +1967,59 @@ mod tests {
         signals.controllers = ControllerTable::from_names(Vec::<String>::new());
         uu.update(&signals, 8.0);
         control.requested = Some(first);
-        assert!(!control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink), "a new UU interruption is distinct");
+        assert!(
+            !control.reconcile(
+                &mut uu,
+                &mut other,
+                &mut sunlogin,
+                &mut asklink,
+                &mut rustdesk
+            ),
+            "a new UU interruption is distinct"
+        );
         assert!(uu.in_episode());
         control.requested = control.offered;
         signals.controllers = ControllerTable::from_names(["new"]);
         uu.update(&signals, 9.0);
-        assert!(!control.reconcile(&mut uu, &mut other, &mut sunlogin, &mut asklink), "a resumed session wins a race with a tray click");
+        assert!(
+            !control.reconcile(
+                &mut uu,
+                &mut other,
+                &mut sunlogin,
+                &mut asklink,
+                &mut rustdesk
+            ),
+            "a resumed session wins a race with a tray click"
+        );
         assert!(uu.is_connected());
         let mut no_uu = RemoteSession::new();
         other.update(true, CrossDeskActivity::Active, 10.);
         other.update(true, CrossDeskActivity::Inactive, 11.);
         sunlogin.connected(10.);
-        assert!(!control.reconcile(&mut no_uu, &mut other, &mut sunlogin, &mut asklink));
+        assert!(!control.reconcile(
+            &mut no_uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk
+        ));
         assert!(control.offered.is_none(), "Sunlogin desktop remains live");
         sunlogin.disconnected(12.);
-        control.reconcile(&mut no_uu, &mut other, &mut sunlogin, &mut asklink);
+        control.reconcile(
+            &mut no_uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk,
+        );
         control.requested = Some(control.offered.unwrap());
-        assert!(control.reconcile(&mut no_uu, &mut other, &mut sunlogin, &mut asklink));
+        assert!(control.reconcile(
+            &mut no_uu,
+            &mut other,
+            &mut sunlogin,
+            &mut asklink,
+            &mut rustdesk
+        ));
         assert!(!sunlogin.is_active());
     }
 

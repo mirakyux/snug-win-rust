@@ -111,7 +111,7 @@ fn snug_event(remote: Remote, msg: &str) -> Option<Event> {
             }
             _ => None,
         },
-        Remote::AskLink | Remote::Sunlogin => {
+        Remote::AskLink | Remote::Sunlogin | Remote::RustDesk => {
             let (name, action) = msg.split_once('：')?;
             if name != remote.name() {
                 return None;

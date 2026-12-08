@@ -128,6 +128,7 @@ pub struct TouchTranslator {
     scale: f64,
     press_stopped_coast: bool,
     press_on_close: bool,
+    recognized_hold: bool,
 }
 
 impl Default for Phase {
@@ -171,6 +172,31 @@ impl TouchTranslator {
         }
     }
 
+    /// A remote protocol already consumed part of its hold delay before sending
+    /// the mouse press. Keep that evidence separate from local pointer timing.
+    pub fn recognize_hold(&mut self) -> TouchResponse {
+        if self.phase != Phase::Pending {
+            return TouchResponse::pass();
+        }
+        self.recognized_hold = true;
+        TouchResponse::swallow_empty()
+    }
+
+    /// Move-only touch streams identify a slide before their synthetic drag.
+    pub fn recognize_slide(&mut self, options: TouchOptions) -> TouchResponse {
+        if self.phase != Phase::Pending || !options.allow_scroll {
+            return TouchResponse::pass();
+        }
+        self.phase = Phase::Scrolling;
+        TouchResponse::swallow(vec![TouchCommand::Scroll(self.wheel.step(
+            0.0,
+            0.0,
+            ScrollPhase::Began,
+            MomentumPhase::None,
+            self.origin,
+        ))])
+    }
+
     /// 惯性滚动的一帧；None 表示本次没有惯性或刚结束（结束时会补一个 End 步）。
     pub fn momentum_frame(&mut self) -> Option<ScrollStep> {
         let mut momentum = self.momentum?;
@@ -212,6 +238,7 @@ impl TouchTranslator {
             .close_button
             .map(|cb| cb.frame.contains(input.location))
             .unwrap_or(false);
+        self.recognized_hold = false;
         self.phase = Phase::Pending;
         self.pending_since = input.time;
         self.origin = input.location;
@@ -232,7 +259,11 @@ impl TouchTranslator {
                 if self.origin.distance_to(input.location) < Self::SLOP * self.scale {
                     return TouchResponse::swallow_empty();
                 }
-                if (!self.hold_drag_scroll && input.time - self.pending_since >= Self::HOLD_DURATION) || !options.allow_scroll {
+                if self.recognized_hold
+                    || (!self.hold_drag_scroll
+                        && input.time - self.pending_since >= Self::HOLD_DURATION)
+                    || !options.allow_scroll
+                {
                     self.phase = Phase::Selecting;
                     return TouchResponse::swallow(vec![
                         TouchCommand::ReplayPress,
@@ -274,7 +305,8 @@ impl TouchTranslator {
             }
             Phase::Pending => {
                 self.phase = Phase::Idle;
-                if input.time - self.pending_since >= Self::HOLD_DURATION && options.allow_right_click
+                if (self.recognized_hold || input.time - self.pending_since >= Self::HOLD_DURATION)
+                    && options.allow_right_click
                 {
                     return TouchResponse::swallow(vec![TouchCommand::RightClick { at: self.origin }]);
                 }
@@ -578,5 +610,96 @@ mod tests {
         let drag = t.handle_with(input(TouchInputKind::Drag, 160.0, 300.0, 0.1), Some(&region), opts);
         assert_eq!(drag.commands[0], TouchCommand::ReplayPress);
         assert_eq!(drag.commands[1], TouchCommand::ReplayCurrent);
+    }
+
+    #[test]
+    fn recognized_hold_uses_the_clients_elapsed_delay_and_resets_on_the_next_press() {
+        let mut t = TouchTranslator::default();
+        let region = phone();
+        assert_eq!(t.recognize_hold(), TouchResponse::pass());
+        t.handle(
+            input(TouchInputKind::Press, 100.0, 300.0, 0.0),
+            Some(&region),
+        );
+        assert!(!t.recognize_hold().pass_original);
+        let release = t.handle(
+            input(TouchInputKind::Release, 100.0, 300.0, 0.16),
+            Some(&region),
+        );
+        assert_eq!(
+            release.commands,
+            vec![TouchCommand::RightClick {
+                at: Point::new(100.0, 300.0)
+            }]
+        );
+
+        t.handle(
+            input(TouchInputKind::Press, 100.0, 300.0, 1.0),
+            Some(&region),
+        );
+        let release = t.handle(
+            input(TouchInputKind::Release, 100.0, 300.0, 1.01),
+            Some(&region),
+        );
+        assert_eq!(
+            release.commands,
+            vec![TouchCommand::ReplayPress, TouchCommand::ReplayCurrent]
+        );
+
+        t.handle(
+            input(TouchInputKind::Press, 100.0, 300.0, 2.0),
+            Some(&region),
+        );
+        t.recognize_hold();
+        let drag = t.handle(
+            input(TouchInputKind::Drag, 140.0, 300.0, 2.04),
+            Some(&region),
+        );
+        assert_eq!(
+            drag.commands,
+            vec![TouchCommand::ReplayPress, TouchCommand::ReplayCurrent]
+        );
+    }
+
+    #[test]
+    fn recognized_slide_scrolls_even_after_a_pause_and_respects_disabled_scrolling() {
+        let region = phone();
+        let mut t = TouchTranslator::default();
+        t.handle(
+            input(TouchInputKind::Press, 100.0, 300.0, 0.0),
+            Some(&region),
+        );
+        let begin = t.recognize_slide(TouchOptions::default());
+        assert!(
+            matches!(&begin.commands[..], [TouchCommand::Scroll(step)] if step.phase == ScrollPhase::Began)
+        );
+        let drag = t.handle(
+            input(TouchInputKind::Drag, 100.0, 340.0, 0.8),
+            Some(&region),
+        );
+        assert!(
+            matches!(&drag.commands[..], [TouchCommand::Scroll(step)] if step.phase == ScrollPhase::Changed)
+        );
+
+        let mut t = TouchTranslator::default();
+        let options = TouchOptions {
+            allow_scroll: false,
+            ..Default::default()
+        };
+        assert_eq!(t.recognize_slide(options), TouchResponse::pass());
+        t.handle(
+            input(TouchInputKind::Press, 100.0, 300.0, 0.0),
+            Some(&region),
+        );
+        assert_eq!(t.recognize_slide(options), TouchResponse::pass());
+        let drag = t.handle_with(
+            input(TouchInputKind::Drag, 100.0, 340.0, 0.1),
+            Some(&region),
+            options,
+        );
+        assert_eq!(
+            drag.commands,
+            vec![TouchCommand::ReplayPress, TouchCommand::ReplayCurrent]
+        );
     }
 }

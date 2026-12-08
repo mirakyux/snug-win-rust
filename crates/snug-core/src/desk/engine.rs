@@ -15,7 +15,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::time::Duration;
@@ -31,7 +31,7 @@ use crate::screen_plan::ScreenBehavior;
 use crate::store::{JsonFileStore, RestoreRecordStore};
 use crate::touch::CloseButton;
 use crate::windows::{AppInfo, DisplayModeInfo, OtherDisplay, RunningApp, WindowInfo, WindowKey};
-use crate::zoom::{self, ZoomBook, ZoomScope};
+use crate::zoom::{self, ZoomBook, ZoomGroup, ZoomScope};
 
 use super::lane::SerialLane;
 use super::zoom_operation::{ZoomOperation, ZoomResult, ZoomSource};
@@ -198,6 +198,7 @@ struct Replaced {
 /// Rust 版把值放进 `Arc<Mutex<_>>`，这样各屏看到的是同一份记忆，不会互相覆盖文件。
 pub(crate) struct SharedDeskBooks {
     zoom_operation: JsonFileStore<ZoomOperation>,
+    zoom_defaults: Mutex<[i32; 2]>,
     pub(crate) zoom_book: Arc<Mutex<ZoomBook>>,
     pub(crate) zoom_file: Arc<JsonFileStore<ZoomBook>>,
     pub(crate) left_behind: Arc<Mutex<LeftBehindBook>>,
@@ -214,8 +215,26 @@ pub(crate) struct SharedDeskBooks {
 }
 
 impl SharedDeskBooks {
+    fn default_zoom(&self, group: ZoomGroup) -> i32 {
+        self.zoom_defaults.lock().expect("zoom defaults")[group as usize]
+    }
+
+    pub(super) fn set_default_zoom(&self, group: ZoomGroup, steps: i32) -> std::io::Result<()> {
+        let mut defaults = self.zoom_defaults.lock().expect("zoom defaults");
+        if defaults[group as usize] != steps {
+            let mut book = self.zoom_book.lock().expect("zoom book");
+            let mut next = book.clone();
+            if next.forget_group(group) {
+                self.zoom_file.save(&next)?;
+                *book = next;
+            }
+            defaults[group as usize] = steps;
+        }
+        Ok(())
+    }
+
     /// 从数据目录读取；共享恢复账本暂时读不到时保留重试状态。
-    pub(crate) fn load(paths: &Paths) -> Self {
+    pub(crate) fn load(paths: &Paths, phone_zoom: i32, tablet_zoom: i32) -> Self {
         let zoom_file = Arc::new(JsonFileStore::<ZoomBook>::new(paths.zoom_book_file()));
         let zoom_book = Arc::new(Mutex::new(zoom_file.load_or_quarantine().unwrap_or_default()));
         let left_behind_file =
@@ -230,6 +249,7 @@ impl SharedDeskBooks {
         Self {
             zoom_operation: JsonFileStore::new(paths.data_dir().join("zoom-operation.json")),
             zoom_book,
+            zoom_defaults: Mutex::new([phone_zoom, tablet_zoom]),
             zoom_file,
             left_behind,
             left_behind_file,
@@ -317,7 +337,6 @@ struct DeskShared {
     wanted: AtomicBool,
     remote: AtomicBool,
     session_generation: AtomicU64,
-    default_zoom: AtomicI32,
     fit: Mutex<ScreenFit>,
     displays: Arc<dyn PhoneDisplays>,
     windows: Arc<dyn WindowControl>,
@@ -332,7 +351,7 @@ struct DeskShared {
     /// 屏身份（C# `PhoneDesk` 的 `_screenId` / `_screenName` / `_behavior`）。
     screen_id: String,
     screen_name: Mutex<String>,
-    behavior: Mutex<ScreenBehavior>,
+    requested_behavior: Mutex<ScreenBehavior>,
     events: DeskEvents,
 }
 
@@ -798,7 +817,7 @@ impl Desk {
 
         let lane = SerialLane::<DeskHub>::start(|_| DeskHub::default());
         let owner = Arc::new(HubOwner { lane: lane.clone() });
-        let books = Arc::new(SharedDeskBooks::load(paths));
+        let books = Arc::new(SharedDeskBooks::load(paths, default_zoom, 0));
         Desk::spawn(
             &lane,
             books,
@@ -807,7 +826,6 @@ impl Desk {
             apps,
             paths,
             timeline,
-            default_zoom,
             fit,
             ScreenConfig::LEGACY_PHONE_ID,
             PHONE_SCREEN_NAME,
@@ -829,7 +847,6 @@ impl Desk {
         apps: Arc<dyn AppControl>,
         paths: &Paths,
         timeline: Arc<dyn Timeline>,
-        default_zoom: i32,
         fit: ScreenFit,
         screen_id: impl Into<String>,
         screen_name: impl Into<String>,
@@ -848,14 +865,13 @@ impl Desk {
         // 还原记录按屏分文件：legacy id 用 `phone-screen.json`，其余 `screen-<id>.json`。
         let ledger = RestoreRecordStore::new(paths.record_file_for_screen(Some(&screen_id)));
         let shared = Arc::new(DeskShared {
-            state: Mutex::new(DeskState::default()),
+            state: Mutex::new(DeskState { behavior, ..DeskState::default() }),
             watches: Mutex::new(HashMap::new()),
             pending_retry: Mutex::new(None),
             close_button_busy: AtomicBool::new(false),
             wanted: AtomicBool::new(false),
             remote: AtomicBool::new(false),
             session_generation: AtomicU64::new(0),
-            default_zoom: AtomicI32::new(default_zoom),
             fit: Mutex::new(fit),
             displays,
             windows,
@@ -866,7 +882,7 @@ impl Desk {
             books,
             screen_id: screen_id.clone(),
             screen_name: Mutex::new(screen_name),
-            behavior: Mutex::new(behavior),
+            requested_behavior: Mutex::new(behavior),
             events,
         });
 
@@ -921,7 +937,7 @@ impl Desk {
 
     /// 这块屏是触屏还是电脑副屏（C# `Behavior`）。
     pub fn behavior(&self) -> ScreenBehavior {
-        *self.inner.shared.behavior.lock().expect("behavior")
+        self.inner.shared.state.lock().expect("desk state").behavior
     }
 
     /// 正铺在这块屏上的窗口（C# `PlacedWindowKey`）。
@@ -935,7 +951,7 @@ impl Desk {
     }
 
     pub fn default_zoom(&self) -> i32 {
-        self.inner.shared.default_zoom.load(Ordering::SeqCst)
+        self.inner.shared.books.default_zoom(ZoomGroup::for_device(self.fit().kind()))
     }
 
     pub fn fit(&self) -> ScreenFit {
@@ -954,7 +970,12 @@ impl Desk {
         if !name.trim().is_empty() {
             *self.inner.shared.screen_name.lock().expect("screen name") = name;
         }
-        *self.inner.shared.behavior.lock().expect("behavior") = behavior;
+        let previous = std::mem::replace(
+            &mut *self.inner.shared.requested_behavior.lock().expect("behavior"), behavior,
+        );
+        if previous != behavior {
+            self.inner.slot.run(DeskCore::apply_requested_behavior);
+        }
         self.set_fit(fit);
     }
 
@@ -1028,8 +1049,20 @@ impl Desk {
     }
 
     pub(crate) fn finish_retained_screen_session(&self, keep_windows: bool) {
-        self.inner.shared.session_generation.fetch_add(1, Ordering::SeqCst);
+        self.queue_session_cleanup(keep_windows, false);
+    }
+
+    pub(super) fn queue_session_cleanup(&self, keep_windows: bool, only_if_disconnected: bool) {
+        let generation = self.inner.shared.session_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         self.inner.slot.run(move |core| {
+            // A retained display may already serve a new session when this lane job starts.
+            if only_if_disconnected
+                && (core.remote() || core.shared.session_generation.load(Ordering::SeqCst) != generation)
+            {
+                return;
+            }
             core.cancel_watches();
             core.recent_windows.clear();
             core.replaced = None;
@@ -1068,27 +1101,27 @@ impl Desk {
             return;
         }
         let expected = placed.window.key;
-        self.inner.slot.run(move |core| core.adjust_placed_zoom(expected, delta));
+        let group = ZoomGroup::for_device(self.fit().kind());
+        self.inner.slot.run(move |core| core.adjust_placed_zoom(expected, group, delta));
     }
 
     pub fn set_placed_zoom(&self, expected: WindowKey, steps: i32) {
+        let group = ZoomGroup::for_device(self.fit().kind());
         self.inner.slot.run(move |core| {
             if let Some(placement) = &core.placement {
                 let delta = steps.clamp(zoom::MIN_STEPS, zoom::MAX_STEPS) - placement.record.zoom;
-                core.adjust_placed_zoom(expected, delta);
+                core.adjust_placed_zoom(expected, group, delta);
             }
         });
     }
 
     /// 对应 C# `SetDefaultZoom`：改了默认字号后，忘掉各 App 记住的级数。
     pub fn set_default_zoom(&self, steps: i32) {
-        self.inner.shared.default_zoom.store(steps, Ordering::SeqCst);
-        self.inner.slot.run(|core: &mut DeskCore| {
-            if core.zoom_book().remembered.is_empty() {
-                return;
+        let group = ZoomGroup::for_device(self.fit().kind());
+        self.inner.slot.run(move |core: &mut DeskCore| {
+            if let Err(error) = core.shared.books.set_default_zoom(group, steps) {
+                core.error(format!("zoom.json 保存失败：{error}"));
             }
-            core.zoom_book().forget_all();
-            core.save_zoom_book();
         });
     }
 
@@ -1483,7 +1516,25 @@ impl DeskCore {
     }
 
     fn behavior(&self) -> ScreenBehavior {
-        *self.shared.behavior.lock().expect("behavior")
+        self.shared.state.lock().expect("desk state").behavior
+    }
+
+    fn apply_requested_behavior(&mut self) {
+        let requested = *self.shared.requested_behavior.lock().expect("behavior");
+        if self.behavior() == requested { return; }
+        self.cancel_watches();
+        self.replaced = None;
+        self.recent_windows.clear();
+        self.put_back_placement();
+        let borrowed_returned = self.return_borrowed_windows(None);
+        if self.placement.is_some() || !borrowed_returned || !matches!(self.put_back_leftover(), Ok(None)) {
+            return;
+        }
+        // Windows may still be restoring a window when the user selects another behavior.
+        if *self.shared.requested_behavior.lock().expect("behavior") != requested { return; }
+        let mut state = self.state().with_list_visible(true).with_quitting_cleared().with_closing_cleared();
+        state.behavior = requested;
+        self.set_state(state);
     }
 
     /// 共享的 left-behind 书（所有屏同一份）。
@@ -1517,9 +1568,6 @@ impl DeskCore {
         self.shared.fit.lock().expect("desk fit").clone()
     }
 
-    fn default_zoom(&self) -> i32 {
-        self.shared.default_zoom.load(Ordering::SeqCst)
-    }
 
     fn state(&self) -> DeskState {
         self.shared.state.lock().expect("desk state").clone()
@@ -2792,9 +2840,9 @@ impl DeskCore {
             got.short()
         ));
 
-        let steps =
-            self.zoom_book().steps_for(window.app_id.as_deref(), self.default_zoom())
-                - next.record.zoom;
+        let group = ZoomGroup::for_device(self.fit().kind());
+        let fallback = self.shared.books.default_zoom(group);
+        let steps = self.zoom_book().steps_in(group, window.app_id.as_deref(), fallback) - next.record.zoom;
         if !zoom || steps == 0 {
             return true;
         }
@@ -3102,14 +3150,17 @@ impl DeskCore {
     }
 
     /// Known zero/full input can finish persistence; unknown relative input must never replay.
-    fn adjust_placed_zoom(&mut self, expected: WindowKey, delta: i32) {
-        if delta == 0 || self.placed_window_key() != Some(expected) { return; }
+    fn adjust_placed_zoom(&mut self, expected: WindowKey, group: ZoomGroup, delta: i32) {
+        if delta == 0 || self.placed_window_key() != Some(expected)
+            || ZoomGroup::for_device(self.fit().kind()) != group {
+            return;
+        }
         self.begin(DeskWork::new(DeskWorkKind::Zooming));
         if self.change_zoom(delta)
             && let Some(placement) = self.placement.clone()
             && let Some(app_id) = placement.window.app_id.clone()
         {
-            self.zoom_book().remember(placement.record.zoom, &app_id);
+            self.zoom_book().remember_in(group, placement.record.zoom, &app_id);
             self.save_zoom_book();
         }
         self.set_state(self.state().with_work(None));
@@ -3642,6 +3693,7 @@ impl DeskCore {
 
     /// 对应 C# `CheckReturns`。
     pub(crate) fn check_returns(&mut self) {
+        self.apply_requested_behavior();
         for key in self.pending_borrowed_returns.clone() {
             self.return_borrowed_windows(Some(key));
         }

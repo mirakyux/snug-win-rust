@@ -39,12 +39,13 @@ pub struct DeskSetEvents {
 pub struct DeskSetOptions {
     pub timeline: Option<Arc<dyn Timeline>>,
     pub default_zoom: i32,
+    pub tablet_default_zoom: i32,
     pub events: DeskSetEvents,
 }
 
 impl Default for DeskSetOptions {
     fn default() -> Self {
-        Self { timeline: None, default_zoom: 2, events: DeskSetEvents::default() }
+        Self { timeline: None, default_zoom: 2, tablet_default_zoom: 0, events: DeskSetEvents::default() }
     }
 }
 
@@ -55,7 +56,6 @@ pub struct DeskSet {
     apps: Arc<dyn AppControl>,
     paths: Paths,
     timeline: Arc<dyn Timeline>,
-    default_zoom: i32,
     /// 所有屏共用的串行队列。
     lane: SerialLane<DeskHub>,
     /// 共享队列的拥有者，`DeskSet` 活着它就活着；最后一个 owner 消失时工作线程退出。
@@ -82,14 +82,13 @@ impl DeskSet {
         let timeline = options
             .timeline
             .unwrap_or_else(|| Arc::new(SystemTimeline::new()) as Arc<dyn Timeline>);
-        let books = Arc::new(SharedDeskBooks::load(paths));
+        let books = Arc::new(SharedDeskBooks::load(paths, options.default_zoom, options.tablet_default_zoom));
         DeskSet {
             displays,
             windows,
             apps,
             paths: paths.clone(),
             timeline,
-            default_zoom: options.default_zoom,
             lane,
             _owner: owner,
             books,
@@ -158,7 +157,6 @@ impl DeskSet {
                 Arc::clone(&self.apps),
                 &self.paths,
                 Arc::clone(&self.timeline),
-                self.default_zoom,
                 wish.fit,
                 wish.id,
                 wish.name,
@@ -228,7 +226,7 @@ impl DeskSet {
             }
             let _desk = Desk::spawn(
                 &self.lane, self.books.clone(), self.displays.clone(), self.windows.clone(), self.apps.clone(),
-                &self.paths, self.timeline.clone(), self.default_zoom, crate::screen_fit::ScreenFit::standard(),
+                &self.paths, self.timeline.clone(), crate::screen_fit::ScreenFit::standard(),
                 id, "残留窗口恢复", ScreenBehavior::TouchScreen, self.forwarded_events(), None,
             );
             self.lane.run(move |hub: &mut DeskHub| hub.remove(&key));
@@ -313,10 +311,21 @@ impl DeskSet {
 
     /// 对应 C# `SetDefaultZoom`。
     pub fn set_default_zoom(&mut self, steps: i32) {
-        self.default_zoom = steps;
-        for desk in self.desks.values() {
-            desk.set_default_zoom(steps);
-        }
+        self.update_zoom_default(crate::zoom::ZoomGroup::Phone, steps);
+    }
+
+    pub fn set_tablet_default_zoom(&mut self, steps: i32) {
+        self.update_zoom_default(crate::zoom::ZoomGroup::Tablet, steps);
+    }
+
+    fn update_zoom_default(&self, group: crate::zoom::ZoomGroup, steps: i32) {
+        let books = Arc::clone(&self.books);
+        let log = self.events.log.clone();
+        self.lane.run(move |_| {
+            if let Err(error) = books.set_default_zoom(group, steps) && let Some(log) = log {
+                log(&format!("zoom.json 保存失败：{error}"));
+            }
+        });
     }
 
     pub fn recover(&self) {
@@ -486,6 +495,13 @@ impl DeskSet {
         let pin = DeskHub::key(pin);
         for (id, desk) in &self.desks {
             desk.finish_retained_screen_session(*id == pin);
+        }
+    }
+
+    pub fn finish_disconnected_session(&self, keep_windows: bool, pin: Option<&str>) {
+        let pin = pin.map(DeskHub::key);
+        for (id, desk) in &self.desks {
+            desk.queue_session_cleanup(keep_windows || pin.as_ref() == Some(id), true);
         }
     }
 
@@ -1545,6 +1561,78 @@ mod tests {
     }
 
     #[test]
+    fn queued_disconnect_leaves_the_reconnected_window_in_place() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_remote(true);
+        harness.set.set_wishes(vec![harness.wish("a")]);
+        harness.set.idle();
+        let key = WindowKey::new(45, 0x103);
+        let original = Rect::new(10.0, 20.0, 900.0, 600.0);
+        harness.windows.insert(key, original);
+        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness.set.idle();
+        let placed = harness.windows.frame_of(key);
+        assert_ne!(placed, Some(original));
+
+        let (release, wait) = std::sync::mpsc::channel();
+        harness.set.lane.run(move |_| wait.recv().unwrap());
+        harness.set.set_remote(false);
+        harness.set.finish_disconnected_session(false, None);
+        harness.set.set_remote(true);
+        release.send(()).unwrap();
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), placed);
+        assert!(harness.set.state_of("a").unwrap().placed.is_some());
+
+        harness.set.restore_cached_screen("a");
+        harness.set.idle();
+        assert_eq!(harness.windows.frame_of(key), Some(original));
+    }
+
+    #[test]
+    fn transferring_a_window_uses_each_device_groups_remembered_zoom() {
+        use crate::phone_models::{DeviceKind, ScreenOrientation};
+        use crate::screen_fit::PhoneSpec;
+
+        let mut harness = DeskSetHarness::new();
+        let phone = harness.wish("phone");
+        let tablet = harness.wish_with_fit("tablet", ScreenFit::from_device(
+            &PhoneSpec::new(1640.0, 2360.0, Some(820.0)), DeviceKind::Tablet, ScreenOrientation::Portrait,
+        ));
+        let mut computer = harness.computer_wish("computer");
+        computer.behavior = ScreenBehavior::TouchScreen;
+        harness.set.set_remote(true);
+        harness.set.set_wishes(vec![phone, tablet, computer]);
+        harness.set.idle();
+        let key = WindowKey::new(45, 0x103);
+        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        let app = window(key, Some("Code.exe"), "README.md");
+        let pull = |id: &str| {
+            harness.set.pull(id, app.clone());
+            harness.set.idle();
+            harness.set.state_of(id).unwrap().placed.unwrap().zoom
+        };
+        assert_eq!(pull("phone"), 2);
+        harness.set.zoom("phone", 2);
+        harness.set.idle();
+        assert_eq!(pull("tablet"), 0);
+        harness.set.zoom("tablet", 1);
+        harness.set.idle();
+        assert_eq!(pull("phone"), 4);
+        assert_eq!(pull("computer"), 1);
+
+        // Settings are editable with all screens offline. Clear only the changed group.
+        harness.set.set_wishes(vec![]);
+        harness.set.idle();
+        harness.set.set_default_zoom(3);
+        harness.set.set_tablet_default_zoom(0);
+        harness.set.idle();
+        let book = harness.set.books.zoom_file.try_load_strict().unwrap().unwrap();
+        assert_eq!(book.steps_for(Some("Code.exe"), 3), 3);
+        assert_eq!(book.steps_in(crate::zoom::ZoomGroup::Tablet, Some("Code.exe"), 0), 1);
+    }
+
+    #[test]
     fn retained_screen_can_keep_a_window_between_sessions_and_return_it_when_disabled() {
         let mut harness = DeskSetHarness::new();
         let wishes = vec![harness.wish("a")];
@@ -2388,6 +2476,49 @@ mod tests {
             "共享串行队列下两次建屏不能重叠"
         );
         assert_eq!(harness.set.len(), 2);
+    }
+
+    #[test]
+    fn live_behavior_switch_returns_placed_and_borrowed_windows_on_the_same_display() {
+        let mut h = DeskSetHarness::new();
+        let mut wish = h.wish("screen");
+        h.set.set_remote(true);
+        h.set.set_wishes(vec![wish.clone()]);
+        h.set.idle();
+        let display = h.set.state_of("screen").unwrap().display_id.unwrap();
+        let first = WindowKey::new(76, 0x376);
+        let second = WindowKey::new(77, 0x377);
+        let original = Rect::new(90., 75., 700., 500.);
+        for key in [first, second] { h.windows.insert(key, original); }
+        h.set.pull("screen", window(first, Some("editor.exe"), "First"));
+        h.set.idle();
+        assert!(h.set.state_of("screen").unwrap().placed.is_some());
+        wish.behavior = ScreenBehavior::Computer;
+        h.set.set_wishes(vec![wish.clone()]);
+        h.set.idle();
+        assert!(!h.set.is_any_touch_ready());
+        assert_eq!(h.set.state_of("screen").unwrap().display_id, Some(display));
+        assert_eq!(h.windows.frame_of(first), Some(original));
+        for key in [first, second] {
+            h.set.pull("screen", window(key, Some("editor.exe"), "Document"));
+            h.set.idle();
+        }
+        assert_eq!(h.set.state_of("screen").unwrap().borrowed.len(), 2);
+        h.windows.misplace_moves(1);
+        wish.behavior = ScreenBehavior::TouchScreen;
+        h.set.set_wishes(vec![wish]);
+        h.set.idle();
+        let pending = h.set.state_of("screen").unwrap();
+        assert_eq!(pending.behavior, ScreenBehavior::Computer);
+        assert_eq!(pending.borrowed.len(), 1);
+        assert!(h.paths.data_dir().join("borrowed-screen.json").is_file());
+        h.set.check_returns();
+        h.set.idle();
+        let done = h.set.state_of("screen").unwrap();
+        assert!(h.set.is_any_touch_ready());
+        assert_eq!(done.display_id, Some(display));
+        assert!(done.borrowed.is_empty());
+        for key in [first, second] { assert_eq!(h.windows.frame_of(key), Some(original)); }
     }
 
     #[test]

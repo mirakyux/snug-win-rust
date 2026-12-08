@@ -67,7 +67,7 @@ impl ScreenPlan {
             .take(ScreenConfig::LIMIT)
             .map(|screen| ScreenWish {
                 fit: Self::fit_of(&screen),
-                behavior: Self::behavior_of(screen.device.kind),
+                behavior: screen.effective_behavior(),
                 id: screen.id,
                 name: screen.name,
                 device: screen.device,
@@ -191,6 +191,8 @@ mod tests {
             name: "副屏".into(),
             resolution: None,
             alternate_resolution: None,
+            behavior: None,
+            fit_remote: None,
         };
         let fit = ScreenPlan::fit_of(&screen);
         assert_eq!(fit.kind(), DeviceKind::Computer);
@@ -206,6 +208,30 @@ mod tests {
         let fit = ScreenPlan::fit_of(&portrait_tablet);
         assert_eq!(fit.kind(), DeviceKind::Tablet);
         assert_eq!(fit.orientation(), ScreenOrientation::Portrait);
+    }
+
+    #[test]
+    fn behavior_overrides_roundtrip_without_changing_device_geometry() {
+        let legacy = AppConfig::default().sanitize()
+            .with_screen_added(ScreenOrientation::Landscape, computer(), Some("PC"));
+        assert!(!legacy.to_json().contains("\"behavior\""));
+        let mut config = AppConfig::from_json_or_default(&legacy.to_json());
+        let defaults = ScreenPlan::wishes(&config, true, false);
+        assert_eq!(defaults[0].behavior, ScreenBehavior::TouchScreen);
+        assert_eq!(defaults[1].behavior, ScreenBehavior::Computer);
+        let mut screens = config.effective_screens();
+        screens[0].behavior = Some(ScreenBehavior::Computer);
+        screens[1].behavior = Some(ScreenBehavior::TouchScreen);
+        config.screens = Some(screens);
+        let saved = AppConfig::from_json_or_default(&config.to_json());
+        let wishes = ScreenPlan::wishes(&saved, true, false);
+        assert_eq!(wishes[0].behavior, ScreenBehavior::Computer);
+        assert_eq!(wishes[1].behavior, ScreenBehavior::TouchScreen);
+        for (before, after) in defaults.iter().zip(wishes) {
+            assert_eq!(before.fit, after.fit);
+            assert_eq!(before.orientation, after.orientation);
+            assert_eq!(before.device, after.device);
+        }
     }
 
     #[test]

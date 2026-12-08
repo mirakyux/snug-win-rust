@@ -15,6 +15,7 @@
 
 pub mod asklink;
 pub mod crossdesk;
+pub mod rustdesk;
 pub mod sunlogin;
 pub mod ccd_plan;
 pub mod display;

@@ -97,6 +97,7 @@ impl PlacedWindow {
 /// 这里的 [`PartialEq`] 用 `Arc::ptr_eq` 复刻该行为（见 `state_equality_mirrors_csharp` 测试）。
 #[derive(Debug, Clone)]
 pub struct DeskState {
+    pub behavior: crate::ScreenBehavior,
     pub screen_phase: PhoneScreenPhase,
     /// 建屏失败的分类。重设分辨率导致的离线由 `DeskNotice::ReshapeFailed` 表示。
     pub screen_failure: Option<PhoneScreenErrorKind>,
@@ -116,6 +117,7 @@ pub struct DeskState {
 impl Default for DeskState {
     fn default() -> Self {
         Self {
+            behavior: crate::ScreenBehavior::TouchScreen,
             screen_phase: PhoneScreenPhase::Off,
             screen_failure: None,
             screen_retry_exhausted: false,
@@ -137,7 +139,8 @@ impl Default for DeskState {
 
 impl PartialEq for DeskState {
     fn eq(&self, other: &Self) -> bool {
-        self.screen_phase == other.screen_phase
+        self.behavior == other.behavior
+            && self.screen_phase == other.screen_phase
             && self.screen_failure == other.screen_failure
             && self.screen_retry_exhausted == other.screen_retry_exhausted
             && self.display_id == other.display_id

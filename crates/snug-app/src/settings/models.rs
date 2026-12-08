@@ -128,6 +128,8 @@ impl SettingsWindow {
                 name,
                 resolution: Some(size),
                 alternate_resolution: None,
+                behavior: None,
+                fit_remote: None,
             }
             .sanitize(),
         );

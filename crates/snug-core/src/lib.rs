@@ -13,6 +13,7 @@ pub mod paths;
 pub mod phone_models;
 pub mod pinyin;
 pub mod record;
+pub mod remote_viewport;
 pub mod screen_fit;
 pub mod screen_plan;
 pub mod screenshots;

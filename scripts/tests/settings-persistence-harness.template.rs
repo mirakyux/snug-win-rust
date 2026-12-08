@@ -20,6 +20,7 @@ struct AppConfig {
     screenshot: bool,
     theme: u8,
     auto_check_updates: bool,
+    windows_primary_screen: Option<String>,
     screens: Vec<ScreenConfig>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +70,9 @@ struct SettingsWindow {
 }
 impl SettingsWindow {
     fn sync_committed_screens(&mut self, _: &AppConfig, _: &AppConfig) {}
+    fn sync_runtime_from(&mut self, source: &SettingsWindow) {
+        self.config_save_error.clone_from(&source.config_save_error);
+    }
     fn set_config_save_error(&mut self, error: Option<String>) {
         self.config_save_error = error;
     }
@@ -117,6 +121,7 @@ struct PhoneHomeApp {
     paths: Paths,
     controller: Controller,
     settings: SettingsWindow,
+    secondary: std::collections::HashMap<String, SecondaryPane>,
     desktop_settings: DesktopSettings,
     active_screen: Option<String>,
     preview: Option<PreviewState>,
@@ -126,7 +131,10 @@ struct PhoneHomeApp {
 struct PreviewState {
     active_screen: Option<String>,
 }
-/* PRODUCTION_SELECTION_HELPER */
+struct SecondaryPane {
+    settings: SettingsWindow,
+}
+/* PRODUCTION_HELPERS */
 impl PhoneHomeApp {
     /* PRODUCTION_METHODS */
 }
@@ -145,6 +153,7 @@ impl Fixture {
             paths: Paths(dir),
             controller: Controller::default(),
             settings: SettingsWindow::default(),
+            secondary: Default::default(),
             desktop_settings: DesktopSettings,
             active_screen: None,
             preview: None,
@@ -226,6 +235,10 @@ fn idle_or_close_does_not_persist_drafts() {
 #[test]
 fn failed_save_is_reported_and_successful_retry_clears_it() {
     let mut fixture = Fixture::new();
+    fixture.0.secondary.insert(
+        "tablet".into(),
+        SecondaryPane { settings: SettingsWindow::default() },
+    );
     let before = fixture.0.config.clone();
     fixture.0.config.screen = 2;
     let path = fixture.0.paths.config_file();
@@ -238,9 +251,11 @@ fn failed_save_is_reported_and_successful_retry_clears_it() {
         fixture.0.settings.config_save_error.is_some(),
         "save failure must reach settings UI"
     );
+    assert!(fixture.0.secondary["tablet"].settings.config_save_error.is_some());
     std::fs::remove_dir(&path).unwrap();
     fixture.0.save_config();
     assert!(fixture.0.settings.config_save_error.is_none());
+    assert!(fixture.0.secondary["tablet"].settings.config_save_error.is_none());
     fixture.assert_saved();
 }
 

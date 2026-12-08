@@ -1,6 +1,71 @@
 use super::{ResolutionDraft, ScreenConfig, ScreenResolution, egui};
 use snug_core::{PhoneCatalog, PhoneChoice, PhoneScreenSpec, ScreenOrientation};
 
+pub(super) fn remote_controls(
+    ui: &mut egui::Ui,
+    draft: &mut ResolutionDraft,
+    screen: &ScreenConfig,
+    rustdesk_viewport: Option<(u32, u32)>,
+) {
+    use snug_core::remote_viewport::FitRemote;
+    if !screen.device.kind.is_touch() {
+        return;
+    }
+    ui.push_id(("fit-remote", &screen.id), |ui| {
+        ui.label("适配远控");
+        egui::ComboBox::from_id_salt("profile")
+            .selected_text(draft.fit_remote.map_or("保留当前比例", FitRemote::name))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut draft.fit_remote, None, "保留当前比例");
+                for remote in FitRemote::ALL {
+                    ui.selectable_value(&mut draft.fit_remote, Some(remote), remote.name());
+                }
+            });
+        let proposed = draft
+            .fit_remote
+            .and_then(|remote| remote.propose(screen, draft.resolution()?));
+        if ui
+            .add_enabled(
+                proposed.is_some(),
+                egui::Button::new("按远控比例填入").min_size(egui::vec2(144., 44.)),
+            )
+            .clicked()
+            && let Some(size) = proposed
+        {
+            *draft = ResolutionDraft {
+                fit_remote: draft.fit_remote,
+                ..ResolutionDraft::from_resolution(size)
+            };
+        }
+        ui.weak("按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。");
+        if draft.fit_remote == Some(FitRemote::RustDesk) {
+            let canvas = rustdesk_viewport.and_then(|(width, height)| {
+                let size = ScreenResolution {
+                    width: width.try_into().ok()?,
+                    height: height.try_into().ok()?,
+                };
+                size.is_valid().then_some(size)
+            });
+            if ui
+                .add_enabled(
+                    canvas.is_some(),
+                    egui::Button::new("使用当前 RustDesk 画布").min_size(egui::vec2(192., 44.)),
+                )
+                .clicked()
+                && let Some(size) = canvas
+            {
+                *draft = ResolutionDraft {
+                    fit_remote: Some(FitRemote::RustDesk),
+                    ..ResolutionDraft::from_resolution(size)
+                };
+            }
+            if canvas.is_none() {
+                ui.weak("尚未读取到控制端画布；需启用 RustDesk 检测并使用支持画布协议的版本。");
+            }
+        }
+    });
+}
+
 // Only named devices whose saved pixel dimensions agree with the catalog can
 // supply a native-pixel reference. A manually entered ratio cannot.
 fn panel_pixels(choice: &PhoneChoice) -> Option<PhoneScreenSpec> {
@@ -78,7 +143,10 @@ pub(super) fn clarity_controls(
                             && !selected
                         {
                             current = screen.resolution_for(direction);
-                            *draft = ResolutionDraft::from_resolution(current);
+                            *draft = ResolutionDraft {
+                                fit_remote: draft.fit_remote,
+                                ..ResolutionDraft::from_resolution(current)
+                            };
                         }
                     }
                 });
@@ -97,14 +165,20 @@ pub(super) fn clarity_controls(
                 .show_value(false);
             if ui.add(slider).labelled_by(label.id).changed() {
                 current = sizes[index];
-                *draft = ResolutionDraft::from_resolution(current);
+                *draft = ResolutionDraft {
+                    fit_remote: draft.fit_remote,
+                    ..ResolutionDraft::from_resolution(current)
+                };
                 draft.scale_basis = Some((basis, current));
             }
             if let Some(native) = native {
                 let button = format!("最清晰 · {} × {}（按机型）", native.width, native.height);
                 if ui.selectable_label(current == native, button).clicked() && current != native {
                     current = native;
-                    *draft = ResolutionDraft::from_resolution(current);
+                    *draft = ResolutionDraft {
+                        fit_remote: draft.fit_remote,
+                        ..ResolutionDraft::from_resolution(current)
+                    };
                     draft.scale_basis = Some((basis, current));
                 }
             }
@@ -143,6 +217,73 @@ fn preview(ui: &mut egui::Ui, size: ScreenResolution) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canvas_button_fills_only_the_draft_until_explicit_apply() {
+        use snug_core::remote_viewport::FitRemote;
+        for viewport in [None, Some((2340, 1080)), Some((256, 16384))] {
+            let ctx = egui::Context::default();
+            let screen = ScreenConfig::default();
+            let before = screen.clone();
+            let mut draft = ResolutionDraft::from_screen(&screen);
+            draft.fit_remote = Some(FitRemote::RustDesk);
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(400., 600.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            remote_controls(ui, &mut draft, &screen, viewport);
+                        });
+                    },
+                )
+            };
+            let _ = frame(Vec::new());
+            let output = frame(Vec::new());
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "使用当前 RustDesk 画布" => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert_eq!(screen, before);
+            let mut applied = screen.clone();
+            assert!(draft.apply(&mut applied));
+            assert_eq!(applied.fit_remote, Some(FitRemote::RustDesk));
+            assert_eq!(
+                applied.applied_resolution(),
+                if viewport == Some((2340, 1080)) {
+                    ScreenResolution {
+                        width: 2340,
+                        height: 1080,
+                    }
+                } else {
+                    before.applied_resolution()
+                }
+            );
+        }
+    }
 
     #[test]
     fn slider_keeps_custom_sizes_and_enforces_even_driver_bounds() {

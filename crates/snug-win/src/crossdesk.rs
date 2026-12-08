@@ -66,7 +66,7 @@ impl CrossDeskSensor {
         Self::default()
     }
 
-    /// CrossDesk v1.7.7 records its sharing transitions in the desktop log. The Windows
+    /// CrossDesk v1.7.7+ records its sharing transitions in the desktop log. The Windows
     /// power-request list requires elevation, whereas the desktop log is read-only and
     /// available in the interactive session. Missing or ambiguous logs yield Unknown.
     pub fn sample(&self) -> CrossDeskActivity {
@@ -252,20 +252,40 @@ struct LogHistory {
     // CrossDesk writes its initial enumeration and subsequent slot updates.
     // A late attach or a truncated startup log cannot prove the complete list.
     slots: std::collections::BTreeMap<u32, (String, bool)>,
+    rollback_slots: Option<std::collections::BTreeMap<u32, (String, bool)>>,
     started: bool,
+    rejected_gui: bool,
 }
 
 impl LogHistory {
     fn take(&mut self, line: &[u8], generation: &str) {
         let Some((stamp, message)) = log_message(line, generation) else { return };
         if message == "Logger initialized" {
+            if self.started && !self.rejected_gui && !self.slots.is_empty() {
+                self.rollback_slots = Some(self.slots.clone());
+            }
             self.slots.clear();
             self.started = true;
+            self.rejected_gui = false;
         } else if message == HOST_ATTACHED {
-            self.slots.clear();
-            self.started = false;
-        } else if self.started && let Some((id, name, available)) = display_slot(message) {
-            self.slots.insert(id, (name, available));
+            // A GUI advertises its own fresh list before attaching. It cannot prove
+            // that the persistent host registered those newer displays.
+            self.slots = self.rollback_slots.clone().unwrap_or_default();
+            self.started = self.rollback_slots.is_some();
+            self.rejected_gui = true;
+        } else if !self.rejected_gui
+            && let Some((id, name, available)) = display_slot(message)
+        {
+            if id == 0 {
+                // CrossDesk 1.7.8 re-enumerates on a new connection without a new
+                // Logger initialized. Slot zero starts a complete fresh list;
+                // obsolete higher slots must not survive a shorter enumeration.
+                self.slots.clear();
+                self.started = true;
+            }
+            if self.started {
+                self.slots.insert(id, (name, available));
+            }
         }
         if let Some(activity) = message_activity(message) {
             self.report = Some(LogReport { stamp: stamp.to_owned(), activity });
@@ -593,12 +613,12 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
-    fn slot_updates_require_the_running_host_start_and_reject_attached_gui_inventory() {
+    fn slot_updates_require_a_complete_list_and_reject_attached_gui_inventory() {
         let stamp = "2026-12-01 01:02:03.456";
         let mut h = LogHistory::default();
         let line = |msg: &str| format!("[{stamp}] [crossdesk] [info] {msg}\n");
         let slot = r"DXGI: session display slot=0 name='\\.\DISPLAY2' available=true bounds=(0,0,1920,1080)";
-        h.take(line(slot).as_bytes(), stamp);
+        h.take(line(&slot.replace("slot=0", "slot=1")).as_bytes(), stamp);
         assert_eq!(h.registered(), None);
         h.take(line("Logger initialized").as_bytes(), stamp);
         h.take(line(slot).as_bytes(), stamp);
@@ -607,6 +627,58 @@ mod tests {
         assert_eq!(h.registered(), Some(Vec::new()));
         h.take(line(HOST_ATTACHED).as_bytes(), stamp);
         assert_eq!(h.registered(), None);
+    }
+
+    #[test]
+    fn slot_zero_replaces_the_previous_178_connection_inventory() {
+        let stamp = "2026-12-06 01:02:03.456";
+        let mut h = LogHistory::default();
+        let mut take = |slot, display| {
+            let line = format!(
+                "[{stamp}] [crossdesk] [info] [screen_capturer_dxgi.cpp:223] DXGI: session display slot={slot} name='DISPLAY{display}' available=true bounds=(0,0;540,950), selected=false\n"
+            );
+            h.take(line.as_bytes(), stamp);
+        };
+        // A 1.7.8 connection re-list is sufficient even when startup rotated out.
+        take(0, 1);
+        take(1, 57);
+        take(2, 58);
+        take(0, 1);
+        take(1, 59);
+        assert_eq!(
+            h.registered(),
+            Some(vec!["DISPLAY1".into(), "DISPLAY59".into()])
+        );
+    }
+
+    #[test]
+    fn gui_attach_rolls_back_to_host_inventory_and_ignores_its_later_slots() {
+        let stamp = "2026-12-06 01:02:03.456";
+        let mut h = LogHistory::default();
+        let line = |message: &str| format!("[{stamp}] [crossdesk] [info] {message}\n");
+        let slot = |id, display| {
+            format!(
+                "DXGI: session display slot={id} name='DISPLAY{display}' available=true bounds=(0,0;540,950), selected=false"
+            )
+        };
+        for message in [
+            "Logger initialized".into(),
+            slot(0, 1),
+            slot(1, 57),
+            "Logger initialized".into(),
+            slot(0, 1),
+            slot(1, 58),
+            slot(0, 1),
+            slot(1, 59),
+            HOST_ATTACHED.into(),
+            slot(0, 99),
+        ] {
+            h.take(line(&message).as_bytes(), stamp);
+        }
+        assert_eq!(
+            h.registered(),
+            Some(vec!["DISPLAY1".into(), "DISPLAY57".into()])
+        );
     }
 
     #[test]

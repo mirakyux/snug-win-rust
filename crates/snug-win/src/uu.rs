@@ -790,7 +790,7 @@ impl UuProbe for WinProbe {
             file.seek(SeekFrom::Start(length - max as u64)).ok()?;
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).ok()?;
+        file.take(max as u64).read_to_end(&mut bytes).ok()?;
         Some(String::from_utf8_lossy(&bytes).to_string())
     }
 }
