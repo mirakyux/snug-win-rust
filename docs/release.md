@@ -49,7 +49,7 @@ pwsh -File scripts/preflight.ps1 -Exe target/release-check/release/snug.exe -Rel
 
 自签发行必须显式设置 `releaseSignaturePolicy: "self-signed"`，同时将 `releaseSignerThumbprint` 固定为证书的 40 位指纹。该策略要求 CAT 与 DLL 的 Authenticode 状态均为 `Valid`，且签名者与登记指纹一致；随后使用 `/pa` 检查 CAT 签名和 INF、DLL 的目录成员关系。归档、源码、文件哈希和版本仍须全部一致。验证失败不会自动换用另一种策略。
 
-v2026.12.8 沿用 v1.5.0 的项目自签证书，指纹为 `BCCCC3AE6F561ED813B9BAE387CB50C5A5890B31`。自签策略证明归档完整性和签名者身份，**不代表通过 Windows 内核签名策略**；该证书的 `/kp` 校验因不受内核信任而失败。驱动能否安装和加载取决于目标电脑的证书信任及驱动签名策略。
+v2026.12.9 沿用 v1.5.0 的项目自签证书，指纹为 `BCCCC3AE6F561ED813B9BAE387CB50C5A5890B31`。自签策略证明归档完整性和签名者身份，**不代表通过 Windows 内核签名策略**；该证书的 `/kp` 校验因不受内核信任而失败。驱动能否安装和加载取决于目标电脑的证书信任及驱动签名策略。
 
 ## 发布资产
 

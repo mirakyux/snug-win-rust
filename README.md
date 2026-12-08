@@ -5,14 +5,14 @@
 <p align="center"><strong>让 Windows 窗口适合手机和平板。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.8"><img src="https://img.shields.io/badge/Windows_版-v2026.12.8-216E57" alt="Windows 版 v2026.12.8"></a>
+  <a href="https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.9"><img src="https://img.shields.io/badge/Windows_版-v2026.12.9-216E57" alt="Windows 版 v2026.12.9"></a>
   <a href="#下载与安装"><img src="https://img.shields.io/badge/Windows-x64-245F9C" alt="Windows x64"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/许可-MIT-555B65" alt="MIT 许可证"></a>
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.8/snug.exe">下载 v2026.12.8 · Windows x64</a></strong> ·
-  <a href="https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.8">发布说明</a> ·
+  <strong><a href="https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.9/snug.exe">下载 v2026.12.9 · Windows x64</a></strong> ·
+  <a href="https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.9">发布说明</a> ·
   <a href="docs/usage.md">使用手册</a>
 </p>
 
@@ -25,11 +25,11 @@ Snug 装在被控 Windows 电脑上，为手机、平板或另一台电脑准备
 
 <sub>操作示意。资源库截自 Snug v1.5.0 的 Windows 预览，清单是同一网页在手机宽度下的 Chrome 画面。</sub>
 
-[本次更新](#v2026128-更新) · [原版对齐](#与-snug-原项目的对齐) · [下载安装](#下载与安装) · [第一次连接](#第一次连接) · [远控兼容性](#远控客户端与兼容范围) · [常见问题](#常见问题)
+[本次更新](#v2026129-更新) · [原版对齐](#与-snug-原项目的对齐) · [下载安装](#下载与安装) · [第一次连接](#第一次连接) · [远控兼容性](#远控客户端与兼容范围) · [常见问题](#常见问题)
 
 ## 主要功能
 
-**当前版本：v2026.12.8（2026-12-08）。** 本版沿用以下基础功能，并加入常用应用置顶、逐屏操作模式和远控适配。
+**当前版本：v2026.12.9（2026-12-09）。** 本版沿用以下基础功能，并加入常用应用置顶、逐屏操作模式和远控适配。
 
 | 功能 | 可以怎么用 |
 | --- | --- |
@@ -40,9 +40,9 @@ Snug 装在被控 Windows 电脑上，为手机、平板或另一台电脑准备
 | **主屏与会话还原** | 可指定常驻 Windows 主屏。默认会话结束后归还窗口和撤屏，断线等待期间也能立即结束。 |
 | **更新与诊断** | 从 GitHub 检查更新、查看跨版本说明。建屏首次失败自动收集诊断，也可手动采集显示事件和拓扑。 |
 
-## v2026.12.8 更新
+## v2026.12.9 更新
 
-本版以 **macOS Snug v2.15.0** 为功能参照，并吸收四个社区分支的 Windows 与远控适配。应用改用日期版本，首版为 **v2026.12.8**，同日修订使用 `+1`、`+2` 等后缀。
+本版以 **macOS Snug v2.15.0** 为功能参照，并吸收四个社区分支的 Windows 与远控适配。应用改用日期版本，首版为 **v2026.12.9**，同日修订使用 `+1`、`+2` 等后缀。
 
 - **集中管理常用应用。** 竖屏触摸资源库和未搜索的桌面资源库新增顶部置顶区。点「管理置顶」搜索、勾选应用，点「完成」返回；触摸横屏也有管理入口。置顶项按添加顺序保存。
 - **每块屏幕独立选择操作方式。** 在「屏幕设置」选择「按设备」「触摸」或「桌面」。例如，平板接上键鼠后可切到桌面模式，排布多个窗口。切换前先归还这块屏上的窗口，完成后沿用当前虚拟屏。
@@ -57,17 +57,17 @@ Snug 装在被控 Windows 电脑上，为手机、平板或另一台电脑准备
 
 <sub>本轮功能的 Windows 实际界面预览，截图来自改用日期版本前的 v1.5.1 测试构建。预览模式可查看、搜索置顶列表，勾选操作不可用；正常使用时可在管理页修改。</sub>
 
-v2026.12.8 的 Debug、Release 应用测试各 **1,119 项通过、4 项忽略**，版本规则与发布脚本回归 **78 项通过**。资源库功能已完成界面预览检查。真实手机推流、多屏切换和远控双端输入仍需实测，具体范围见下方兼容表。[完整更新记录](CHANGELOG.md) · [整合与验收记录](docs/upstream-integration-20261208.md)
+日期版本发布前的 Debug、Release 应用测试各 **1,119 项通过、4 项忽略**，版本规则与发布脚本回归 **78 项通过**。资源库功能已完成界面预览检查。真实手机推流、多屏切换和远控双端输入仍需实测，具体范围见下方兼容表。[完整更新记录](CHANGELOG.md) · [整合与验收记录](docs/upstream-integration-20261208.md)
 
 ## 下载与安装
 
 **首次使用请下载 `snug.exe`（7.54 MiB）**，保存在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。双击后允许管理员权限，Snug 会检查并按需安装内嵌的虚拟显示驱动 **0.4.0.13**。手机或平板只需安装远控客户端。
 
-| v2026.12.8 发布文件 | 用途 |
+| v2026.12.9 发布文件 | 用途 |
 | --- | --- |
-| [snug.exe](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.8/snug.exe) | Windows x64 单文件程序，可直接运行。 |
-| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.8/Snug-v2026.12.8-win-x64-selfcontained.zip) | 解压可得到同一份 EXE，也是应用内更新使用的完整包。 |
-| [SHA-256 校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.8/checksums.txt) · [公开证书](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.8/Snug-Self-Signed.cer) | 核对下载文件和签名。EXE 与驱动均使用项目自签证书，证书指纹见本版发布说明。 |
+| [snug.exe](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.9/snug.exe) | Windows x64 单文件程序，可直接运行。 |
+| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.9/Snug-v2026.12.9-win-x64-selfcontained.zip) | 解压可得到同一份 EXE，也是应用内更新使用的完整包。 |
+| [SHA-256 校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.9/checksums.txt) · [公开证书](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.9/Snug-Self-Signed.cer) | 核对下载文件和签名。EXE 与驱动均使用项目自签证书，证书指纹见本版发布说明。 |
 
 **系统与签名。** 本版使用与 v1.5.0 相同的项目自签证书，已在 Windows 11 x64 运行应用回归。自签证书不具备 Windows 内核签名信任；首次安装驱动时，能否加载取决于本机证书信任和驱动签名策略。Windows 10 的完整兼容性仍待实测。[证书核对与安装](docs/usage.md#下载与启动)
 
@@ -120,7 +120,7 @@ UU 是默认接入方式。使用其他客户端前，先在「通用 → 偏好
 | 客户端 | 怎么连 | 当前实现与验证范围 |
 | --- | --- | --- |
 | **UU 远程** | 连接后从 UU 的屏幕列表选 Snug。若 UU 已创建一块独立扩展的超级屏，可在「屏幕」勾选「复用现有 UU 超级屏」后重启 Snug。 | 在 Windows 被控端 **4.48.4.6020** 核查了进程与日志读取。超级屏复用和真实手机推流切屏待验。 |
-| **CrossDesk**（实验性） | 手机选「绝对鼠标」。找不到新增的屏时，可先结束所有会话，从 Snug 重启 CrossDesk 被控端后再连接。 | v2026.12.8 适配 **1.7.8** 的屏幕重新枚举和输入复位。已做源码、日志与输入回放回归；手机选屏、键鼠和软键盘避让仍待双端实测。 |
+| **CrossDesk**（实验性） | 手机选「绝对鼠标」。找不到新增的屏时，可先结束所有会话，从 Snug 重启 CrossDesk 被控端后再连接。 | v2026.12.9 适配 **1.7.8** 的屏幕重新枚举和输入复位。已做源码、日志与输入回放回归；手机选屏、键鼠和软键盘避让仍待双端实测。 |
 | **连连控**（实验性） | 手机选「触控」。首次连入后新增的屏未列出时，重新连接再选。 | 已接入会话浮窗识别和建撤屏，真实连入、断开与手机手势待验。 |
 | **向日葵**（实验性） | 启用后按被控桌面会话和「手机屏显示」设置建屏、收屏。 | 尚无 Windows 被控端参考版本，连接行为待双端实测。 |
 | **RustDesk**（实验性） | 在「通用 → 偏好」启用 RustDesk。普通版提供会话检测；支持 Snug 视口协议的 TangSY 版本可提供画布，在分辨率设置中手动填入并应用。 | 普通版以 **1.5.3** 的只读会话协议为参考；普通版不提供画布。真实连接、切屏、输入与扩展画布传输仍待双端实测。 |
@@ -129,12 +129,12 @@ UU 是默认接入方式。使用其他客户端前，先在「通用 → 偏好
 
 ## 与 Snug 原项目的对齐
 
-本项目是独立维护的 Windows Rust 实现，产品设计来自 [macOS Snug](https://github.com/zephyr4123/snug)。v1.5.0 对照 macOS v2.11.1；**v2026.12.8 的对照基线为 v2.15.0、提交 `31a6d1dbfe`**，核对日期为 2026-12-08。
+本项目是独立维护的 Windows Rust 实现，产品设计来自 [macOS Snug](https://github.com/zephyr4123/snug)。v1.5.0 对照 macOS v2.11.1；**v2026.12.9 的对照基线为 v2.15.0、提交 `31a6d1dbfe`**，核对日期为 2026-12-08。
 
 | 原项目的功能方向 | Windows 当前实现 |
 | --- | --- |
 | 设备屏幕与窗口接续 | 手机、平板、电脑独立配置，最多 4 屏同时在线；会话结束归还窗口，支持常驻主屏。v1.5.0 已提供。 |
-| 每屏触摸或桌面模式 | v2026.12.8 可逐屏切换，先归还窗口，再沿用当前虚拟屏；手机、平板分别记忆字号。 |
+| 每屏触摸或桌面模式 | v2026.12.9 可逐屏切换，先归还窗口，再沿用当前虚拟屏；手机、平板分别记忆字号。 |
 | 资源库与常用应用 | 已有应用、窗口和拼音搜索；本版补齐置顶管理、最近激活排序、打开期间稳定列表，以及桌面窗口位置分组。最近使用记录保留在本次运行中。 |
 | 按远控画面比例适配 | 本版为手机和平板提供逐屏远控比例建议。原版选择比例后直接更新屏幕；Windows 版先填草稿，点击「应用分辨率」后生效。 |
 | 平台专属能力 | Windows 使用自己的虚拟显示驱动、托盘和显示拓扑校验；macOS Dock 等系统功能不适用。 |
