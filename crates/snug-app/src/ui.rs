@@ -154,7 +154,7 @@ fn automatic_capture_trigger(
         PhoneScreenPhase::Failed if !*already_captured => {
             let trigger = match state.screen_failure? {
                 PhoneScreenErrorKind::CreateFailed | PhoneScreenErrorKind::PhysicalDisplayLost => CaptureTrigger::BuildFailed,
-                PhoneScreenErrorKind::NeverOnline => CaptureTrigger::NeverOnline,
+                PhoneScreenErrorKind::NeverOnline | PhoneScreenErrorKind::SharedSource => CaptureTrigger::NeverOnline,
             };
             *already_captured = true;
             return Some(trigger);
@@ -166,28 +166,30 @@ fn automatic_capture_trigger(
 
 #[test]
 fn automatic_capture_records_one_report_until_the_screen_is_off_or_ready() {
-    let mut captured = false;
-    let mut state = DeskState::default().with_screen_phase(PhoneScreenPhase::Failed);
-    state.screen_failure = Some(PhoneScreenErrorKind::NeverOnline);
-    assert_eq!(
-        automatic_capture_trigger(&state, &mut captured),
-        Some(CaptureTrigger::NeverOnline)
-    );
-    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
-
-    state = state.with_screen_phase(PhoneScreenPhase::Preparing);
-    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
-    state = state.with_screen_phase(PhoneScreenPhase::Failed);
-    state.screen_failure = Some(PhoneScreenErrorKind::CreateFailed);
-    assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
-
-    for phase in [PhoneScreenPhase::Off, PhoneScreenPhase::Ready] {
-        let recovered = DeskState::default().with_screen_phase(phase);
-        assert_eq!(automatic_capture_trigger(&recovered, &mut captured), None);
+    for failure in [PhoneScreenErrorKind::NeverOnline, PhoneScreenErrorKind::SharedSource] {
+        let mut captured = false;
+        let mut state = DeskState::default().with_screen_phase(PhoneScreenPhase::Failed);
+        state.screen_failure = Some(failure);
         assert_eq!(
             automatic_capture_trigger(&state, &mut captured),
-            Some(CaptureTrigger::BuildFailed)
+            Some(CaptureTrigger::NeverOnline)
         );
+        assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+
+        state = state.with_screen_phase(PhoneScreenPhase::Preparing);
+        assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+        state = state.with_screen_phase(PhoneScreenPhase::Failed);
+        state.screen_failure = Some(PhoneScreenErrorKind::CreateFailed);
+        assert_eq!(automatic_capture_trigger(&state, &mut captured), None);
+
+        for phase in [PhoneScreenPhase::Off, PhoneScreenPhase::Ready] {
+            let recovered = DeskState::default().with_screen_phase(phase);
+            assert_eq!(automatic_capture_trigger(&recovered, &mut captured), None);
+            assert_eq!(
+                automatic_capture_trigger(&state, &mut captured),
+                Some(CaptureTrigger::BuildFailed)
+            );
+        }
     }
 }
 

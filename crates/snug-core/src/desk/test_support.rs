@@ -59,7 +59,7 @@ pub struct FakeDisplays {
     fit: Mutex<Option<ScreenFit>>,
     others: Mutex<Vec<OtherDisplay>>,
     fail_creates: AtomicUsize,
-    fail_after_online: AtomicBool,
+    fail_after_online: Mutex<Option<PhoneScreenErrorKind>>,
     pub physical_loss_on_create: AtomicBool,
     fail_reshapes: AtomicUsize,
     reshape_calls: AtomicUsize,
@@ -81,7 +81,7 @@ impl Default for FakeDisplays {
             fit: Mutex::new(None),
             others: Mutex::new(Vec::new()),
             fail_creates: AtomicUsize::new(0),
-            fail_after_online: AtomicBool::new(false),
+            fail_after_online: Mutex::new(None),
             physical_loss_on_create: AtomicBool::new(false),
             fail_reshapes: AtomicUsize::new(0),
             reshape_calls: AtomicUsize::new(0),
@@ -106,7 +106,11 @@ impl FakeDisplays {
     }
 
     pub fn fail_after_online(&self) {
-        self.fail_after_online.store(true, Ordering::SeqCst);
+        self.fail_after_online_with(PhoneScreenErrorKind::NeverOnline);
+    }
+
+    pub fn fail_after_online_with(&self, kind: PhoneScreenErrorKind) {
+        *self.fail_after_online.lock().expect("fail after online") = Some(kind);
         self.keep_online_after_retire();
     }
 
@@ -201,9 +205,9 @@ impl PhoneDisplays for FakeDisplays {
         *self.fit.lock().expect("fit") = Some(fit.clone());
         *self.width.lock().expect("width") = fit.base_width();
 
-        if self.fail_after_online.swap(false, Ordering::SeqCst) {
+        if let Some(kind) = self.fail_after_online.lock().expect("fail after online").take() {
             return Err(
-                PhoneScreenException::new(PhoneScreenErrorKind::NeverOnline)
+                PhoneScreenException::new(kind)
                     .with_pending_display(1001),
             );
         }

@@ -1683,6 +1683,8 @@ impl SettingsWindow {
             let message = match (failure, self.status.screen_retry_exhausted) {
                 (PhoneScreenErrorKind::NeverOnline, false) => "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
                 (PhoneScreenErrorKind::NeverOnline, true) => "虚拟屏未上线，已停止自动重试。",
+                (PhoneScreenErrorKind::SharedSource, false) => "Windows 将手机屏与其他显示目标设为共享桌面源，尚未成为独立扩展屏。Snug 将自动重试。",
+                (PhoneScreenErrorKind::SharedSource, true) => "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。",
                 (PhoneScreenErrorKind::PhysicalDisplayLost, _) => "实体屏持续离线或主屏已改变。请核对显示设置后手动重试。",
                 (PhoneScreenErrorKind::CreateFailed, false) => "虚拟屏创建失败，Snug 将自动重试。",
                 (PhoneScreenErrorKind::CreateFailed, true) => "虚拟屏创建失败，已停止自动重试。",
@@ -1944,27 +1946,32 @@ mod tests {
 
     #[test]
     fn display_diagnostics_offers_manual_creation_after_automatic_retries_stop() {
-        let ctx = egui::Context::default();
-        crate::theme::apply(&ctx, false);
-        let mut window = SettingsWindow::new();
-        window.select_tab(SettingsTab::Diagnostics);
-        window.open();
-        let mut cfg = standard().sanitize();
+        for (failure, message) in [
+            (PhoneScreenErrorKind::NeverOnline, "虚拟屏未上线，已停止自动重试。"),
+            (PhoneScreenErrorKind::SharedSource, "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。"),
+        ] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, false);
+            let mut window = SettingsWindow::new();
+            window.select_tab(SettingsTab::Diagnostics);
+            window.open();
+            let mut cfg = standard().sanitize();
 
-        window.set_status(StatusInfo {
-            screen_failure: Some(PhoneScreenErrorKind::NeverOnline),
-            ..StatusInfo::default()
-        });
-        let output = settle_settings(&ctx, &mut window, &mut cfg);
-        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "重试建屏")));
+            window.set_status(StatusInfo {
+                screen_failure: Some(failure),
+                ..StatusInfo::default()
+            });
+            let output = settle_settings(&ctx, &mut window, &mut cfg);
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "重试建屏")));
 
-        window.status.screen_retry_exhausted = true;
-        let output = settle_settings(&ctx, &mut window, &mut cfg);
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "虚拟屏未上线，已停止自动重试。")));
-        click_settings_label(&ctx, &output, "重试建屏", &mut window, &mut cfg);
-        assert_eq!(window.take_actions(), vec![SettingsAction::RetryPhoneScreen]);
+            window.status.screen_retry_exhausted = true;
+            let output = settle_settings(&ctx, &mut window, &mut cfg);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == message)));
+            click_settings_label(&ctx, &output, "重试建屏", &mut window, &mut cfg);
+            assert_eq!(window.take_actions(), vec![SettingsAction::RetryPhoneScreen]);
+        }
     }
 
     #[test]

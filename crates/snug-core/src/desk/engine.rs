@@ -4239,41 +4239,43 @@ mod tests {
 
     #[test]
     fn late_cleanup_does_not_restart_exhausted_creation_retries() {
-        let harness = Harness::new();
-        harness.displays.fail_creates(3);
-        harness.displays.fail_after_online();
+        for failure in [PhoneScreenErrorKind::NeverOnline, PhoneScreenErrorKind::SharedSource] {
+            let harness = Harness::new();
+            harness.displays.fail_creates(3);
+            harness.displays.fail_after_online_with(failure);
 
-        harness.desk.set_wanted(true);
-        harness.desk.idle();
-        assert_eq!(harness.displays.create_calls(), 4);
-        assert!(harness.desk.retiring());
+            harness.desk.set_wanted(true);
+            harness.desk.idle();
+            assert_eq!(harness.displays.create_calls(), 4);
+            assert!(harness.desk.retiring());
 
-        harness.displays.bring_offline();
-        harness.desk.settle_displays();
-        harness.desk.displays_changed();
-        harness.desk.settle_displays();
-        harness.desk.idle();
+            harness.displays.bring_offline();
+            harness.desk.settle_displays();
+            harness.desk.displays_changed();
+            harness.desk.settle_displays();
+            harness.desk.idle();
 
-        assert!(!harness.desk.retiring());
-        assert_eq!(harness.displays.retire_calls(), 1);
-        assert_eq!(harness.displays.create_calls(), 4);
-        let state = harness.desk.state();
-        assert_eq!(state.screen_phase, PhoneScreenPhase::Failed);
-        assert_eq!(state.screen_failure, Some(PhoneScreenErrorKind::NeverOnline));
-        assert!(state.screen_retry_exhausted);
-        assert!(harness.desk.pending_retry_is_none());
+            assert!(!harness.desk.retiring());
+            assert_eq!(harness.displays.retire_calls(), 1);
+            assert_eq!(harness.displays.create_calls(), 4);
+            let state = harness.desk.state();
+            assert_eq!(state.screen_phase, PhoneScreenPhase::Failed);
+            assert_eq!(state.screen_failure, Some(failure));
+            assert!(state.screen_retry_exhausted);
+            assert!(harness.desk.pending_retry_is_none());
 
-        harness.desk.retry_exhausted_screen();
-        harness.desk.idle();
-        assert_eq!(harness.displays.create_calls(), 5);
-        let state = harness.desk.state();
-        assert_eq!(state.screen_phase, PhoneScreenPhase::Ready);
-        assert_eq!(state.screen_failure, None);
-        assert!(!state.screen_retry_exhausted);
-        assert!(harness.states().iter().all(|state| {
-            state.screen_phase != PhoneScreenPhase::Preparing
-                || (state.screen_failure.is_none() && !state.screen_retry_exhausted)
-        }));
+            harness.desk.retry_exhausted_screen();
+            harness.desk.idle();
+            assert_eq!(harness.displays.create_calls(), 5);
+            let state = harness.desk.state();
+            assert_eq!(state.screen_phase, PhoneScreenPhase::Ready);
+            assert_eq!(state.screen_failure, None);
+            assert!(!state.screen_retry_exhausted);
+            assert!(harness.states().iter().all(|state| {
+                state.screen_phase != PhoneScreenPhase::Preparing
+                    || (state.screen_failure.is_none() && !state.screen_retry_exhausted)
+            }));
+        }
     }
 
     #[test]

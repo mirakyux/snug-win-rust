@@ -85,6 +85,7 @@ impl CancelToken {
 pub enum PhoneScreenErrorKind {
     CreateFailed,
     NeverOnline,
+    SharedSource,
     PhysicalDisplayLost,
 }
 
@@ -105,6 +106,7 @@ impl PhoneScreenException {
                 "虚拟显示器创建失败，请检查 virtual-display-rs 驱动是否已安装并运行"
             }
             PhoneScreenErrorKind::NeverOnline => "手机屏已创建但系统未将其上线",
+            PhoneScreenErrorKind::SharedSource => "手机屏与其他显示目标共享桌面源，未能确认为独立扩展屏",
             PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体显示器持续离线或主屏身份发生变化",
         };
         Self {
@@ -298,6 +300,9 @@ mod tests {
         let online = PhoneScreenException::new(PhoneScreenErrorKind::NeverOnline);
         assert!(online.detail.contains("未将其上线"));
         assert_eq!(online.to_string(), online.detail);
+        let shared = PhoneScreenException::new(PhoneScreenErrorKind::SharedSource);
+        assert!(shared.detail.contains("共享桌面源"));
+        assert!(shared.detail.contains("独立扩展屏"));
     }
 
     #[test]

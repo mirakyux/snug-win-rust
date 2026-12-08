@@ -522,6 +522,7 @@ impl Controller {
                 let mut panel_handle = None;
                 let mut startup_recovered = false;
                 let mut next_primary_recovery = 0.0;
+                let mut next_orphan_retry = None;
                 while stop.load(Ordering::Relaxed) {
                     // 界面排过来的动作先做（只是入队，很快）：这样界面线程永远不用在
                     // `DeskSet` 的锁上等——那把锁在 `idle()` 里可能被建屏占住好几秒。
@@ -761,6 +762,11 @@ impl Controller {
                     // 再按最新的会话和设置建立屏幕。
                     let changed = screen_policy_worker.swap(false, Ordering::AcqRel);
                     let authorization_pending = driver_startup_worker.load(Ordering::Acquire);
+                    if !authorization_pending && primary.can_cleanup_orphans()
+                        && next_orphan_retry.is_some_and(|deadline| now >= deadline)
+                    {
+                        next_orphan_retry = startup_displays.retry_startup_orphans().then_some(now + 5.0);
+                    }
                     if should_apply_screen_policy(
                         authorization_pending,
                         startup_recovered,
@@ -780,7 +786,7 @@ impl Controller {
                                 retain_on_exit.store(false, Ordering::Release);
                             }
                             if manage_system_primary && primary.can_cleanup_orphans() {
-                                startup_displays.cleanup_orphans();
+                                next_orphan_retry = startup_displays.cleanup_orphans().then_some(now + 5.0);
                             }
                             if let Ok(desks) = desks_worker.lock() {
                                 desks.recover();
