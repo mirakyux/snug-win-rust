@@ -31,6 +31,9 @@ jobs:
       - name: Test driver package validation
         run: pwsh -File scripts/tests/driver-package-consistency.tests.ps1
 
+      - name: Test application version rules
+        run: pwsh -File scripts/tests/application-version.tests.ps1
+
       - name: Test driver extraction on Windows PowerShell
         run: pwsh -File scripts/tests/test-driver-install-archive.ps1
 

@@ -8,7 +8,7 @@
 //!
 //! 几条设计约束：
 //! - 版本号只在根 `Cargo.toml` 的 `[workspace.package] version` 里写一次，这里读
-//!   `CARGO_PKG_VERSION`，写进 `FILEVERSION` / `PRODUCTVERSION` / 字符串表。
+//!   `CARGO_PKG_VERSION`，将数字 `+修订` 转成第四段；字符串表省略为 0 的修订。
 //! - 找不到 `rc.exe` 时只 `cargo:warning`，**不阻塞编译**：没有资源的 exe 依然能跑，
 //!   只是不是最终发布形态（exe 图标、清单里的 DPI 感知都会缺）。
 //! - 用 `rustc-link-arg-bins` 限定到 bin 目标；Cargo 的 bin 测试 harness 也可能继承资源。
@@ -23,18 +23,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../snug-core/src/version.rs"]
+mod version;
+
 /// 资源脚本里引用的相对路径（rc.exe 的工作目录是 crate 根目录）。
 const ICON_FILE: &str = "assets/snugwin.ico";
 const MANIFEST_FILE: &str = "snug-app.manifest";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../snug-core/src/version.rs");
     println!("cargo:rerun-if-changed={MANIFEST_FILE}");
     println!("cargo:rerun-if-changed={ICON_FILE}");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let version = version::DateVersion::from_cargo(env!("CARGO_PKG_VERSION"))
+        .expect("Cargo 应用版本必须为有效的 年.月.日[+修订]，修订范围为 0..=65535");
+    assert_eq!(version.to_string(), version::APP_VERSION);
 
     let Some(rc) = find_rc() else {
         println!(
@@ -46,7 +52,7 @@ fn main() {
 
     let rc_file = out_dir.join("snug-app.rc");
     let res_file = out_dir.join("snug-app.res");
-    if let Err(error) = fs::write(&rc_file, resource_script(&version)) {
+    if let Err(error) = fs::write(&rc_file, resource_script(version)) {
         println!("cargo:warning=写资源脚本失败（{error}），跳过清单/版本信息/图标资源");
         return;
     }
@@ -85,8 +91,8 @@ fn main() {
 ///
 /// 版本块用 `FILEOS 0x40004`（NT 上的 Win32）、`FILETYPE 0x1`（应用）、
 /// 语言 0x0409 代码页 1200（UTF-16），跟 C# 产物一致。
-fn resource_script(version: &str) -> String {
-    let (major, minor, patch, build) = version_tuple(version);
+fn resource_script(version: version::DateVersion) -> String {
+    let [major, minor, patch, build] = version.parts();
     format!(
         "// 由 build.rs 生成，别手改。\n\
          #pragma code_page(65001)\n\
@@ -123,16 +129,6 @@ fn resource_script(version: &str) -> String {
          \x20   END\n\
          END\n"
     )
-}
-
-/// `"1.2.0"` → `(1, 2, 0, 0)`。预发布后缀（`1.2.0-beta`）只取数字前缀，缺的段补 0。
-fn version_tuple(version: &str) -> (u16, u16, u16, u16) {
-    let mut parts = [0u16; 4];
-    for (slot, part) in parts.iter_mut().zip(version.split('.')) {
-        let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
-        *slot = digits.parse().unwrap_or(0);
-    }
-    (parts[0], parts[1], parts[2], parts[3])
 }
 
 /// 找 rc.exe：先看显式覆盖与 vcvars 的变量，再扫 Windows SDK 安装目录，

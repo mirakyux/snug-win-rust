@@ -82,7 +82,26 @@ function Read-DriverSourceLock {
         $driverVersion -lt $minimumVersion) {
         throw 'source.lock.json 的驱动版本无效或低于最低协议版本'
     }
+    $null = Get-DriverPackageSignaturePolicy -Lock $lock
     return $lock
+}
+
+function Get-DriverPackageSignaturePolicy {
+    param([Parameter(Mandatory)]$Lock)
+
+    $policy = if ($Lock.Contains('releaseSignaturePolicy')) { [string]$Lock.releaseSignaturePolicy } else { 'kernel' }
+    if ($policy -cnotin @('kernel', 'self-signed')) {
+        throw "未知驱动发布签名策略：$policy"
+    }
+    $thumbprint = ''
+    if ($policy -ceq 'self-signed') {
+        $thumbprint = [string]$Lock['releaseSignerThumbprint']
+        if ($thumbprint -notmatch '\A[0-9A-Fa-f]{40}\z') {
+            throw '自签驱动发布必须登记 40 位 releaseSignerThumbprint'
+        }
+        $thumbprint = $thumbprint.ToUpperInvariant()
+    }
+    return [pscustomobject]@{ Name = $policy; SignerThumbprint = $thumbprint }
 }
 
 function Assert-DriverPackageReleasePin {
@@ -95,6 +114,7 @@ function Assert-DriverPackageReleasePin {
     if ($Lock.releaseSourceTreeSha256 -ine $Lock.sourceTreeSha256) {
         throw '签名驱动包对应的源码树与当前 Snug 驱动源码树不一致'
     }
+    $null = Get-DriverPackageSignaturePolicy -Lock $Lock
 }
 
 function Read-VerifiedDriverPackage {
@@ -153,8 +173,10 @@ function Read-VerifiedDriverPackage {
         if ($version.FileVersion -cne $Lock.driverVersion -or $version.ProductVersion -cne $Lock.driverVersion) {
             throw "驱动 DLL 文件版本或产品版本与 source.lock.json 不一致：$($version.FileVersion) / $($version.ProductVersion)"
         }
-        Assert-DriverCatalog -CatalogPath $cat -InfPath $inf -DllPath $dll
-        return [ordered]@{
+        $signature = Get-DriverPackageSignaturePolicy -Lock $Lock
+        Assert-DriverCatalog -CatalogPath $cat -InfPath $inf -DllPath $dll `
+            -SignaturePolicy $signature.Name -SignerThumbprint $signature.SignerThumbprint
+        $manifest = [ordered]@{
             driverVersion = $Lock.driverVersion
             driverDate = $Lock.driverDate
             archiveSha256 = $archiveHash
@@ -162,6 +184,11 @@ function Read-VerifiedDriverPackage {
             sourceTreeSha256 = $Lock.sourceTreeSha256
             protocolCapabilities = @($Lock.requiredProtocolCapabilities)
         }
+        if ($signature.Name -ceq 'self-signed') {
+            $manifest.signaturePolicy = $signature.Name
+            $manifest.signerThumbprint = $signature.SignerThumbprint
+        }
+        return $manifest
     } finally {
         $inputStream.Dispose()
         if ($scratch) {
@@ -177,8 +204,23 @@ function Assert-DriverCatalog {
     param(
         [Parameter(Mandatory)][string]$CatalogPath,
         [Parameter(Mandatory)][string]$InfPath,
-        [Parameter(Mandatory)][string]$DllPath
+        [Parameter(Mandatory)][string]$DllPath,
+        [ValidateSet('kernel', 'self-signed')][string]$SignaturePolicy = 'kernel',
+        [string]$SignerThumbprint
     )
+
+    if ($SignaturePolicy -ceq 'self-signed') {
+        if ($SignerThumbprint -notmatch '\A[0-9A-Fa-f]{40}\z') {
+            throw '自签驱动发布必须登记 40 位 releaseSignerThumbprint'
+        }
+        foreach ($file in @($CatalogPath, $DllPath)) {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+                $signature.SignerCertificate.Thumbprint -ine $SignerThumbprint) {
+                throw "自签驱动签名无效或签名者与登记指纹不一致：$([IO.Path]::GetFileName($file))"
+            }
+        }
+    }
 
     $kitsKey = 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots'
     $kits = Get-ItemPropertyValue -LiteralPath $kitsKey -Name KitsRoot10 -ErrorAction Stop
@@ -189,10 +231,12 @@ function Assert-DriverCatalog {
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
     if ($tools.Count -eq 0) { throw '未找到 Windows SDK 的 x64 signtool.exe' }
 
-    # 使用 Windows 驱动签名策略及显式目录成员校验。DLL 可以只通过 CAT 签名。
+    # 默认使用内核策略；自签发行必须显式登记并通过上面的签名者核对，失败不降级。
+    # 两种策略都校验 CAT 的签名以及 INF、DLL 的显式目录成员关系。
     $signTool = $tools[0]
+    $policyArgument = if ($SignaturePolicy -ceq 'self-signed') { '/pa' } else { '/kp' }
     foreach ($file in @($CatalogPath, $InfPath, $DllPath)) {
-        $arguments = @('verify', '/kp')
+        $arguments = @('verify', $policyArgument)
         if ($file -ne $CatalogPath) { $arguments += @('/c', $CatalogPath) }
         $result = & $signTool @arguments $file 2>&1
         if ($LASTEXITCODE -ne 0) {
@@ -213,6 +257,11 @@ function Assert-DriverPackageManifest {
     foreach ($key in 'driverVersion', 'driverDate', 'archiveSha256', 'sourceTreeSha256') {
         if ($Manifest[$key] -cne $Expected[$key]) {
             throw "驱动清单的 $key 与已校验的归档或源码不一致"
+        }
+    }
+    foreach ($key in 'signaturePolicy', 'signerThumbprint') {
+        if ($Expected.Contains($key) -and $Manifest[$key] -cne $Expected[$key]) {
+            throw "驱动清单的 $key 与已校验的签名策略不一致"
         }
     }
     if ($Manifest.files -isnot [System.Collections.IDictionary] -or $Manifest.files.Count -ne $Expected.files.Count) {

@@ -1,6 +1,6 @@
 # 五库功能整合记录（2026-12-08）
 
-本轮将 `dev` 的逐屏模式和设置修复整合到 Issue #2 安全修复分支，并补齐主库资源库交互和社区远控兼容功能。目标版本为 **v1.5.1 候选版**。提交到 `dev` 与发布正式版分开进行；本轮不创建正式 Release。
+本轮整合逐屏模式、设置修复、Issue #2 安全保护、主库资源库交互和社区远控兼容功能，以 **v2026.12.8** 发布。此前的 v1.5.1 开发构建、截图和测试包保留原版本与验证记录；日期版的检查结果单独列在下方。
 
 ## 对照基线
 
@@ -54,7 +54,16 @@
 
 ## 验证和测试包
 
-### 自动检查
+### v2026.12.8 应用检查
+
+- Debug、Release 工作区测试各 **1,119 项通过、4 项忽略**。每种构建配置的计数为 app 205、core 387、win 523、geometry 3、sha256 1；core 子进程输出不重复计数。4 个忽略项需要交互桌面、在线虚拟副屏、管理员令牌或 ETW 权限。
+- 日期版本规则、工作流与安装入口回归 **78 项通过**；Windows PowerShell 5.1 解包检查通过，设置持久化 Debug、Release 各 **5 项通过**。
+- 上述工作区测试未启用 `bundled-driver`；带驱动的 Release 应用测试另有 **205 项通过**，自签驱动包校验回归 **16 项通过**。
+- 最终 EXE 内嵌 0.4.0.13 自签驱动，签名及 RFC 3161 时间戳有效。发布静态预检 **20 项通过**，覆盖版本、内嵌包、清单、系统 DLL 依赖和 ZIP 一致性；同一份 EXE 的只读置顶管理预览已渲染检查并正常退出。以上检查不包含驱动装载、真实手机远控或显示拓扑验收。[发布指南](release.md)
+
+日志保留在 `target/release-20261208-{debug,release,version-rules,driver-consistency,driver-archive,settings}.log`。
+
+### v1.5.1 开发构建检查
 
 - `cargo test --workspace --locked` 与 Release 测试分别 **1114 项通过、4 项忽略**。合计为 app 205、core 384、win 521、geometry 3、sha256 1；core 子进程输出不重复计数。忽略项需要交互桌面、虚拟副屏或管理员/ETW 权限。
 - `cargo clippy --workspace --all-targets --locked -- -D clippy::correctness -D clippy::suspicious` 通过，仍有包括本轮代码在内的风格建议。`cargo build -p snug-app --release --locked` 通过，无 rustc 警告。
@@ -78,4 +87,4 @@
 
 包内包含 EXE、中文测试说明、LICENSE、CHANGELOG 和 SHA-256 清单。已检查 ZIP 条目，并逐文件比较解压流和原文件哈希。ZIP 校验文件另存为同名 `.zip.sha256`。产物和本地日志不提交到源码仓库。
 
-此包未启用 `bundled-driver`，**不含驱动**，只供已安装兼容 Snug 归属协议驱动的环境测试。`driver/source.lock.json` 的正式 release archive/tree hash 仍为空，且缺少已登记的 `driver/driver-package.json`；正式发布脚本正确拒绝打包，没有绕过该门禁或创建正式 Release。真实手机端、RustDesk/CrossDesk 双端输入和多屏硬件仍待验收，Issue #2 的 Windows 拓扑根因也未由本轮测试证实根治。
+此历史测试包未启用 `bundled-driver`，**不含驱动**，只供已安装兼容 Snug 归属协议驱动的环境测试。生成该包时，驱动发布归档和源码哈希尚未登记，因此未作为正式 Release 发布。v2026.12.8 的正式单文件使用另行核验的 0.4.0.13 自签驱动归档。真实手机端、RustDesk/CrossDesk 双端输入和多屏硬件仍待验收，Issue #2 的 Windows 拓扑根因也未由本轮测试证实根治。

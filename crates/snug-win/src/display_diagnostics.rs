@@ -275,7 +275,7 @@ pub fn capture_display_diagnostics(
             .is_some_and(|sample| !matches!(sample.snapshot, Some(Ok(_))));
     let report = serde_json::json!({
         "schema": "snug-display-diagnostics-v1",
-        "snug_version": env!("CARGO_PKG_VERSION"),
+        "snug_version": snug_core::version::APP_VERSION,
         "trigger": trigger,
         "partial": partial,
         "stopped_early": stopped_early,

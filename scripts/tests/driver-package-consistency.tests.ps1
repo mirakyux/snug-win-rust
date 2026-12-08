@@ -1,6 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
-param()
+param(
+    [string]$SignedArchive,
+    [string]$SignerThumbprint
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -54,6 +57,25 @@ function New-TestArchive($InputEntries) {
 }
 
 try {
+    Test-Case 'kernel signature policy remains the default' {
+        $policy = Get-DriverPackageSignaturePolicy -Lock @{}
+        if ($policy.Name -cne 'kernel' -or $policy.SignerThumbprint) { throw '默认策略必须是 kernel' }
+        $policy = Get-DriverPackageSignaturePolicy -Lock @{ releaseSignaturePolicy = 'kernel' }
+        if ($policy.Name -cne 'kernel') { throw '显式 kernel 策略未保留' }
+    }
+
+    Test-Case 'self-signed release requires a pinned signer and rejects unknown policy' {
+        Assert-Throws 'releaseSignerThumbprint' {
+            Get-DriverPackageSignaturePolicy -Lock @{ releaseSignaturePolicy = 'self-signed' }
+        }
+        Assert-Throws 'releaseSignerThumbprint' {
+            Get-DriverPackageSignaturePolicy -Lock @{ releaseSignaturePolicy = 'self-signed'; releaseSignerThumbprint = 'invalid' }
+        }
+        Assert-Throws '未知驱动发布签名策略' {
+            Get-DriverPackageSignaturePolicy -Lock @{ releaseSignaturePolicy = 'disabled' }
+        }
+    }
+
     Test-Case 'source and owned protocol are consistent before release signing' {
         $issues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repo -CheckProtocolSource -SourceOnly)
         if ($issues.Count -ne 0) { throw ($issues -join '；') }
@@ -111,6 +133,10 @@ try {
         Assert-Throws 'Windows 驱动签名校验失败' {
             Assert-DriverCatalog -CatalogPath $fakeCatalog -InfPath $fakeCatalog -DllPath $fakeCatalog
         }
+        Assert-Throws '自签驱动签名无效' {
+            Assert-DriverCatalog -CatalogPath $fakeCatalog -InfPath $fakeCatalog -DllPath $fakeCatalog `
+                -SignaturePolicy self-signed -SignerThumbprint ('A' * 40)
+        }
     }
 
     Test-Case 'stale staged manifest cannot approve a different driver DLL' {
@@ -127,6 +153,69 @@ try {
         $manifest.files['VirtualDisplayDriver.dll'] = 'B' * 64
         Assert-Throws 'VirtualDisplayDriver.dll SHA-256' {
             Assert-DriverPackageManifest -Manifest $manifest -Expected $expected
+        }
+    }
+
+    Test-Case 'staged manifest must preserve the verified self-signed policy' {
+        $expected = [ordered]@{
+            driverVersion = $lock.driverVersion
+            driverDate = $lock.driverDate
+            archiveSha256 = $lock.releaseArchiveSha256
+            files = [ordered]@{ 'VirtualDisplayDriver.dll' = ('A' * 64) }
+            sourceTreeSha256 = $lock.sourceTreeSha256
+            protocolCapabilities = $lock.requiredProtocolCapabilities
+            signaturePolicy = 'self-signed'
+            signerThumbprint = 'A' * 40
+        }
+        $manifest = $expected | ConvertTo-Json -Depth 4 | ConvertFrom-Json -AsHashtable
+        Assert-DriverPackageManifest -Manifest $manifest -Expected $expected
+        $manifest.signaturePolicy = 'kernel'
+        Assert-Throws 'signaturePolicy' { Assert-DriverPackageManifest -Manifest $manifest -Expected $expected }
+        $manifest.signaturePolicy = 'self-signed'
+        $manifest.signerThumbprint = 'B' * 40
+        Assert-Throws 'signerThumbprint' { Assert-DriverPackageManifest -Manifest $manifest -Expected $expected }
+    }
+
+    if ($SignedArchive) {
+        $signedLock = Read-DriverSourceLock -RepositoryRoot $repo
+        $signedLock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $SignedArchive -Algorithm SHA256).Hash
+        $signedLock.releaseSourceTreeSha256 = $signedLock.sourceTreeSha256
+        $signedLock.Remove('releaseSignaturePolicy')
+        $signedLock.Remove('releaseSignerThumbprint')
+        Test-Case 'the real self-signed package cannot silently fall back from kernel policy' {
+            Assert-Throws 'Windows 驱动签名校验失败' { Read-VerifiedDriverPackage -Lock $signedLock -ArchivePath $SignedArchive }
+        }
+        $signedLock.releaseSignaturePolicy = 'self-signed'
+        $signedLock.releaseSignerThumbprint = $SignerThumbprint
+        Test-Case 'the real self-signed package verifies its pinned signer and catalog members' {
+            $verified = Read-VerifiedDriverPackage -Lock $signedLock -ArchivePath $SignedArchive
+            if ($verified.signaturePolicy -cne 'self-signed' -or $verified.signerThumbprint -ine $SignerThumbprint) {
+                throw '已校验清单缺少签名策略证据'
+            }
+            Assert-DriverPackageManifest -Manifest $verified -Expected $verified
+        }
+        Test-Case 'a different pinned signer rejects the same signed package' {
+            $signedLock.releaseSignerThumbprint = '0' * 40
+            Assert-Throws '签名者与登记指纹不一致' { Read-VerifiedDriverPackage -Lock $signedLock -ArchivePath $SignedArchive }
+            $signedLock.releaseSignerThumbprint = $SignerThumbprint
+        }
+        $memberRoot = Join-Path $root 'members'
+        [IO.Directory]::CreateDirectory($memberRoot) | Out-Null
+        try {
+            [IO.Compression.ZipFile]::ExtractToDirectory($SignedArchive, $memberRoot)
+            $cat = Join-Path $memberRoot 'VirtualDisplayDriver.cat'
+            $dll = Join-Path $memberRoot 'VirtualDisplayDriver.dll'
+            $inf = Join-Path $memberRoot 'VirtualDisplayDriver.inf'
+            Test-Case 'a changed INF fails catalog membership under explicit self-signed policy' {
+                [IO.File]::AppendAllText($inf, "`r`n; changed after signing`r`n")
+                Assert-Throws 'Windows 驱动签名校验失败' {
+                    Assert-DriverCatalog -CatalogPath $cat -InfPath $inf -DllPath $dll `
+                        -SignaturePolicy self-signed -SignerThumbprint $SignerThumbprint
+                }
+            }
+        } finally {
+            foreach ($file in Get-ChildItem -LiteralPath $memberRoot -File) { [IO.File]::Delete($file.FullName) }
+            [IO.Directory]::Delete($memberRoot)
         }
     }
 } finally {

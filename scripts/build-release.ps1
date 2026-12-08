@@ -88,6 +88,7 @@ function Assert-RustSha256 {
 }
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'application-version.ps1')
 $consistencyScript = Join-Path $PSScriptRoot 'driver-package-consistency.ps1'
 . $consistencyScript
 $driverPackageIssues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repoRoot -CheckProtocolSource)
@@ -112,12 +113,7 @@ $rawVersion = (Get-Item -LiteralPath $exePath).VersionInfo.FileVersion
 if ([string]::IsNullOrWhiteSpace($rawVersion)) {
     throw "exe 没有版本资源（FileVersion 为空），拒绝打包"
 }
-$version = $rawVersion.Trim()
-# 资源里写成 1.2.0；若将来改成四段且最后一段是 0，按三段发布。
-if ($version -match '^(\d+\.\d+\.\d+)\.0$') { $version = $Matches[1] }
-if ($version -notmatch '^\d+\.\d+\.\d+$') {
-    throw "exe 的 FileVersion '$rawVersion' 不是 major.minor.patch，拒绝用它拼资产名"
-}
+$version = ConvertTo-SnugPublicVersion -Version $rawVersion
 
 $assetName = "Snug-v$version-win-x64-selfcontained.zip"
 $distExePath = Join-Path $outPath 'snug.exe'

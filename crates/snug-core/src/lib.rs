@@ -23,6 +23,7 @@ pub mod scrolling;
 pub mod store;
 pub mod touch;
 pub mod update;
+pub mod version;
 pub mod windows;
 pub mod zoom;
 

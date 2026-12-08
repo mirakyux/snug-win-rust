@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要发布的 tag（留空则用根 Cargo.toml 的版本，如 v1.0.0）'
+        description: '要发布的 tag（留空自动生成，如 v2026.12.8 或 v2026.12.8+1）'
         required: false
 
 permissions:
@@ -40,19 +40,10 @@ jobs:
         env:
           RELEASE_TAG_INPUT: ${{ inputs.tag }}
         run: |
-          # 版本号只有一个来源：根 Cargo.toml 的 [workspace.package] version。
-          $toml = Get-Content 'Cargo.toml' -Raw
-          $m = [regex]::Match($toml, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
-          if (-not $m.Success) { throw "根 Cargo.toml 里找不到 [workspace.package] version" }
-          $version = $m.Groups[1].Value
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号格式不对：$version" }
-
-          $tag = ([string]$env:RELEASE_TAG_INPUT).Trim()
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v$version" }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw "tag 必须形如 v1.2.3，收到：$tag" }
-          if ($tag -ne "v$version") {
-            throw "tag '$tag' 与 Cargo.toml 的版本 '$version' 不一致。资产名按 exe 版本生成，发出去会对不上。"
-          }
+          . ./scripts/application-version.ps1
+          $metadata = Get-SnugReleaseMetadata -CargoToml 'Cargo.toml' -Tag $env:RELEASE_TAG_INPUT
+          $version = $metadata.Version
+          $tag = $metadata.Tag
 
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag"         >> $env:GITHUB_OUTPUT
@@ -78,6 +69,9 @@ jobs:
       - name: Verify and prepare the Snug driver package
         shell: pwsh
         run: pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
+
+      - name: Test application version rules
+        run: pwsh -File scripts/tests/application-version.tests.ps1
 
       - name: Test
         # 全仓单测是发版门禁的一部分：真机行为另照 docs/acceptance.md 手验。

@@ -5,6 +5,26 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# 保持安装脚本可独立运行，不要求下载仓库里的其他脚本。
+function Test-SnugReleaseTag {
+    param([string]$Tag)
+    if ($Tag -cnotmatch '\Av(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[1-9][0-9]*)?\z') { return $false }
+    $parts = $Tag.Substring(1) -split '[.+]'
+    $numbers = [uint16[]]::new($parts.Count)
+    for ($index = 0; $index -lt $parts.Count; $index++) {
+        $number = [uint16]0
+        if (-not [uint16]::TryParse($parts[$index], [ref]$number)) { return $false }
+        $numbers[$index] = $number
+    }
+    if ($numbers[0] -ge 1000) {
+        if ($parts[0].Length -ne 4) { return $false }
+        try { $null = [datetime]::new($numbers[0], $numbers[1], $numbers[2]) }
+        catch { return $false }
+    } elseif ($parts.Count -ne 3) { return $false }
+    return $true
+}
+
 $repo = 'mirakyux/snug-win-rust'
 $destination = Join-Path ([IO.Path]::GetFullPath($InstallDir)) 'snug.exe'
 if (-not $PSCmdlet.ShouldProcess($destination, 'Install the latest Snug GitHub release')) { return }
@@ -12,12 +32,13 @@ if (-not $PSCmdlet.ShouldProcess($destination, 'Install the latest Snug GitHub r
 $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/latest" -TimeoutSec 30
 $exe = @($release.assets | Where-Object name -CEQ 'snug.exe')
 $checksums = @($release.assets | Where-Object name -CEQ 'checksums.txt')
-if ($release.tag_name -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $exe.Count -ne 1 -or $checksums.Count -ne 1) {
+if (-not (Test-SnugReleaseTag $release.tag_name) -or $exe.Count -ne 1 -or $checksums.Count -ne 1) {
     throw 'The latest release does not contain the expected Snug assets.'
 }
 $prefix = "https://github.com/$repo/releases/download/$($release.tag_name)/"
-if ($exe[0].browser_download_url -cne ($prefix + 'snug.exe') -or
-    $checksums[0].browser_download_url -cne ($prefix + 'checksums.txt')) {
+$encodedPrefix = "https://github.com/$repo/releases/download/$([Uri]::EscapeDataString($release.tag_name))/"
+if ($exe[0].browser_download_url -cnotin @(($prefix + 'snug.exe'), ($encodedPrefix + 'snug.exe')) -or
+    $checksums[0].browser_download_url -cnotin @(($prefix + 'checksums.txt'), ($encodedPrefix + 'checksums.txt'))) {
     throw 'Unexpected GitHub asset URL.'
 }
 

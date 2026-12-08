@@ -21,7 +21,7 @@
 //! 与 C# 的差别：
 //! - 解压用系统自带 `tar.exe`（Win10 1803+ 起是 bsdtar，认 zip），省掉一个 zip crate；
 //! - SHA-256 自己实现（见 [`sha256`]），不引入加密库，保证单 exe 零依赖；
-//! - 当前版本编译期取 `CARGO_PKG_VERSION`；
+//! - 当前版本使用根 Cargo 中的 `年.月.日[+修订]`；
 //! - 自动更新只在普通权限进程内执行；目录不可写或进程已提升时要求手动更新，不提升更新器。
 //!
 //! 手动验证（真机）：
@@ -51,13 +51,8 @@ pub const CHECKSUMS_ASSET: &str = "checksums.txt";
 pub const TARGET_EXE: &str = "snug.exe";
 /// 发行资产名前缀。C# 是 `SnugWin-v…`，我们是 `Snug-v…`。
 pub const ASSET_PREFIX: &str = "Snug-v";
-/// **应用版本**，编译期取 crate 版本。
-///
-/// 对应 C# `Directory.Build.props` 的 `<Version>1.2.0</Version>`：自动更新拿它跟
-/// GitHub 的 tag 比。Rust 这边版本号只出现在根 `Cargo.toml` 的
-/// `[workspace.package] version` 一处——crate 版本、exe 资源版本（build.rs 读
-/// `CARGO_PKG_VERSION`）、跟 tag 比的版本都从这里来，所以用 `env!` 而不是再写一个常量。
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 与 EXE 资源和界面共用的日期版本，唯一来源为根 Cargo.toml。
+pub use snug_core::version::APP_VERSION;
 /// 下载时带的 User-Agent（C# `SnugWin-Updater/1.1`）。
 pub const USER_AGENT: &str = "SnugWin-Updater/1.1";
 /// staging 目录名前缀。
@@ -447,7 +442,8 @@ pub fn tag_from_release_url(url: &str) -> Option<String> {
     let path = url.split(['?', '#']).next()?;
     let index = path.to_ascii_lowercase().find(MARKER)?;
     let tag = path[index + MARKER.len()..].trim_matches('/').trim();
-    if tag.is_empty() { None } else { Some(tag.to_string()) }
+    // GitHub 的重定向地址可能把日期修订号中的 + 编码为 %2B。
+    if tag.is_empty() { None } else { Some(tag.replace("%2B", "+").replace("%2b", "+")) }
 }
 
 /// 兜底时拼出来的发布信息（不联网，方便单测）。
@@ -839,7 +835,7 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
         // our release package rather than accepting an arbitrary tag-derived path.
         let asset = &check.package_asset_name;
         if asset != &release_asset_name(&check.latest_version, ReleasePackageKind::SelfContained)
-            || !asset.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-'))
+            || !asset.bytes().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-' | b'+'))
         {
             return Err(UpdateError::MissingPackage { asset: asset.clone() });
         }
@@ -1075,6 +1071,18 @@ mod tests {
             "Snug-v1.2.0-win-x64-frameworkdependent.zip"
         );
         assert_eq!(TARGET_EXE, "snug.exe", "覆盖/重启的目标就是我们的产物名");
+    }
+
+    #[test]
+    fn date_release_assets_omit_zero_and_keep_nonzero_revisions() {
+        for (tag, expected) in [
+            ("v2026.12.8", "Snug-v2026.12.8-win-x64-selfcontained.zip"),
+            ("v2026.12.8.0", "Snug-v2026.12.8-win-x64-selfcontained.zip"),
+            ("v2026.12.8+1", "Snug-v2026.12.8+1-win-x64-selfcontained.zip"),
+            ("2026.12.8+10", "Snug-v2026.12.8+10-win-x64-selfcontained.zip"),
+        ] {
+            assert_eq!(release_asset_name(tag, ReleasePackageKind::SelfContained), expected);
+        }
     }
 
     #[test]
@@ -1591,18 +1599,53 @@ mod tests {
     }
 
     #[test]
+    fn date_release_notes_include_same_day_revisions_in_numeric_order() {
+        let repo = test_repo();
+        let url = format!("https://api.github.com/repos/{}/releases?per_page=50&page=1", repo.slug());
+        let entries = serde_json::json!([
+            {"tag_name": "v2026.12.8+9", "body": "ninth"},
+            {"tag_name": "v2026.12.8+2", "body": "second"},
+            {"tag_name": "v2026.12.8", "body": "first"},
+            {"tag_name": "v1.5.0", "body": "legacy"}
+        ]);
+        let http = FakeHttp::new()
+            .with(&repo.api_url(), HttpResponse::new(200, release_json("v2026.12.8+10"), repo.api_url()))
+            .with(&url, HttpResponse::new(200, entries.to_string(), &url));
+        let check = service(http, true).check_for_update().unwrap();
+        assert!(check.has_update);
+        assert_eq!(check.latest_version, "2026.12.8+10");
+        assert_eq!(check.release_notes,
+            "v2026.12.8+10\nnotes\n\nv2026.12.8+9\nninth\n\nv2026.12.8+2\nsecond\n\nv2026.12.8\nfirst\n\nv1.5.0\nlegacy");
+        assert_eq!(check.package_download_url.as_deref(), Some("https://example.invalid/self.zip"));
+    }
+
+    #[test]
     fn check_falls_back_to_redirect_when_api_fails() {
         // API 没准备 → 网络错误 → 走网页兜底。
         let repo = test_repo();
-        let http = FakeHttp::new().with(
-            &repo.web_url(),
-            HttpResponse::new(200, "", "https://github.com/acme/snug/releases/tag/v1.4.0"),
-        );
-        let check = service(http, true).check_for_update().expect("兜底成功");
-        assert!(check.has_update);
-        assert_eq!(check.latest_version, "1.4.0");
-        assert_eq!(check.release_notes, "", "兜底没有发布说明");
-        assert!(check.package_download_url.is_some());
+        for (tag, version) in [
+            ("v1.4.0", "1.4.0"),
+            ("v2026.12.8+1", "2026.12.8+1"),
+            ("v2026.12.8%2B1", "2026.12.8+1"),
+            ("v2026.12.8%2b1", "2026.12.8+1"),
+        ] {
+            let redirect = format!("https://github.com/acme/snug/releases/tag/{tag}?download=1#notes");
+            let http = FakeHttp::new().with(
+                &repo.web_url(),
+                HttpResponse::new(200, "", &redirect),
+            );
+            let check = service(http, true).check_for_update().expect("兜底成功");
+            let asset = format!("Snug-v{version}-win-x64-selfcontained.zip");
+            assert!(check.has_update);
+            assert_eq!(check.latest_version, version);
+            assert_eq!(check.release_notes, "", "兜底没有发布说明");
+            assert_eq!(check.release_url, redirect);
+            assert_eq!(check.package_asset_name, asset);
+            assert_eq!(check.package_download_url,
+                Some(format!("https://github.com/acme/snug/releases/download/v{version}/{asset}")));
+            assert_eq!(check.checksums_download_url,
+                Some(format!("https://github.com/acme/snug/releases/download/v{version}/checksums.txt")));
+        }
     }
 
     #[test]
@@ -1691,31 +1734,29 @@ mod tests {
 
     #[test]
     fn prepare_downloads_verifies_and_extracts() {
-        let mut http = FakeHttp::new();
-        http.download_bytes = b"payload".to_vec();
-        let hash = sha256_hex(b"payload");
-        let http = http.with(
-            "https://example.invalid/checksums.txt",
-            HttpResponse::new(
-                200,
-                format!("{hash}  {}\n", "Snug-v1.3.0-win-x64-selfcontained.zip"),
-                "https://example.invalid/checksums.txt",
-            ),
-        );
+        for version in ["1.3.0", "2026.12.8", "2026.12.8+1"] {
+            let checksums = "https://example.invalid/checksums.txt";
+            let mut check = check_with(Some(checksums));
+            check.latest_version = version.to_string();
+            check.package_asset_name = release_asset_name(version, ReleasePackageKind::SelfContained);
+            let mut http = FakeHttp::new();
+            http.download_bytes = b"payload".to_vec();
+            let hashes = format!("{}  {}\n{}  {TARGET_EXE}\n",
+                sha256_hex(b"payload"), check.package_asset_name, sha256_hex(b"exe"));
+            let http = http.with(checksums, HttpResponse::new(200, hashes, checksums));
 
-        let service = service(http, true);
-        let mut progress = Vec::new();
-        let prepared = service
-            .download_and_prepare(&check_with(Some("https://example.invalid/checksums.txt")), &mut |value| {
-                progress.push(value)
-            })
-            .expect("准备成功");
+            let service = service(http, true);
+            let mut progress = Vec::new();
+            let prepared = service
+                .download_and_prepare(&check, &mut |value| progress.push(value))
+                .expect("准备成功");
 
-        assert_eq!(prepared.version, "1.3.0");
-        assert!(prepared.staging_root.exists());
-        assert!(prepared.staging_root.join("payload").join(TARGET_EXE).exists());
-        assert_eq!(progress, vec![1.0]);
-        let _ = std::fs::remove_dir_all(&prepared.staging_root);
+            assert_eq!(prepared.version, version);
+            assert!(prepared.staging_root.join(&check.package_asset_name).is_file());
+            assert_eq!(std::fs::read(prepared.staging_root.join("payload").join(TARGET_EXE)).unwrap(), b"exe");
+            assert_eq!(progress, vec![1.0]);
+            std::fs::remove_dir_all(&prepared.staging_root).unwrap();
+        }
     }
 
     #[test]
@@ -1846,20 +1887,14 @@ mod tests {
     #[test]
     fn current_version_comes_from_the_cargo_package_version() {
         let service = service_current(FakeHttp::new());
-        assert_eq!(service.current_version(), env!("CARGO_PKG_VERSION"));
+        let expected = snug_core::version::DateVersion::from_cargo(env!("CARGO_PKG_VERSION")).unwrap();
+        assert_eq!(service.current_version(), expected.to_string());
 
         // 生产构造与 crate 版本同源（根 Cargo.toml 的 [workspace.package] version）。
         let production = AppUpdateService::new(FakeHttp::new());
         assert_eq!(production.current_version(), APP_VERSION);
-        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"), "版本只能有一个来源");
-
-        // 必须是 major.minor.patch 三段数字：exe 资源版本和 GitHub tag 都按这个格式生成。
-        let parts: Vec<&str> = APP_VERSION.split('.').collect();
-        assert_eq!(parts.len(), 3, "版本号必须是三段：{APP_VERSION}");
-        assert!(
-            parts.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
-            "版本号每段都得是数字：{APP_VERSION}"
-        );
+        assert_eq!(APP_VERSION, expected.to_string(), "版本只能有一个来源");
+        assert_eq!(snug_core::version::DateVersion::parse(APP_VERSION), Some(expected));
     }
 
     #[test]

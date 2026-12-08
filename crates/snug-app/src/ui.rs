@@ -1491,7 +1491,7 @@ impl PhoneHomeApp {
                 .and_then(|id| self.display_layout.phone_scale_percent(id)),
             can_reenter: self.controller.can_reenter(),
             status_summary: self.screen_status_summary(state.screen_phase),
-            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            current_version: snug_core::version::APP_VERSION.to_string(),
             self_contained: true,
         };
         self.settings.set_status(status);

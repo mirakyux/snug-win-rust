@@ -50,8 +50,8 @@ pub struct UpdateReleaseInfo {
 
 /// 规范化版本号（对应 C# `AppVersionHelper.Normalize`）。
 ///
-/// 去空白、去前导 `v`/`V`、截掉 `+` 之后的构建元数据、截掉 `-` 之后的预发布标记；
-/// 结果为空时返回 `"0.0.0"`。
+/// 去空白、前导 `v`/`V` 和预发布标记。日期版本保留数字 `+修订`，省略为 0 的修订；
+/// 旧版及非数字构建元数据继续忽略。空值返回 `"0.0.0"`。
 pub fn normalize(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -61,11 +61,20 @@ pub fn normalize(raw: &str) -> String {
     if let Some(rest) = text.strip_prefix(['v', 'V']) {
         text = rest;
     }
-    if let Some(index) = text.find('+') {
-        text = &text[..index];
-    }
+    let (base, metadata) = text.split_once('+').map_or((text, None), |(base, metadata)| (base, Some(metadata)));
+    text = base;
     if let Some(index) = text.find('-') {
         text = &text[..index];
+    }
+    if text.split('.').next().is_some_and(|year| year.len() >= 4) {
+        let revision = metadata.filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()));
+        let candidate = if text.split('.').count() == 3 && let Some(revision) = revision {
+            format!("{text}+{revision}")
+        } else {
+            text.to_string()
+        };
+        return crate::version::DateVersion::parse(&candidate)
+            .map_or(candidate, |version| version.to_string());
     }
     if text.trim().is_empty() {
         "0.0.0".to_string()
@@ -74,10 +83,14 @@ pub fn normalize(raw: &str) -> String {
     }
 }
 
-/// 解析成 `(major, minor, build, revision)`；缺的段补 0，负数不存在，
-/// 对齐 C# `Version`（至少两段，最多四段）。
+/// 日期版本解析成 `(年, 月, 日, 修订)`；旧版保留 C# `Version` 的两至四段规则。
+/// 缺的段补 0，负数不存在。
 pub fn try_parse_semver(raw: &str) -> Option<(i64, i64, i64, i64)> {
     let normalized = normalize(raw);
+    if normalized.split('.').next().is_some_and(|year| year.len() >= 4) {
+        let [year, month, day, revision] = crate::version::DateVersion::parse(&normalized)?.parts();
+        return Some((year.into(), month.into(), day.into(), revision.into()));
+    }
     let parts: Vec<&str> = normalized.split('.').collect();
     if parts.len() < 2 || parts.len() > 4 {
         return None;
@@ -421,6 +434,31 @@ mod tests {
 
         // 当前版本读不出来时，能读出来的候选算"更新"。
         assert!(is_newer("1.0.0", "not-a-version"));
+    }
+
+    #[test]
+    fn date_versions_order_revisions_dates_and_legacy_releases() {
+        for (candidate, current, newer) in [
+            ("v2026.12.8", "1.5.0", true),
+            ("v1.5.1", "2026.12.8", false),
+            ("2026.12.8.0", "2026.12.8", false),
+            ("2026.12.8+1", "2026.12.8", true),
+            ("2026.12.8+2", "2026.12.8+1", true),
+            ("2026.12.8+10", "2026.12.8+9", true),
+            ("2026.12.9", "2026.12.8+65535", true),
+            ("2027.1.1", "2026.12.31+9", true),
+            ("2026.12.1", "2026.11.30+9", true),
+            ("2026.2.29", "2026.2.28", false),
+            ("2026.12.8+65536", "2026.12.8", false),
+            ("10000.1.1", "2026.12.8", false),
+        ] {
+            assert_eq!(is_newer(candidate, current), newer, "{candidate} / {current}");
+        }
+        assert_eq!(normalize("v2026.12.8+0"), "2026.12.8");
+        assert_eq!(normalize("v2026.12.8+2"), "2026.12.8+2");
+        assert_eq!(normalize("v2026.12.8.2"), "2026.12.8+2");
+        assert_eq!(normalize("v2026.12.8+build.2"), "2026.12.8");
+        assert_eq!(normalize("1.5.0+2"), "1.5.0");
     }
 
     /// 转写自 C# `UpdateAndStartupTests.AppVersionHelper_FormatsAssetName`。

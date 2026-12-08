@@ -9,7 +9,7 @@
 
       0. PE 子系统为 Windows GUI，启动不分配控制台；
       1. 版本：exe 资源里的 FileVersion/ProductVersion 与根 Cargo.toml 的
-         [workspace.package] version 一致，且是三段数字（更新器按它跟 tag 比）；
+         [workspace.package] version 的对外日期版本一致（小版本为 0 时省略）；
       2. 体积：应用 8 MiB + 内嵌驱动 4 MiB，总预算 12 MiB；
       3. 清单：requestedExecutionLevel = asInvoker（GUI/更新普通权限，驱动任务单独 UAC）；
          顺带核对 PerMonitorV2 / longPathAware / activeCodePage=UTF-8；
@@ -43,6 +43,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'application-version.ps1')
 . (Join-Path $PSScriptRoot 'driver-package-consistency.ps1')
 if (-not $Exe) { $Exe = Join-Path $repoRoot 'target\release\snug.exe' }
 if (-not $DistDir) { $DistDir = Join-Path $repoRoot 'dist' }
@@ -141,15 +142,12 @@ if ($peOffset -lt 64 -or $peOffset -gt ($exeBytes.Length - 94) -or
 
 Head '== 版本 =='
 $cargoToml = Join-Path $repoRoot 'Cargo.toml'
-$tomlText = Get-Content -LiteralPath $cargoToml -Raw
 $workspaceVersion = $null
-if ($tomlText -match '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
-    $workspaceVersion = $Matches[1]
-}
-if (-not $workspaceVersion) {
-    Fail "Cargo.toml 里没找到 [workspace.package] version"
-} else {
-    Write-Host ("  Cargo.toml : {0}" -f $workspaceVersion)
+try {
+    $workspaceVersion = Read-SnugWorkspaceVersion -CargoToml $cargoToml
+    Write-Host ("  应用版本  : {0}（来自 Cargo.toml）" -f $workspaceVersion)
+} catch {
+    Fail $_.Exception.Message
 }
 
 $versionInfo = $exeInfo.VersionInfo
@@ -160,15 +158,15 @@ Write-Host ("  exe 资源   : FileVersion={0}  ProductVersion={1}" -f $fileVersi
 if ([string]::IsNullOrWhiteSpace($fileVersion)) {
     Fail 'exe 没有版本资源（FileVersion 为空）——build.rs 没找到 rc.exe？'
 } else {
-    # 资源里可能是 1.0.0 或 1.0.0.0，发布名按三段。
-    $normalized = $fileVersion
-    if ($normalized -match '^(\d+\.\d+\.\d+)\.0$') { $normalized = $Matches[1] }
-    if ($normalized -notmatch '^\d+\.\d+\.\d+$') {
-        Fail "FileVersion '$fileVersion' 不是 major.minor.patch"
-    } elseif ($workspaceVersion -and $normalized -ne $workspaceVersion) {
-        Fail "exe 版本 $normalized 与 Cargo.toml 的 $workspaceVersion 不一致（产物过期，重新构建）"
-    } else {
-        Pass "版本 $normalized 与 Cargo.toml 一致"
+    try {
+        $normalized = ConvertTo-SnugPublicVersion -Version $fileVersion
+        if ($workspaceVersion -and $normalized -ne $workspaceVersion) {
+            Fail "exe 版本 $normalized 与 Cargo.toml 的 $workspaceVersion 不一致（产物过期，重新构建）"
+        } elseif ($workspaceVersion) {
+            Pass "版本 $normalized 与 Cargo.toml 一致"
+        }
+    } catch {
+        Fail $_.Exception.Message
     }
     if ($productVersion -and $productVersion -ne $fileVersion) {
         Fail "ProductVersion '$productVersion' 与 FileVersion '$fileVersion' 不一致"

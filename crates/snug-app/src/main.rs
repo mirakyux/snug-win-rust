@@ -117,7 +117,7 @@ fn main() -> eframe::Result<()> {
     snug_win::set_warn_sink(|message| crate::warn!("{message}"));
     // 信息通道同理：平台层的成功路径（如"已按归属记录清理残留手机屏"）也要进日志。
     snug_win::set_info_sink(|message| crate::info!("{message}"));
-    crate::info!("SnugWin (Rust) 启动 v{}", env!("CARGO_PKG_VERSION"));
+    crate::info!("SnugWin (Rust) 启动 v{}", snug_core::version::APP_VERSION);
     crate::info!("进程权限：{}", if elevated { "管理员" } else { "普通用户" });
 
     let _instance_guard = match acquire_single_instance(&paths, update_mode) {

@@ -249,7 +249,7 @@ impl Default for StatusInfo {
             phone_scale_percent: None,
             can_reenter: false,
             status_summary: "待机中".to_string(),
-            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            current_version: snug_core::version::APP_VERSION.to_string(),
             self_contained: true,
         }
     }

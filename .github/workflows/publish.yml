@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '已完成 Windows 真机验收的草稿 tag，例如 v1.0.0'
+        description: '已完成 Windows 真机验收的草稿 tag，例如 v2026.12.8 或 v2026.12.8+1'
         required: true
       exe_sha256:
         description: '实际验收的 snug.exe SHA-256；必须与草稿附件完全一致'
@@ -31,7 +31,23 @@ jobs:
           ACCEPTED_SHA256: ${{ inputs.exe_sha256 }}
         run: |
           set -euo pipefail
-          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid tag' >&2; exit 1; }
+          python3 - "$RELEASE_TAG" <<'TAG'
+          import datetime
+          import re
+          import sys
+          tag = sys.argv[1]
+          if not re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[1-9][0-9]*)?", tag):
+              raise SystemExit("Invalid tag; use vYEAR.MONTH.DAY[+REVISION], omitting revision zero")
+          parts = [int(part) for part in re.split(r"[.+]", tag[1:])]
+          if any(part > 65535 for part in parts):
+              raise SystemExit("Version exceeds Windows resource limits")
+          if parts[0] >= 1000:
+              if parts[0] > 9999:
+                  raise SystemExit("Version year must have four digits")
+              datetime.date(*parts[:3])
+          elif len(parts) != 3:
+              raise SystemExit("Legacy release tags use three numeric fields")
+          TAG
           [[ "$ACCEPTED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo 'Invalid SHA-256' >&2; exit 1; }
           gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | grep -Fxq true
           zip="Snug-${RELEASE_TAG}-win-x64-selfcontained.zip"
