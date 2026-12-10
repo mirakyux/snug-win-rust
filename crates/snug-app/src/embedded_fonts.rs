@@ -7,7 +7,32 @@ use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
-use eframe::egui::{FontData, FontDefinitions, FontFamily, FontTweak};
+use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontTweak};
+
+/// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
+pub(crate) fn install(ctx: &egui::Context) -> std::io::Result<()> {
+    ctx.on_end_pass("snug-viewport-font-atlas", std::sync::Arc::new(sync_viewport_font_atlas));
+    let candidates = [
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\msyhl.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        r"C:\Windows\Fonts\Deng.ttf",
+    ];
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let fonts = definitions(Some(bytes))?;
+        ctx.set_fonts(fonts);
+        crate::info!("已加载中文字体：{path}");
+        return Ok(());
+    }
+    crate::warn!("没有找到可用的中文字体，界面中文可能显示为方块");
+    // Keep bundled Latin and symbol fallback available without OS fonts.
+    ctx.set_fonts(definitions(None)?);
+    Ok(())
+}
 
 /// egui 0.32 shares texture zero across DPI-specific atlases. It submits a glyph
 /// patch before the full viewport atlas, even when the last viewport shrank texture zero.

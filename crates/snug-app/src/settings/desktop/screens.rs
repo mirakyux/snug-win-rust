@@ -35,9 +35,7 @@ impl SettingsWindow {
                 ui.horizontal_wrapped(|ui| {
                     let selected = self.screen_detail.as_deref() == Some(&screen.id);
                     if ui.selectable_label(selected, &screen.name).clicked() && !selected {
-                        self.screen_detail = Some(screen.id.clone());
-                        self.screen_name_draft.clone_from(&screen.name);
-                        self.confirm_delete = false;
+                        self.select_screen_detail(screen);
                     }
                     let status = if screen.enabled {
                         "已启用"
@@ -45,7 +43,8 @@ impl SettingsWindow {
                         "已关闭"
                     };
                     ui.weak(format!(
-                        "{} · {} · {status}",
+                        "{} · {} · {} · {status}",
+                        screen.effective_display_name(),
                         screen.device.kind.display_name(),
                         screen_spec_text(screen)
                     ));
@@ -155,6 +154,7 @@ impl SettingsWindow {
                     changed = true;
                 }
             });
+            changed |= self.edit_display_name(ui, cfg, &mut screen, true);
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
             changed |= super::super::screen_behavior_controls(ui, &mut screen);
             changed |= self.edit_model(ui, &mut screen);
@@ -259,6 +259,7 @@ impl SettingsWindow {
                     .hint_text("可选"),
             );
         });
+        let display_name = self.new_display_name_field(ui, cfg, true);
         self.new_model_controls(ui);
         desktop_resolution(ui, &mut self.new_screen_resolution);
         let resolution = self.new_screen_resolution.resolution();
@@ -266,13 +267,14 @@ impl SettingsWindow {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    count < ScreenConfig::LIMIT && resolution.is_some(),
+                    count < ScreenConfig::LIMIT && resolution.is_some() && display_name.is_ok(),
                     egui::Button::new("确认添加"),
                 )
                 .clicked()
                 && let Some(resolution) = resolution
+                && let Ok(display_name) = display_name
             {
-                self.add_screen_from_draft(cfg, resolution);
+                self.add_screen_from_draft(cfg, resolution, display_name);
             }
             if ui.button("取消").clicked() {
                 self.adding_screen = false;

@@ -36,13 +36,13 @@ fn controlled_overlay(w: &WindowProbe) -> bool {
 }
 
 pub fn host_present() -> bool {
-    crate::uu::process_infos()
+    crate::process::snapshot()
         .into_iter()
         .any(|(_, name)| host_image(&name))
 }
 
 pub fn sample() -> CrossDeskActivity {
-    let processes = crate::uu::process_infos();
+    let processes = crate::process::snapshot();
     if processes.is_empty() {
         return CrossDeskActivity::Unknown;
     }

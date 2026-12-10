@@ -1220,6 +1220,26 @@ pub fn own_window_rect(handle: u64) -> Option<Rect> {
     WinDesktop::window_rect(own_hwnd(handle)?)
 }
 
+/// Check the cached handle before using it, including its current title so a recycled handle
+/// cannot place a different Snug viewport.
+pub fn own_window_has_title(handle: u64, title: &str) -> bool {
+    let Some(window) = own_hwnd(handle) else {
+        return false;
+    };
+    let expected_length = title.encode_utf16().count();
+    let mut buffer = [0u16; 256];
+    if expected_length >= buffer.len() {
+        return false;
+    }
+    let length = unsafe { GetWindowTextW(window, &mut buffer) };
+    length >= 0
+        && length as usize == expected_length
+        && buffer[..expected_length]
+            .iter()
+            .copied()
+            .eq(title.encode_utf16())
+}
+
 /// 在调用线程 DPI 坐标系里移动和调整本进程窗口，保持窗口状态与层级。
 pub fn position_own_window(handle: u64, bounds: Rect) -> bool {
     let Some(window) = own_hwnd(handle) else {
@@ -1320,6 +1340,9 @@ mod tests {
             ).expect("create an exclusive hidden test window")
         });
         let handle = window.0.0 as usize as u64;
+        assert!(own_window_has_title(handle, "Snug native redraw test"));
+        assert!(!own_window_has_title(handle, "another window"));
+        assert!(!own_window_has_title(handle, &"x".repeat(256)));
         let mut message = MSG::default();
         assert!(!unsafe { IsWindowVisible(window.0) }.as_bool());
         while unsafe { PeekMessageW(&mut message, Some(window.0), WM_PAINT, WM_PAINT, PM_REMOVE) }.as_bool() {}

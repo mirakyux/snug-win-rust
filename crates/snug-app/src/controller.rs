@@ -10,19 +10,30 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use snug_core::desk::{
-    AppControl, DeskSet, DeskSetEvents, DeskSetOptions, DeskState, PhoneDisplays, PhoneScreenPhase,
+    DeskSet, DeskSetEvents, DeskSetOptions, DeskState, PhoneDisplays, PhoneScreenPhase,
 };
-use snug_core::session::{ControllerTable, EpisodeChange, SessionEpisode, UUSignals};
+use snug_core::session::{ControllerTable, UUSignals};
 use snug_core::touch::{TouchOptions, TouchRegion};
 use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
 use snug_core::{AppConfig, Paths, PhoneScreenMode, Rect};
-use snug_win::{WinPhoneDisplays, WinWindows};
-use snug_win::crossdesk::{CrossDeskActivity, CrossDeskReading, CrossDeskSensor};
+use snug_win::WinPhoneDisplays;
+use snug_win::crossdesk::CrossDeskActivity;
 
 /// `snug-win` 的 `WinApps` 已经实现了 core 的 [`AppControl`]
 /// （`apps.rs` 的 `impl<S: AppSystem> AppControl for Apps<S>`），控制器直接用真机实现。
-use snug_win::WinApps;
+mod platform;
+mod remote_session;
 mod restart;
+mod screen_policy;
+
+use platform::PlatformServices;
+pub(crate) use remote_session::ReconnectTicket;
+use remote_session::{
+    CrossDeskScreenNotice, CrossDeskSession, ReconnectControl, asklink_new_display,
+    input_session_reset, remote_episode_replaced,
+};
+pub(crate) use screen_policy::selected_screen_id;
+use screen_policy::{active_wishes, match_uu_device_screen, wants_phone_display};
 
 /// 手势钩子抛给**界面**的事件（对应 C# `TouchHookService` 的选区两个事件）。
 ///
@@ -45,11 +56,17 @@ struct TouchEventQueue {
 
 impl TouchEventQueue {
     fn push_close(&self, handle: u64) {
-        self.close.lock().unwrap_or_else(|e| e.into_inner()).push(handle);
+        self.close
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(handle);
     }
 
     fn push(&self, event: TouchEvent) {
-        self.selection.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        self.selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
     }
 
     fn take_close(&self) -> Vec<u64> {
@@ -88,161 +105,6 @@ type DeskAction = Box<dyn FnOnce(&mut DeskSet) + Send>;
 
 const UU_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const UU_SAMPLE_MAX_AGE: f64 = 5.0;
-
-fn remote_episode_replaced<const N: usize>(previous: [bool; N], current: [bool; N], ended: [bool; N]) -> bool {
-    previous.contains(&true) && current.contains(&true)
-        && !(0..N).any(|i| previous[i] && current[i] && !ended[i])
-}
-
-/// Input continuity ends immediately, independently of the display's reconnect grace.
-fn input_session_reset<const N: usize>(
-    previous: [bool; N],
-    interrupted: [bool; N],
-    ended: [bool; N],
-) -> bool {
-    ended.contains(&true) || (0..N).any(|i| interrupted[i] && !previous[i])
-}
-
-#[derive(Default)]
-struct CrossDeskSession {
-    episode: SessionEpisode,
-    last_active_at: Option<f64>,
-}
-
-/// Identifies the exact interruptions the tray offered to end.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ReconnectTicket {
-    since: [Option<f64>; 5],
-}
-
-impl ReconnectTicket {
-    fn current(episodes: [&SessionEpisode; 5]) -> Option<Self> {
-        if episodes
-            .iter()
-            .any(|e| e.is_active() && e.interrupted_since().is_none())
-        {
-            return None;
-        }
-        let since = episodes.map(SessionEpisode::interrupted_since);
-        since.iter().any(Option::is_some).then_some(Self { since })
-    }
-}
-
-#[derive(Default)]
-struct ReconnectControl {
-    offered: Option<ReconnectTicket>,
-    requested: Option<ReconnectTicket>,
-}
-
-impl ReconnectControl {
-    /// Recheck every source so a queued click cannot end a resumed connection.
-    fn reconcile(
-        &mut self,
-        uu: &mut snug_core::RemoteSession,
-        crossdesk: &mut CrossDeskSession,
-        sunlogin: &mut SessionEpisode,
-        asklink: &mut SessionEpisode,
-        rustdesk: &mut SessionEpisode,
-    ) -> bool {
-        self.offered = ReconnectTicket::current([
-            uu.episode(),
-            &crossdesk.episode,
-            sunlogin,
-            asklink,
-            rustdesk,
-        ]);
-        let Some(requested) = self.requested.take() else {
-            return false;
-        };
-        if self.offered != Some(requested) {
-            return false;
-        }
-        uu.end_if_interrupted();
-        crossdesk.episode.end_if_interrupted();
-        sunlogin.end_if_interrupted();
-        asklink.end_if_interrupted();
-        rustdesk.end_if_interrupted();
-        self.offered = None;
-        true
-    }
-}
-
-#[derive(Default)]
-struct CrossDeskScreenNotice {
-    generation: Option<(u32, String)>,
-    ready_at_start: Vec<(String, u32)>,
-    late_screens: Vec<(String, u32)>,
-    last_seen: f64,
-}
-
-impl CrossDeskScreenNotice {
-    fn observe(&mut self, enabled: bool, reading: Option<&CrossDeskReading>, ready: &[(String, u32)], now: f64) -> bool {
-        if !enabled || now - self.last_seen > UU_SAMPLE_MAX_AGE {
-            *self = Self::default();
-        }
-        if !enabled { return false; }
-        if let Some(reading) = reading {
-            let Some(host) = &reading.host else {
-                if reading.activity == CrossDeskActivity::Inactive {
-                    *self = Self::default();
-                } else {
-                    self.late_screens.clear();
-                }
-                return false;
-            };
-            if self.generation.as_ref() != Some(host) {
-                self.generation = Some(host.clone());
-                self.ready_at_start = ready.to_vec();
-            }
-            self.last_seen = now;
-            self.ready_at_start.retain(|screen| ready.contains(screen));
-            self.late_screens = ready.iter().filter(|screen| !self.ready_at_start.contains(screen)).cloned().collect();
-        } else if self.generation.is_none() {
-            return false;
-        }
-        self.late_screens.iter().any(|screen| ready.contains(screen))
-    }
-}
-
-fn asklink_new_display(at_connect: &mut Option<Vec<(String, u32)>>, activity: CrossDeskActivity, ready: &[(String, u32)]) -> bool {
-    match activity {
-        CrossDeskActivity::Active => {
-            let initial = at_connect.get_or_insert_with(|| ready.to_vec());
-            initial.retain(|screen| ready.contains(screen));
-            ready.iter().any(|screen| !initial.contains(screen))
-        }
-        CrossDeskActivity::Inactive => { *at_connect = None; false }
-        CrossDeskActivity::Unknown => false,
-    }
-}
-
-impl CrossDeskSession {
-    fn update(&mut self, enabled: bool, activity: CrossDeskActivity, now: f64) -> bool {
-        if !enabled {
-            let ended = self.episode.is_active();
-            *self = Self::default();
-            return ended;
-        }
-        let ended = self.episode.advance(now) == Some(EpisodeChange::Ended);
-        match activity {
-            CrossDeskActivity::Active => {
-                self.last_active_at = Some(now);
-                self.episode.connected(now);
-            }
-            CrossDeskActivity::Inactive => {
-                self.last_active_at = None;
-                self.episode.disconnected(now);
-            }
-            CrossDeskActivity::Unknown => {
-                if self.last_active_at.is_some_and(|at| now - at > UU_SAMPLE_MAX_AGE) {
-                    self.last_active_at = None;
-                    self.episode.disconnected(now);
-                }
-            }
-        }
-        ended
-    }
-}
 
 struct UuSample {
     sampled_at: f64,
@@ -289,11 +151,25 @@ pub(crate) struct TouchPane {
 impl TouchPane {
     pub(crate) fn for_display(state: &DeskState, full: Rect, panel: Rect) -> Option<Self> {
         let display = state.display_id?;
-        if state.screen_phase != PhoneScreenPhase::Ready || state.behavior == snug_core::ScreenBehavior::Computer { return None; }
+        if state.screen_phase != PhoneScreenPhase::Ready
+            || state.behavior == snug_core::ScreenBehavior::Computer
+        {
+            return None;
+        }
         let application = !state.list_visible && state.placed.is_some();
-        let browser = application && state.placed.as_ref().and_then(|placed| placed.window.app_id.as_deref())
-            .is_some_and(snug_win::touch::is_browser_exe);
-        Some(Self { display, region: TouchRegion::for_phone_screen(full, state.close_button), panel, browser, application })
+        let browser = application
+            && state
+                .placed
+                .as_ref()
+                .and_then(|placed| placed.window.app_id.as_deref())
+                .is_some_and(snug_win::touch::is_browser_exe);
+        Some(Self {
+            display,
+            region: TouchRegion::for_phone_screen(full, state.close_button),
+            panel,
+            browser,
+            application,
+        })
     }
 }
 
@@ -329,6 +205,8 @@ pub struct Controller {
     active_screen: Arc<std::sync::Mutex<Option<String>>>,
     /// 手机屏（界面窗口要搬到它的位置上，所以留一份）。
     displays: Arc<WinPhoneDisplays>,
+    /// DeskSet 与直接聚焦操作共用同一个 Windows 窗口适配器。
+    windows: Arc<snug_win::WinWindows>,
     /// 手势钩子（C# `TouchHookService`）。
     touch: Arc<snug_win::TouchHook>,
     /// UU 远程会话状态机（控制线程消费采样结果，界面读它判断"在不在会话里"）。
@@ -352,8 +230,6 @@ pub struct Controller {
     touch_events: Arc<TouchEventQueue>,
     /// "选后复制"真正按快捷键的那一层（C# `WindowService.PerformSelectionActionAsync`）。
     selection_actions: Arc<snug_win::WinSelectionActions>,
-    #[allow(dead_code)] // 后续设置界面/诊断要用
-    paths: Paths,
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -371,16 +247,20 @@ impl Controller {
         log: impl Fn(&str) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let borrow_uu = config.use_uu_super_screen;
-        let displays = Arc::new(WinPhoneDisplays::with_screen_source(paths, borrow_uu));
-        displays.set_phone_safe_area(config.phone_safe_area);
-        let windows = Arc::new(WinWindows::new());
-        let apps: Arc<dyn AppControl> = Arc::new(WinApps::new());
+        // Compose concrete Windows services once; the remainder of this method only
+        // orchestrates their lifetimes and preserves the existing worker ordering.
+        let touch_events = Arc::new(TouchEventQueue::default());
+        let platform = PlatformServices::from_windows(paths, config, touch_events.clone());
+        let displays = platform.displays.clone();
+        let touch = platform.touch.clone();
 
         // 会话状态机与它用的时钟：`DeskSetEvents::topology_changing` 回调也要用到
         // （C# `_desks.TopologyChanging += () => _session.NoteSelfInducedChange(now)`），
         // 所以两边必须是同一个 `RemoteSession`、同一根时间轴。
         let clock = std::time::Instant::now();
-        let session = Arc::new(std::sync::Mutex::new(snug_core::session::RemoteSession::new()));
+        let session = Arc::new(std::sync::Mutex::new(
+            snug_core::session::RemoteSession::new(),
+        ));
 
         let on_change = Arc::new(on_change);
         let ui_changed = on_change.clone();
@@ -406,8 +286,8 @@ impl Controller {
 
         let desks = Arc::new(std::sync::Mutex::new(DeskSet::new(
             displays.clone(),
-            windows,
-            apps,
+            platform.windows.clone(),
+            platform.apps.clone(),
             paths,
             options,
         )));
@@ -429,6 +309,7 @@ impl Controller {
         let uu_panel_target = Arc::new(std::sync::Mutex::new(None));
         let target_worker = uu_panel_target.clone();
         let observed_uu_device = Arc::new(std::sync::Mutex::new(None));
+        let uu_sensor_factory = platform.uu_sensor_factory;
         {
             let observed_device = observed_uu_device.clone();
             let capture_paths = paths.clone();
@@ -438,7 +319,7 @@ impl Controller {
             std::thread::Builder::new()
                 .name("snug-uu-sampler".to_string())
                 .spawn(move || {
-                    let sensor = snug_win::UuSensor::new();
+                    let sensor = uu_sensor_factory();
                     let mut had_target = false;
                     while stop.load(Ordering::Relaxed) {
                         let began = std::time::Instant::now();
@@ -448,12 +329,20 @@ impl Controller {
                         if !stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        snug_win::uu::publish_capture_target(&capture_paths, &signals, &mut had_target);
-                        *observed_device.lock().unwrap_or_else(|e| e.into_inner()) =
-                            signals.controllers.single_named_controller().filter(|_| signals.client_running)
-                                .map(|name| (began, name.to_owned()));
-                        *latest.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(UuSample { sampled_at, signals });
+                        snug_win::uu::publish_capture_target(
+                            &capture_paths,
+                            &signals,
+                            &mut had_target,
+                        );
+                        *observed_device.lock().unwrap_or_else(|e| e.into_inner()) = signals
+                            .controllers
+                            .single_named_controller()
+                            .filter(|_| signals.client_running)
+                            .map(|name| (began, name.to_owned()));
+                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(UuSample {
+                            sampled_at,
+                            signals,
+                        });
                         if elapsed > UU_SAMPLE_INTERVAL {
                             crate::warn!("UU：一次探测耗时 {} ms", elapsed.as_millis());
                         }
@@ -474,7 +363,14 @@ impl Controller {
         let screen_policy_worker = screen_policy_changed.clone();
         let other_remote_in_episode = Arc::new(AtomicBool::new(false));
         let other_remote_worker = other_remote_in_episode.clone();
-        let sunlogin = crate::sunlogin_session::start(config.lock().unwrap_or_else(|e| e.into_inner()).sunlogin_enabled, clock, running.clone());
+        let sunlogin = crate::sunlogin_session::start(
+            config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sunlogin_enabled,
+            clock,
+            running.clone(),
+        );
         let sunlogin_worker = sunlogin.clone();
         let rustdesk = crate::rustdesk_session::start(
             config
@@ -496,20 +392,27 @@ impl Controller {
         let asklink_new_screen = Arc::new(AtomicBool::new(false));
         let asklink_new_worker = asklink_new_screen.clone();
         let latest_crossdesk = Arc::new(std::sync::Mutex::new(None));
+        let crossdesk_sensor_factory = platform.crossdesk_sensor_factory;
         {
             let latest = latest_crossdesk.clone();
             let config = config.clone();
             let stop = running.clone();
-            let sampler = std::thread::Builder::new().name("snug-crossdesk-sampler".into()).spawn(move || {
-                let sensor = CrossDeskSensor::new();
-                while stop.load(Ordering::Relaxed) {
-                    let began = std::time::Instant::now();
-                    let enabled = config.lock().map(|cfg| cfg.crossdesk_enabled).unwrap_or(false);
-                    let value = enabled.then(|| (began.duration_since(clock).as_secs_f64(), sensor.read()));
-                    *latest.lock().unwrap_or_else(|e| e.into_inner()) = value;
-                    std::thread::sleep(UU_SAMPLE_INTERVAL.saturating_sub(began.elapsed()));
-                }
-            });
+            let sampler = std::thread::Builder::new()
+                .name("snug-crossdesk-sampler".into())
+                .spawn(move || {
+                    let sensor = crossdesk_sensor_factory();
+                    while stop.load(Ordering::Relaxed) {
+                        let began = std::time::Instant::now();
+                        let enabled = config
+                            .lock()
+                            .map(|cfg| cfg.crossdesk_enabled)
+                            .unwrap_or(false);
+                        let value = enabled
+                            .then(|| (began.duration_since(clock).as_secs_f64(), sensor.read()));
+                        *latest.lock().unwrap_or_else(|e| e.into_inner()) = value;
+                        std::thread::sleep(UU_SAMPLE_INTERVAL.saturating_sub(began.elapsed()));
+                    }
+                });
             if let Err(error) = sampler {
                 crate::warn!("无法启动 CrossDesk 探测线程：{error}");
             }
@@ -519,12 +422,7 @@ impl Controller {
         let active_screen_worker = active_screen.clone();
         let snapshots_worker = snapshots.clone();
         let pending_worker = pending.clone();
-        // 钩子要在起后台线程之前建好：线程要 drain 它抛出的"关闭窗口"事件。
-        let touch_events = Arc::new(TouchEventQueue::default());
-        let touch = Arc::new(snug_win::TouchHook::with_parts(
-            Arc::new(snug_win::touch::WinInput),
-            Arc::new(HookEvents { queue: touch_events.clone() }),
-        ));
+        // 钩子已由平台组合根创建；线程启动前只建立其共享状态快照。
         let touch_region = Arc::new(std::sync::Mutex::new(Vec::new()));
         let touch_region_worker = touch_region.clone();
         let touch_worker = touch.clone();
@@ -1034,7 +932,6 @@ impl Controller {
             }
         };
 
-
         Ok(Self {
             desks,
             snapshots,
@@ -1045,6 +942,7 @@ impl Controller {
             driver_startup_pending,
             active_screen,
             displays,
+            windows: platform.windows,
             touch,
             session,
             observed_uu_device,
@@ -1062,8 +960,7 @@ impl Controller {
             retain_primary_on_exit,
             touch_region,
             touch_events,
-            selection_actions: Arc::new(snug_win::WinSelectionActions::new()),
-            paths: paths.clone(),
+            selection_actions: platform.selection_actions.clone(),
             running,
             worker: Some(worker),
         })
@@ -1076,19 +973,25 @@ impl Controller {
     }
 
     pub fn uu_streamed_panel(&self) -> Option<String> {
-        if !self.session.lock().ok()?.is_connected() { return None; }
+        if !self.session.lock().ok()?.is_connected() {
+            return None;
+        }
         let (time, id) = self.uu_panel_target.lock().ok()?.clone()?;
         (time.elapsed().as_secs_f64() <= UU_SAMPLE_MAX_AGE).then_some(id)
     }
 
     pub fn screen_for_current_uu_device(&self) -> Option<String> {
-        if !self.session.lock().ok()?.is_connected() { return None; }
+        if !self.session.lock().ok()?.is_connected() {
+            return None;
+        }
         let device = self.observed_uu_device.lock().ok()?.clone()?;
-        if device.0.elapsed().as_secs_f64() > UU_SAMPLE_MAX_AGE { return None; }
+        if device.0.elapsed().as_secs_f64() > UU_SAMPLE_MAX_AGE {
+            return None;
+        }
         match_uu_device_screen(&self.config.lock().ok()?.effective_screens(), &device.1)
     }
 
-    /// 所有已启用屏幕的 `(id, 名字)`，按配置顺序。
+    /// 所有已启用屏幕的 `(id, 界面名 · Windows/UU 显示名)`，按配置顺序。
     pub fn enabled_screens(&self) -> Vec<(String, String)> {
         let Ok(config) = self.config.lock() else {
             return Vec::new();
@@ -1097,7 +1000,10 @@ impl Controller {
             .effective_screens()
             .into_iter()
             .filter(|screen| screen.enabled)
-            .map(|screen| (screen.id, screen.name))
+            .map(|screen| {
+                let label = screen_label(&screen);
+                (screen.id, label)
+            })
             .collect()
     }
 
@@ -1109,7 +1015,9 @@ impl Controller {
     /// 指定了 id 却查不到时返回默认值，**不要**退到"随便拿一块屏"：
     /// `HashMap` 的迭代顺序是随机的，多块 desk 时会静默显示错的那块。
     pub fn state_of(&self, screen_id: Option<&str>) -> DeskState {
-        let id = screen_id.map(str::to_string).or_else(|| self.primary_screen_id());
+        let id = screen_id
+            .map(str::to_string)
+            .or_else(|| self.primary_screen_id());
         let Ok(snap) = self.snapshots.lock() else {
             return DeskState::default();
         };
@@ -1127,7 +1035,9 @@ impl Controller {
         // The driver authorization decision belongs to this process's startup.
         let mut config = config.clone();
         config.use_uu_super_screen = self.displays.borrows_existing_screen();
-        if config.use_uu_super_screen { config.windows_primary_screen = None; }
+        if config.use_uu_super_screen {
+            config.windows_primary_screen = None;
+        }
         self.displays.set_phone_safe_area(config.phone_safe_area);
         self.sunlogin
             .lock()
@@ -1139,9 +1049,13 @@ impl Controller {
             .set_enabled(config.rustdesk_enabled);
         if let Ok(mut stored) = self.config.lock() {
             if stored.windows_primary_screen != config.windows_primary_screen {
-                self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).primary_changed(
-                    stored.windows_primary_screen.as_deref(), config.windows_primary_screen.as_deref(),
-                );
+                self.dismissals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .primary_changed(
+                        stored.windows_primary_screen.as_deref(),
+                        config.windows_primary_screen.as_deref(),
+                    );
                 if let Some(pin) = config.windows_primary_screen.as_ref() {
                     self.enqueue_screen(pin.clone(), |desks, id| desks.reenter_screen(Some(id)));
                 }
@@ -1158,12 +1072,19 @@ impl Controller {
     }
 
     pub(crate) fn unpin_screen(&self, config: &AppConfig, id: &str) {
-        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).keep_online = Some(id.into());
+        self.dismissals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_online = Some(id.into());
         self.apply_screens(config);
     }
 
     pub(crate) fn unpinned_screen(&self) -> Option<String> {
-        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).keep_online.clone()
+        self.dismissals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keep_online
+            .clone()
     }
 
     /// 切换界面当前显示哪块屏（`None` = 主触控屏）。
@@ -1171,7 +1092,10 @@ impl Controller {
     /// 默认切换建屏目标；启用多屏时只切换主面板。
     pub fn set_active_screen(&self, screen_id: Option<String>) {
         if let Some(id) = screen_id.as_deref() {
-            self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).cancel(id);
+            self.dismissals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(id);
             self.enqueue_screen(id.to_owned(), |desks, id| desks.reenter_screen(Some(id)));
         }
         if let Ok(mut active) = self.active_screen.lock() {
@@ -1180,16 +1104,17 @@ impl Controller {
             }
             *active = screen_id.clone();
         }
-        crate::info!(
-            "切换屏幕：{}",
-            screen_id.as_deref().unwrap_or("主触控屏")
-        );
+        crate::info!("切换屏幕：{}", screen_id.as_deref().unwrap_or("主触控屏"));
         self.screen_policy_changed.store(true, Ordering::Release);
     }
 
     /// 重新进入手机屏：撤销用户按下的"收起"（C# `ReenterAllDismissedTouch`）。
     pub fn reenter(&self) {
-        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).screens.clear();
+        self.dismissals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .screens
+            .clear();
         if !self.wants_phone_display() {
             return;
         }
@@ -1200,7 +1125,11 @@ impl Controller {
     /// 当前这一段远程会话还在不在（对应 C# `_session.InEpisode`）。
     pub fn in_session(&self) -> bool {
         self.other_remote_in_episode.load(Ordering::Relaxed)
-            || self.session.lock().map(|session| session.in_episode()).unwrap_or(false)
+            || self
+                .session
+                .lock()
+                .map(|session| session.in_episode())
+                .unwrap_or(false)
     }
 
     pub(crate) fn reconnect_ticket(&self) -> Option<ReconnectTicket> {
@@ -1212,7 +1141,10 @@ impl Controller {
     }
 
     pub(crate) fn restart_status(&self) -> (Option<(u32, String)>, Option<String>) {
-        let state = self.crossdesk_restart.lock().unwrap_or_else(|e| e.into_inner());
+        let state = self
+            .crossdesk_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         (state.offered.clone(), state.status.clone())
     }
 
@@ -1225,11 +1157,16 @@ impl Controller {
     }
 
     pub(crate) fn request_crossdesk_restart(&self, host: (u32, String)) {
-        self.crossdesk_restart.lock().unwrap_or_else(|e| e.into_inner()).requested = Some(host);
+        self.crossdesk_restart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .requested = Some(host);
     }
 
     pub(crate) fn restore_if_display_is_cached(&self, id: &str) -> bool {
-        if !self.keep_screen_on_dismiss.load(Ordering::Acquire) { return false; }
+        if !self.keep_screen_on_dismiss.load(Ordering::Acquire) {
+            return false;
+        }
         self.enqueue_screen(id.to_owned(), |desks, id| desks.restore_cached_screen(id));
         true
     }
@@ -1266,9 +1203,13 @@ impl Controller {
         {
             let previous = config.windows_primary_screen.clone();
             config.set_phone_screen_mode(mode);
-            self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).primary_changed(
-                previous.as_deref(), config.windows_primary_screen.as_deref(),
-            );
+            self.dismissals
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .primary_changed(
+                    previous.as_deref(),
+                    config.windows_primary_screen.as_deref(),
+                );
             self.screen_policy_changed.store(true, Ordering::Release);
             crate::info!("手机屏显示模式 = {mode:?}");
         }
@@ -1394,7 +1335,9 @@ impl Controller {
 
     /// 把 `Option<&str>` 屏 id 解析成具体 id（`None` = 主触控屏）。
     fn resolve_screen(&self, screen_id: Option<&str>) -> Option<String> {
-        screen_id.map(str::to_string).or_else(|| self.primary_screen_id())
+        screen_id
+            .map(str::to_string)
+            .or_else(|| self.primary_screen_id())
     }
 
     /// 回到资源库（C# `ShowList`）：界面切回列表，但铺着的窗口**仍留在手机屏上**
@@ -1421,7 +1364,10 @@ impl Controller {
     pub fn dismiss_screen_of(&self, id: String) {
         crate::info!("收起手机屏：{id}");
         let mut config = self.config.lock().unwrap_or_else(|e| e.into_inner());
-        self.dismissals.lock().unwrap_or_else(|e| e.into_inner()).request(&mut config, id);
+        self.dismissals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request(&mut config, id);
         self.screen_policy_changed.store(true, Ordering::Release);
     }
 
@@ -1434,9 +1380,16 @@ impl Controller {
     ///
     /// 走平台层的 `perform_selection_action`：它会先确认前台已经是目标窗口，
     /// 不是就拒发——选区在别人窗口里，乱按 Ctrl+C 是有副作用的。
-    pub fn copy_selection_at(&self, point: snug_core::Point, expected: snug_core::windows::WindowKey) -> bool {
-        self.selection_actions
-            .perform_selection_action_for(point, snug_core::selection::SelectionBubbleAction::Copy, Some(expected))
+    pub fn copy_selection_at(
+        &self,
+        point: snug_core::Point,
+        expected: snug_core::windows::WindowKey,
+    ) -> bool {
+        self.selection_actions.perform_selection_action_for(
+            point,
+            snug_core::selection::SelectionBubbleAction::Copy,
+            Some(expected),
+        )
     }
 
     /// 把某个窗口铺到手机屏上（资源库里点已有窗口）。
@@ -1457,10 +1410,12 @@ impl Controller {
     pub fn focus_window(&self, key: snug_core::windows::WindowKey, screen: Rect) {
         use snug_core::desk::services::WindowControl;
         use snug_win::window::{WinDesktop, WindowApi};
+        let windows = self.windows.clone();
         self.enqueue(move |_| {
-            let windows = snug_win::WinWindows::new();
             if windows.look(key).is_some_and(|window| !window.minimized)
-                && WinDesktop.monitor_rect_of(key.handle).is_some_and(|bounds| screen.contains(bounds.center()))
+                && WinDesktop
+                    .monitor_rect_of(key.handle)
+                    .is_some_and(|bounds| screen.contains(bounds.center()))
             {
                 windows.focus(key);
             }
@@ -1516,7 +1471,12 @@ impl Controller {
     }
 
     /// All coordinates published to the hook are verified physical display coordinates.
-    pub(crate) fn sync_touch(&self, config: &AppConfig, panes: &[TouchPane], copy_bubble: Option<Rect>) {
+    pub(crate) fn sync_touch(
+        &self,
+        config: &AppConfig,
+        panes: &[TouchPane],
+        copy_bubble: Option<Rect>,
+    ) {
         let mut passthrough = Vec::new();
         let mut regions = Vec::new();
         for pane in panes.iter().filter(|_| config.gestures) {
@@ -1524,15 +1484,21 @@ impl Controller {
             passthrough.push(pane.panel);
             if pane.browser {
                 let frame = pane.region.frame;
-                passthrough.push(Rect::new(frame.x, frame.y, frame.width,
-                    snug_win::touch::BROWSER_CHROME_POINTS * pane.region.scale.max(1.0)));
+                passthrough.push(Rect::new(
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    snug_win::touch::BROWSER_CHROME_POINTS * pane.region.scale.max(1.0),
+                ));
             }
         }
         self.touch.set_passthrough_regions(passthrough, copy_bubble);
         regions.sort_by_key(|(id, _)| *id);
         let mut applied = self.touch_region.lock().unwrap_or_else(|e| e.into_inner());
         if *applied != regions {
-            let running = self.touch.set_regions(regions.iter().map(|(_, region)| *region).collect());
+            let running = self
+                .touch
+                .set_regions(regions.iter().map(|(_, region)| *region).collect());
             if running {
                 *applied = regions;
             }
@@ -1541,9 +1507,11 @@ impl Controller {
         self.touch.set_options(TouchOptions {
             allow_scroll: config.gestures && config.gesture_scroll,
             allow_right_click: config.gestures && config.gesture_long_press_right_click,
-            notify_selection_ended: config.copy_after_selection && panes.iter().any(|pane| pane.application),
+            notify_selection_ended: config.copy_after_selection
+                && panes.iter().any(|pane| pane.application),
         });
-        self.touch.set_require_injected_flag(config.gestures_injected_only);
+        self.touch
+            .set_require_injected_flag(config.gestures_injected_only);
     }
 
     /// 撤屏并停掉后台线程；返回前会把状态机收干净。
@@ -1552,7 +1520,9 @@ impl Controller {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
-        if !self.retain_primary_on_exit.load(Ordering::Acquire) && let Ok(mut desks) = self.desks.lock() {
+        if !self.retain_primary_on_exit.load(Ordering::Acquire)
+            && let Ok(mut desks) = self.desks.lock()
+        {
             desks.shutdown();
         }
     }
@@ -1566,6 +1536,10 @@ impl Drop for Controller {
 fn panel_recovery_bounds(state: &DeskState, frame: Rect, screen: Rect) -> Option<Rect> {
     (state.screen_phase == PhoneScreenPhase::Ready && !screen.contains(frame.center()))
         .then_some(screen)
+}
+
+fn screen_label(screen: &snug_core::ScreenConfig) -> String {
+    format!("{} · {}", screen.name, screen.effective_display_name())
 }
 
 fn should_apply_screen_policy(
@@ -1613,10 +1587,16 @@ fn clear_touch_region_if_offline(
     touch_region: &std::sync::Mutex<Vec<(u32, TouchRegion)>>,
     update: &dyn Fn(Vec<TouchRegion>),
 ) -> bool {
-    let ready: Vec<_> = snapshots.lock().map(|states| {
-        states.values().filter(|state| state.screen_phase == PhoneScreenPhase::Ready)
-            .filter_map(|state| state.display_id).collect()
-    }).unwrap_or_default();
+    let ready: Vec<_> = snapshots
+        .lock()
+        .map(|states| {
+            states
+                .values()
+                .filter(|state| state.screen_phase == PhoneScreenPhase::Ready)
+                .filter_map(|state| state.display_id)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut applied = touch_region.lock().unwrap_or_else(|e| e.into_inner());
     let previous = applied.len();
     applied.retain(|(id, _)| ready.contains(id));
@@ -1637,13 +1617,21 @@ struct PendingDismissals {
 
 impl PendingDismissals {
     fn primary_changed(&mut self, previous: Option<&str>, selected: Option<&str>) {
-        if previous == selected { return; }
-        if previous.is_some() { self.primary_release = self.primary_release.wrapping_add(1); }
-        if let Some(pin) = selected { self.cancel(pin); }
+        if previous == selected {
+            return;
+        }
+        if previous.is_some() {
+            self.primary_release = self.primary_release.wrapping_add(1);
+        }
+        if let Some(pin) = selected {
+            self.cancel(pin);
+        }
     }
 
     fn request(&mut self, config: &mut AppConfig, id: String) {
-        if self.keep_online.as_ref() == Some(&id) { self.keep_online = None; }
+        if self.keep_online.as_ref() == Some(&id) {
+            self.keep_online = None;
+        }
         if config.windows_primary_screen.as_ref() == Some(&id) {
             self.primary_changed(Some(&id), None);
             config.windows_primary_screen = None;
@@ -1655,9 +1643,17 @@ impl PendingDismissals {
         self.screens.remove(id);
     }
 
-    fn after_reconcile(&mut self, reconciled: Option<&str>, current: Option<&str>) -> Option<std::collections::BTreeSet<String>> {
-        if reconciled != current { return None; }
-        if let Some(pin) = current { self.cancel(pin); }
+    fn after_reconcile(
+        &mut self,
+        reconciled: Option<&str>,
+        current: Option<&str>,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        if reconciled != current {
+            return None;
+        }
+        if let Some(pin) = current {
+            self.cancel(pin);
+        }
         Some(std::mem::take(&mut self.screens))
     }
 }
@@ -1671,128 +1667,36 @@ fn reconcile_primary_selection(
     mut reconcile: impl FnMut(Option<&str>) -> bool,
 ) -> bool {
     if *released != requested_release {
-        if !reconcile(None) { return false; }
+        if !reconcile(None) {
+            return false;
+        }
         *released = requested_release;
-        if selected.is_none() { return true; }
+        if selected.is_none() {
+            return true;
+        }
     }
     reconcile(selected)
 }
 
-fn wants_phone_display(mode: PhoneScreenMode, in_episode: bool) -> bool {
-    match mode {
-        PhoneScreenMode::Off => false,
-        PhoneScreenMode::WhileConnected => in_episode,
-        PhoneScreenMode::Always => true,
-    }
-}
-
-/// Share the exact screen identity between state lookup, display wishes and settings notices.
-fn match_uu_device_screen(screens: &[snug_core::ScreenConfig], name: &str) -> Option<String> {
-    use snug_core::phone_models::normalize;
-    use snug_core::session::{classify, ControllerKind};
-    use snug_core::DeviceKind;
-
-    let raw = name.trim();
-    let suffix = raw.strip_suffix(')').and_then(|s| s.rsplit_once('('));
-    let (device, kind) = if let Some((device, suffix)) = suffix
-        && classify(suffix) != ControllerKind::Unknown
-    {
-        (device.trim(), classify(suffix))
-    } else {
-        (raw, classify(raw))
-    };
-    let wanted = match kind {
-        ControllerKind::Phone => DeviceKind::Phone,
-        ControllerKind::Tablet => DeviceKind::Tablet,
-        _ => return None,
-    };
-    if device.is_empty() || classify(device) == ControllerKind::Desktop { return None; }
-    let name = normalize(device);
-    let mut matches = screens.iter().filter(|screen| {
-        if !screen.enabled || screen.device.kind != wanted { return false; }
-        normalize(&screen.name) == name || screen.device.model.as_deref().is_some_and(|model| {
-            normalize(model) == name || model.split_once(' ').is_some_and(|(_, unbranded)| normalize(unbranded) == name)
-        })
-    });
-    let screen = matches.next()?;
-    matches.next().is_none().then(|| screen.id.clone())
-}
-
-pub(crate) fn selected_screen_id(config: &AppConfig, active_screen: Option<&str>) -> Option<String> {
-    active_screen.map(str::to_string).or_else(|| config.windows_primary_screen.clone()).or_else(|| {
-        config
-            .primary_touch_screen()
-            .filter(|screen| screen.enabled)
-            .or_else(|| config.effective_screens().into_iter().find(|screen| screen.enabled))
-            .map(|screen| screen.id)
-    })
-}
-
-/// 根据显示模式、会话和多屏设置决定实际建屏目标。
-fn active_wishes(
-    config: &AppConfig,
-    in_episode: bool,
-    active_screen: Option<&str>,
-) -> Vec<snug_core::screen_plan::ScreenWish> {
-    let requested = wants_phone_display(config.phone_screen_mode(), in_episode);
-    let pin = config.windows_primary_screen.as_deref();
-    if !requested && pin.is_none() { return Vec::new(); }
-    let mut wishes = snug_core::screen_plan::ScreenPlan::wishes(config, true, false);
-    // 临时会话屏跟随面板选择；指定的 Windows 主屏会在会话外保持在线。
-    let wanted_id = selected_screen_id(config, active_screen);
-    wishes.retain(|wish| pin == Some(wish.id.as_str())
-        || requested && (config.simultaneous_screens && !config.use_uu_super_screen
-            || wanted_id.as_deref() == Some(wish.id.as_str())));
-    wishes
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn interruptions_clear_input_before_the_display_grace_ends() {
-        assert!(super::input_session_reset(
-            [false; 5],
-            [false, true, false, false, false],
-            [false; 5]
-        ));
-        assert!(!super::input_session_reset(
-            [false, true, false, false, false],
-            [false, true, false, false, false],
-            [false; 5]
-        ));
-        assert!(super::input_session_reset(
-            [false; 5],
-            [false; 5],
-            [false, false, false, false, true]
-        ));
-    }
+
+    use super::{UuReading, panel_recovery_bounds, read_uu_sample};
 
     #[test]
-    fn rustdesk_reconnect_ticket_cannot_end_a_newly_resumed_session() {
-        use super::*;
-        let mut uu = snug_core::RemoteSession::default();
-        let mut cross = CrossDeskSession::default();
-        let mut sun = SessionEpisode::default();
-        let mut ask = SessionEpisode::default();
-        let mut rust = SessionEpisode::default();
-        let mut control = ReconnectControl::default();
-        rust.connected(0.);
-        rust.disconnected(1.);
-        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
-        control.requested = control.offered;
-        rust.connected(2.);
-        assert!(!control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
-        assert!(rust.is_active());
-        rust.disconnected(3.);
-        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
-        control.requested = control.offered;
-        assert!(control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
-        assert!(!rust.is_active());
+    fn screen_labels_pair_the_configured_name_with_the_windows_display_name() {
+        let mut screen = snug_core::ScreenConfig::legacy_phone(
+            snug_core::PhoneChoice::standard(),
+            true,
+        );
+        assert_eq!(super::screen_label(&screen), format!("{} · snug1", screen.name));
+
+        screen.display_number = 2;
+        assert_eq!(super::screen_label(&screen), format!("{} · snug2", screen.name));
+
+        screen.display_name = Some("Desk".into());
+        assert_eq!(super::screen_label(&screen), format!("{} · Desk", screen.name));
     }
-    use super::{
-        CrossDeskActivity, CrossDeskSession, UuReading, active_wishes, panel_recovery_bounds,
-        read_uu_sample,
-    };
 
     #[test]
     fn closing_the_primary_waits_for_restore_and_respects_reselection() {
@@ -1807,9 +1711,21 @@ mod tests {
         requests.cancel("b"); // The user entered the other display before restore finished.
         config.windows_primary_screen = Some("a".into());
         assert!(requests.after_reconcile(None, Some("a")).is_none());
-        assert!(requests.after_reconcile(Some("a"), Some("a")).unwrap().is_empty());
+        assert!(
+            requests
+                .after_reconcile(Some("a"), Some("a"))
+                .unwrap()
+                .is_empty()
+        );
         requests.request(&mut config, "a".into());
-        assert_eq!(requests.after_reconcile(None, None).unwrap().into_iter().collect::<Vec<_>>(), ["a"]);
+        assert_eq!(
+            requests
+                .after_reconcile(None, None)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
         assert!(requests.after_reconcile(None, None).unwrap().is_empty());
     }
 
@@ -1823,10 +1739,13 @@ mod tests {
         let mut seen = Vec::new();
         let mut allow_release = false;
         for expected in [false, true, true] {
-            assert_eq!(super::reconcile_primary_selection(&mut completed, release, Some("a"), |id| {
-                seen.push(id.map(str::to_owned));
-                id.is_some() || allow_release
-            }), expected);
+            assert_eq!(
+                super::reconcile_primary_selection(&mut completed, release, Some("a"), |id| {
+                    seen.push(id.map(str::to_owned));
+                    id.is_some() || allow_release
+                }),
+                expected
+            );
             allow_release = true;
         }
         assert_eq!(seen, [None, None, Some("a".into()), Some("a".into())]);
@@ -1840,235 +1759,6 @@ mod tests {
         assert!(super::should_apply_screen_policy(false, false, false));
         assert!(!super::should_apply_screen_policy(false, true, false));
         assert!(super::should_apply_screen_policy(false, true, true));
-    }
-
-    #[test]
-    fn confirmed_uu_encoding_requests_a_screen_without_a_readable_controller_list() {
-        use snug_core::config::{AppConfig, PhoneScreenMode};
-        use snug_core::session::{ControllerTable, RemoteSession, UUSignals, UuCaptureEvidence};
-
-        let mut config = AppConfig::default();
-        config.set_phone_screen_mode(PhoneScreenMode::WhileConnected);
-        let mut session = RemoteSession::new();
-        let mut sample = UUSignals {
-            overlay_visible: false,
-            controllers: ControllerTable::unreadable(),
-            capture_active: Some(true),
-            capture_evidence: UuCaptureEvidence::Unknown,
-        };
-        session.update(&sample, 0.0);
-        assert!(active_wishes(&config, session.in_episode(), None).is_empty());
-
-        sample.capture_evidence = UuCaptureEvidence::HardwareEncoding;
-        session.update(&sample, 1.0);
-        assert!(session.is_connected());
-        assert_eq!(active_wishes(&config, session.in_episode(), None).len(), 1);
-    }
-
-    #[test]
-    fn crossdesk_unknown_sample_keeps_the_reconnect_window() {
-        let mut session = CrossDeskSession::default();
-        assert!(!session.update(false, CrossDeskActivity::Active, 0.0));
-        assert!(!session.episode.is_active());
-        assert!(!session.update(true, CrossDeskActivity::Active, 1.0));
-        assert!(!session.update(true, CrossDeskActivity::Unknown, 7.0));
-        assert!(session.episode.is_active());
-        assert!(!session.update(true, CrossDeskActivity::Active, 8.0));
-        assert!(!session.update(true, CrossDeskActivity::Inactive, 9.0));
-        assert!(!session.update(true, CrossDeskActivity::Inactive, 24.0));
-        assert!(session.update(true, CrossDeskActivity::Inactive, 24.1));
-        assert!(!session.episode.is_active());
-    }
-
-    #[test]
-    fn tray_ends_only_the_offered_reconnect_window() {
-        use snug_core::session::{ControllerTable, RemoteSession, SessionTransition, UUSignals};
-        let mut uu = RemoteSession::new();
-        let mut other = CrossDeskSession::default();
-        let mut asklink = super::SessionEpisode::default();
-        let mut rustdesk = super::SessionEpisode::default();
-        let mut control = super::ReconnectControl::default();
-        let mut sunlogin = super::SessionEpisode::default();
-        let mut signals = UUSignals {
-            overlay_visible: false,
-            controllers: ControllerTable::from_names(["phone"]),
-            capture_active: None,
-            capture_evidence: Default::default(),
-        };
-        uu.update(&signals, 0.0);
-        signals.controllers = ControllerTable::from_names(Vec::<String>::new());
-        uu.update(&signals, 2.0);
-        control.reconcile(
-            &mut uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk,
-        );
-        let first = control.offered.expect("UU is waiting for reconnection");
-        control.requested = Some(first);
-        other.update(true, CrossDeskActivity::Active, 3.0);
-        assert!(
-            !control.reconcile(
-                &mut uu,
-                &mut other,
-                &mut sunlogin,
-                &mut asklink,
-                &mut rustdesk
-            ),
-            "a live remote has priority"
-        );
-        assert!(uu.in_episode() && other.episode.is_active());
-        assert!(control.offered.is_none());
-
-        other.update(true, CrossDeskActivity::Inactive, 4.0);
-        control.reconcile(
-            &mut uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk,
-        );
-        let both = control.offered.unwrap();
-        control.requested = Some(first);
-        assert!(
-            !control.reconcile(
-                &mut uu,
-                &mut other,
-                &mut sunlogin,
-                &mut asklink,
-                &mut rustdesk
-            ),
-            "the set of interrupted sessions changed"
-        );
-        control.requested = Some(both);
-        assert!(control.reconcile(
-            &mut uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk
-        ));
-        assert!(
-            !control.reconcile(
-                &mut uu,
-                &mut other,
-                &mut sunlogin,
-                &mut asklink,
-                &mut rustdesk
-            ),
-            "only one cleanup transition"
-        );
-        assert!(!uu.in_episode() && !other.episode.is_active());
-        assert!(uu.episode_began_at().is_none() && uu.episode_controllers(4.0).is_empty());
-
-        signals.controllers = ControllerTable::from_names(["new"]);
-        assert_eq!(uu.update(&signals, 5.0), vec![SessionTransition::Began(vec!["new".into()])]);
-        signals.controllers = ControllerTable::from_names(Vec::<String>::new());
-        uu.update(&signals, 8.0);
-        control.requested = Some(first);
-        assert!(
-            !control.reconcile(
-                &mut uu,
-                &mut other,
-                &mut sunlogin,
-                &mut asklink,
-                &mut rustdesk
-            ),
-            "a new UU interruption is distinct"
-        );
-        assert!(uu.in_episode());
-        control.requested = control.offered;
-        signals.controllers = ControllerTable::from_names(["new"]);
-        uu.update(&signals, 9.0);
-        assert!(
-            !control.reconcile(
-                &mut uu,
-                &mut other,
-                &mut sunlogin,
-                &mut asklink,
-                &mut rustdesk
-            ),
-            "a resumed session wins a race with a tray click"
-        );
-        assert!(uu.is_connected());
-        let mut no_uu = RemoteSession::new();
-        other.update(true, CrossDeskActivity::Active, 10.);
-        other.update(true, CrossDeskActivity::Inactive, 11.);
-        sunlogin.connected(10.);
-        assert!(!control.reconcile(
-            &mut no_uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk
-        ));
-        assert!(control.offered.is_none(), "Sunlogin desktop remains live");
-        sunlogin.disconnected(12.);
-        control.reconcile(
-            &mut no_uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk,
-        );
-        control.requested = Some(control.offered.unwrap());
-        assert!(control.reconcile(
-            &mut no_uu,
-            &mut other,
-            &mut sunlogin,
-            &mut asklink,
-            &mut rustdesk
-        ));
-        assert!(!sunlogin.is_active());
-    }
-
-    #[test]
-    fn one_continuing_source_keeps_shared_desks_alive() {
-        use super::remote_episode_replaced;
-        assert!(!remote_episode_replaced([true, false, true], [false, false, true], [true, false, false]));
-        assert!(remote_episode_replaced([true, false, false], [false, false, true], [true, false, false]));
-        assert!(remote_episode_replaced([false, false, true], [false, false, true], [false, false, true]));
-    }
-
-    #[test]
-    fn asklink_reconnect_refreshes_the_remote_display_inventory() {
-        let a = ("a".to_owned(), 0);
-        let b = ("b".to_owned(), 1);
-        let mut at_connect = None;
-        assert!(!super::asklink_new_display(&mut at_connect, CrossDeskActivity::Active, std::slice::from_ref(&a)));
-        assert!(super::asklink_new_display(&mut at_connect, CrossDeskActivity::Active, &[a.clone(), b.clone()]));
-        assert!(!super::asklink_new_display(&mut at_connect, CrossDeskActivity::Inactive, &[]));
-        assert!(!super::asklink_new_display(&mut at_connect, CrossDeskActivity::Active, &[a, b]));
-    }
-
-    #[test]
-    fn crossdesk_hint_follows_screens_created_after_the_idle_host_or_during_sharing() {
-        use super::CrossDeskReading;
-        let mut notice = super::CrossDeskScreenNotice::default();
-        let first = [("phone".to_owned(), 1)];
-        let second = [("tablet".to_owned(), 1)];
-        let both = [first[0].clone(), ("computer".to_owned(), 3)];
-        let mut host = CrossDeskReading { host: Some((7, "first start".into())), activity: CrossDeskActivity::Inactive, slots: None };
-        assert!(!notice.observe(true, Some(&host), &first, 0.));
-        assert!(notice.observe(true, Some(&host), &both, 1.), "idle host predates the prebuilt screen");
-        assert!(!notice.observe(true, Some(&host), &first, 2.), "late screen disappeared");
-        host.activity = CrossDeskActivity::Active;
-        assert!(notice.observe(true, Some(&host), &second, 3.), "different screen even with a recycled id");
-        host.host = Some((7, "second start".into()));
-        assert!(!notice.observe(true, Some(&host), &second, 4.), "restart with reused PID resets baseline");
-        assert!(!notice.observe(true, None, &both, 5.), "no evidence for a new screen while sampler is pending");
-        assert!(notice.observe(true, Some(&host), &both, 6.));
-        assert!(notice.observe(true, None, &both, 7.), "brief gap preserves an already proven notice");
-        assert!(!notice.observe(true, None, &both, 12.), "stale host");
-        assert!(!notice.observe(true, Some(&host), &both, 13.), "fresh baseline after a long gap");
-        assert!(notice.observe(true, Some(&host), &second, 14.));
-        let absent = CrossDeskReading { host: None, activity: CrossDeskActivity::Inactive, slots: None };
-        assert!(!notice.observe(true, Some(&absent), &second, 15.));
-        assert!(!notice.observe(true, Some(&host), &second, 16.));
-        assert!(notice.observe(true, Some(&host), &both, 17.));
-        assert!(!notice.observe(false, Some(&host), &both, 18.));
-        assert!(!notice.observe(true, Some(&host), &both, 19.));
     }
 
     #[test]
@@ -2144,78 +1834,62 @@ mod tests {
             assert!(remaining.is_empty());
             stops.set(stops.get() + 1);
         };
-        assert!(super::clear_touch_region_if_offline(&snapshots, &applied, &stop));
+        assert!(super::clear_touch_region_if_offline(
+            &snapshots, &applied, &stop
+        ));
         assert!(applied.lock().unwrap().is_empty());
-        assert!(!super::clear_touch_region_if_offline(&snapshots, &applied, &stop));
+        assert!(!super::clear_touch_region_if_offline(
+            &snapshots, &applied, &stop
+        ));
         assert_eq!(stops.get(), 1);
 
         snapshots.lock().unwrap().insert(
-            "phone".into(), DeskState::default().with_screen_phase(PhoneScreenPhase::Ready).with_display(Some(0)),
+            "phone".into(),
+            DeskState::default()
+                .with_screen_phase(PhoneScreenPhase::Ready)
+                .with_display(Some(0)),
         );
         *applied.lock().unwrap() = vec![(0, region), (1, region)];
-        assert!(super::clear_touch_region_if_offline(&snapshots, &applied, &|remaining| {
-            assert_eq!(remaining, vec![region]);
-        }));
+        assert!(super::clear_touch_region_if_offline(
+            &snapshots,
+            &applied,
+            &|remaining| {
+                assert_eq!(remaining, vec![region]);
+            }
+        ));
         assert_eq!(*applied.lock().unwrap(), vec![(0, region)]);
-        assert!(!super::clear_touch_region_if_offline(&snapshots, &applied, &stop));
+        assert!(!super::clear_touch_region_if_offline(
+            &snapshots, &applied, &stop
+        ));
         snapshots.lock().unwrap().clear();
-        assert!(super::clear_touch_region_if_offline(&snapshots, &applied, &stop));
+        assert!(super::clear_touch_region_if_offline(
+            &snapshots, &applied, &stop
+        ));
         assert_eq!(stops.get(), 2);
     }
 
     #[test]
     fn ready_display_can_restore_an_offscreen_panel_without_a_ui_frame() {
-        use snug_core::desk::{DeskState, PhoneScreenPhase};
         use snug_core::Rect;
+        use snug_core::desk::{DeskState, PhoneScreenPhase};
 
         let screen = Rect::new(3840.0, 0.0, 1080.0, 1900.0);
         let waiting = Rect::new(-30_000.0, -30_000.0, 540.0, 800.0);
         let off = DeskState::default();
         assert_eq!(panel_recovery_bounds(&off, waiting, screen), None);
-        let ready = off.with_screen_phase(PhoneScreenPhase::Ready).with_display(Some(0));
+        let ready = off
+            .with_screen_phase(PhoneScreenPhase::Ready)
+            .with_display(Some(0));
         assert_eq!(panel_recovery_bounds(&ready, waiting, screen), Some(screen));
         assert_eq!(panel_recovery_bounds(&ready, screen, screen), None);
         let bar = Rect::new(3840.0, 1738.0, 1080.0, 162.0);
-        assert_eq!(panel_recovery_bounds(&ready, bar, screen), None,
-            "后台恢复不能把已正常显示的底栏反复撑成整屏");
+        assert_eq!(
+            panel_recovery_bounds(&ready, bar, screen),
+            None,
+            "后台恢复不能把已正常显示的底栏反复撑成整屏"
+        );
     }
-    use snug_core::AppConfig;
-
-    fn config_with_one_screen() -> AppConfig {
-        let mut config = AppConfig::default();
-        config.screens = Some(config.effective_screens());
-        config
-    }
-
-    fn config_with_two_screens() -> AppConfig {
-        use snug_core::{DeviceKind, ScreenOrientation};
-
-        let mut config = config_with_one_screen();
-        let mut screens = config.effective_screens();
-        let mut tablet = screens[0].clone();
-        tablet.id = "tablet-1".to_string();
-        tablet.name = "iPad".to_string();
-        tablet.device.kind = DeviceKind::Tablet;
-        tablet.orientation = ScreenOrientation::Landscape;
-        screens.push(tablet.sanitize());
-        config.screens = Some(screens);
-        config
-    }
-
-    #[test]
-    fn uu_super_selects_only_one_panel_and_persists_its_source() {
-        let mut config = config_with_two_screens();
-        config.simultaneous_screens = true;
-        config.use_uu_super_screen = true;
-        config.windows_primary_screen = Some("tablet-1".into());
-        let config = AppConfig::from_json_or_default(&config.to_json());
-        assert!(config.use_uu_super_screen);
-        assert!(config.windows_primary_screen.is_none());
-        assert!(active_wishes(&config, false, None).is_empty());
-        let wishes = active_wishes(&config, true, Some("tablet-1"));
-        assert_eq!(wishes.len(), 1);
-        assert_eq!(wishes[0].id, "tablet-1");
-    }
+    use super::screen_policy::tests::config_with_two_screens;
 
     #[test]
     fn uu_sample_reader_uses_latest_fresh_result_and_expires_old_data() {
@@ -2224,10 +1898,19 @@ mod tests {
             signals: snug_win::UuSignalSet::empty(),
         }));
         let mut last = 0.0;
-        assert!(matches!(read_uu_sample(&latest, 5.0, &mut last), UuReading::Fresh(_)));
+        assert!(matches!(
+            read_uu_sample(&latest, 5.0, &mut last),
+            UuReading::Fresh(_)
+        ));
         assert_eq!(last, 4.0);
-        assert!(matches!(read_uu_sample(&latest, 6.0, &mut last), UuReading::Pending));
-        assert!(matches!(read_uu_sample(&latest, 10.0, &mut last), UuReading::Stale));
+        assert!(matches!(
+            read_uu_sample(&latest, 6.0, &mut last),
+            UuReading::Pending
+        ));
+        assert!(matches!(
+            read_uu_sample(&latest, 10.0, &mut last),
+            UuReading::Stale
+        ));
     }
 
     #[test]
@@ -2237,183 +1920,13 @@ mod tests {
             signals: snug_win::UuSignalSet::empty(),
         }));
         let mut last = 0.0;
-        assert!(matches!(read_uu_sample(&latest, 7.0, &mut last), UuReading::Stale));
-        assert_eq!(last, 0.0, "stale observation must not reset the expiry clock");
-    }
-
-    /// 真机 bug：退出远控后虚拟屏还挂着。根因就是少了 `remote` 这一段。
-    #[test]
-    fn no_screen_outside_a_session() {
-        let config = config_with_one_screen();
-        assert!(active_wishes(&config, false, None).is_empty());
-    }
-
-    #[test]
-    fn one_screen_during_a_session() {
-        let config = config_with_one_screen();
-        assert_eq!(active_wishes(&config, true, None).len(), 1);
-    }
-
-    #[test]
-    fn master_switch_off_wins() {
-        let mut config = config_with_one_screen();
-        config.set_phone_screen_mode(snug_core::PhoneScreenMode::Off);
-        assert!(active_wishes(&config, true, None).is_empty());
-        assert!(active_wishes(&config, false, None).is_empty());
-    }
-
-    #[test]
-    fn always_mode_keeps_the_selected_screen_wish_across_a_session() {
-        let mut config = config_with_two_screens();
-        config.set_phone_screen_mode(snug_core::PhoneScreenMode::Always);
-        let startup = active_wishes(&config, false, Some("tablet-1"));
-        assert_eq!(startup.len(), 1);
-        assert_eq!(startup[0].id, "tablet-1");
-        assert_eq!(active_wishes(&config, true, Some("tablet-1")), startup);
-        assert_eq!(active_wishes(&config, false, Some("tablet-1")), startup);
-        config.set_phone_screen_mode(snug_core::PhoneScreenMode::WhileConnected);
-        assert!(active_wishes(&config, false, Some("tablet-1")).is_empty());
-    }
-
-    #[test]
-    fn primary_screen_stays_ready_before_the_remote_connects() {
-        let mut config = config_with_two_screens();
-        let phone = config.effective_screens()[0].id.clone();
-        config.windows_primary_screen = Some("tablet-1".into());
-        assert_eq!(super::selected_screen_id(&config, None), config.windows_primary_screen);
-        let screens = |config: &snug_core::AppConfig, online| {
-            active_wishes(config, online, Some(&phone)).into_iter().map(|w| w.id).collect::<Vec<_>>()
-        };
-        assert_eq!(screens(&config, false), ["tablet-1"]);
-        assert_eq!(screens(&config, true), [phone.as_str(), "tablet-1"]);
-        config.simultaneous_screens = true;
-        assert_eq!(screens(&config, false), ["tablet-1"]);
-        config.set_phone_screen_mode(snug_core::PhoneScreenMode::Off);
-        assert!(screens(&config, true).is_empty());
-    }
-
-    #[test]
-    fn simultaneous_policy_keeps_four_enabled_screens_independent_of_selection() {
-        use snug_core::PhoneScreenMode;
-        let mut config = config_with_two_screens();
-        config.simultaneous_screens = true;
-        let mut screens = config.effective_screens();
-        for id in ["third", "fourth", "fifth"] {
-            let mut extra = screens[1].clone();
-            extra.id = id.into();
-            screens.push(extra);
-        }
-        config.screens = Some(screens);
-        let wishes = active_wishes(&config, true, Some("tablet-1"));
-        assert_eq!(wishes.len(), 4);
-        assert_eq!(wishes, active_wishes(&config, true, None));
-        assert!(active_wishes(&config, false, None).is_empty());
-        config.set_phone_screen_mode(PhoneScreenMode::Always);
-        assert_eq!(active_wishes(&config, false, None), wishes);
-        config.screens.as_mut().unwrap()[1].enabled = false;
-        assert!(active_wishes(&config, false, None).iter().all(|wish| wish.id != "tablet-1"));
-        config.set_phone_screen_mode(PhoneScreenMode::Off);
-        assert!(active_wishes(&config, true, Some("third")).is_empty());
-        let restored = snug_core::AppConfig::from_json_or_default(&config.to_json());
-        assert!(restored.simultaneous_screens);
-        assert!(!snug_core::AppConfig::from_json_or_default("{}").simultaneous_screens);
-    }
-
-    /// 关掉某块屏就不该再有这个愿望。
-    #[test]
-    fn disabled_screen_drops_its_wish() {
-        let mut config = config_with_one_screen();
-        let mut screens = config.effective_screens();
-        screens[0].enabled = false;
-        config.screens = Some(screens);
-        config.set_phone_screen_mode(snug_core::PhoneScreenMode::Always);
-        assert!(active_wishes(&config, true, None).is_empty());
-    }
-
-    #[test]
-    fn disabled_primary_uses_the_same_enabled_fallback_for_state_and_wishes() {
-        let mut config = config_with_two_screens();
-        config.screens.as_mut().unwrap()[0].enabled = false;
+        assert!(matches!(
+            read_uu_sample(&latest, 7.0, &mut last),
+            UuReading::Stale
+        ));
         assert_eq!(
-            super::selected_screen_id(&config, None).as_deref(),
-            Some("tablet-1")
+            last, 0.0,
+            "stale observation must not reset the expiry clock"
         );
-        let wishes = active_wishes(&config, true, None);
-        assert_eq!(wishes.len(), 1);
-        assert_eq!(wishes[0].id, "tablet-1");
-        let disabled = config.effective_screens()[0].id.clone();
-        assert_eq!(
-            super::selected_screen_id(&config, Some(&disabled)),
-            Some(disabled.clone())
-        );
-        assert!(active_wishes(&config, true, Some(&disabled)).is_empty());
-    }
-
-    /// 单屏模式下即使配置了多块屏，也只为当前选择创建一块屏。
-    /// 不指定时取配置里的第一块。
-    #[test]
-    fn only_one_screen_is_built_at_a_time() {
-        use snug_core::ScreenConfig;
-
-        let config = config_with_two_screens();
-        let wishes = active_wishes(&config, true, None);
-        assert_eq!(wishes.len(), 1, "同一时刻只该建一块屏");
-        assert_eq!(wishes[0].id, ScreenConfig::LEGACY_PHONE_ID);
-    }
-
-    /// 切到第二块屏：愿望只剩它（旧屏会被撤掉）。
-    #[test]
-    fn uu_matching_requires_a_unique_enabled_screen_and_mobile_device_kind() {
-        use snug_core::{PhoneChoice, ScreenConfig};
-        let mut phone = ScreenConfig::legacy_phone(PhoneChoice::standard(), true);
-        phone.name = "我的手机".into();
-        let screens = vec![phone.clone()];
-        for name in ["iPhone 17 Pro Max (Phone)", "apple iphone 17 pro max", "我的手机 (Phone)"] {
-            assert_eq!(super::match_uu_device_screen(&screens, name), Some(phone.id.clone()));
-        }
-        for name in ["iPhone 17 Pro", "iPhone 17 Pro Max (Windows)", "iPhone 17 Pro Max (Tablet)", "未知设备", ""] {
-            assert!(super::match_uu_device_screen(&screens, name).is_none());
-        }
-        let mut other = phone.clone();
-        other.id = "another-profile".into();
-        assert!(super::match_uu_device_screen(&[phone.clone(), other.clone()], "我的手机").is_none());
-        other.enabled = false;
-        assert_eq!(super::match_uu_device_screen(&[phone.clone(), other], "我的手机"), Some(phone.id));
-    }
-
-    #[test]
-    fn selecting_a_screen_drops_the_other() {
-        let config = config_with_two_screens();
-        let wishes = active_wishes(&config, true, Some("tablet-1"));
-        assert_eq!(wishes.len(), 1);
-        assert_eq!(wishes[0].id, "tablet-1");
-        assert_eq!(wishes[0].fit.kind(), snug_core::DeviceKind::Tablet);
-    }
-
-    /// 配置里第一块是电脑屏、第二块才是手机时，默认（没选屏）要建手机屏——
-    /// 和 `Controller::state_of(None)` 用的 `primary_touch_screen()` 保持同一块。
-    #[test]
-    fn default_screen_matches_primary_touch_screen() {
-        use snug_core::{DeviceKind, ScreenOrientation};
-
-        let mut config = config_with_one_screen();
-        let mut base = config.effective_screens().remove(0);
-
-        let mut computer = base.clone();
-        computer.id = "pc-1".to_string();
-        computer.name = "PC".to_string();
-        computer.device.kind = DeviceKind::Computer;
-        computer.orientation = ScreenOrientation::Landscape;
-
-        base.id = "phone-2".to_string();
-        base.name = "Phone".to_string();
-
-        config.screens = Some(vec![computer.sanitize(), base.sanitize()]);
-        let primary = config.primary_touch_screen().expect("配置里有手机屏");
-
-        let wishes = active_wishes(&config, true, None);
-        assert_eq!(wishes.len(), 1);
-        assert_eq!(wishes[0].id, primary.id, "默认建屏要和 primary_touch_screen 是同一块");
-        assert_eq!(wishes[0].fit.kind(), DeviceKind::Phone);
     }
 }
