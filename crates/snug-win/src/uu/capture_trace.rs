@@ -166,7 +166,10 @@ impl Consumer {
         if inv.first_event != 0 && inv.first_event < server.created {
             // Discard mixed generations. New frames can show activity, but their
             // source and a complete stop require an uninterrupted lifecycle.
-            *inv = Inventory { partial: true, ..Default::default() };
+            *inv = Inventory {
+                partial: true,
+                ..Default::default()
+            };
         }
         inv
     }
@@ -188,7 +191,9 @@ unsafe extern "system" fn event(record: *mut EVENT_RECORD) {
         return;
     };
     let Ok(mut state) = shared.lock() else { return };
-    let Some(inventory) = state.for_event(header.ProcessId) else { return };
+    let Some(inventory) = state.for_event(header.ProcessId) else {
+        return;
+    };
     if header.EventDescriptor.Version != 0 || event.UserData.is_null() {
         inventory.invalid = true;
         return;
@@ -447,16 +452,28 @@ mod tests {
     fn a_full_candidate_list_still_tracks_the_verified_server_without_inventing_a_stop() {
         let mut consumer = Consumer::default();
         for pid in 1..=8 {
-            consumer.for_event(pid).unwrap().record(CREATE, 9, Some(3), SECOND);
+            consumer
+                .for_event(pid)
+                .unwrap()
+                .record(CREATE, 9, Some(3), SECOND);
         }
-        let server = ServerGeneration { pid: 9, created: SECOND };
+        let server = ServerGeneration {
+            pid: 9,
+            created: SECOND,
+        };
         assert!(consumer.for_event(server.pid).is_none());
         let inv = consumer.for_server(server, 2 * SECOND);
         inv.record(CREATE, 9, Some(3), 3 * SECOND);
         inv.record(FRAME, 9, None, 4 * SECOND);
-        assert_eq!(inv.reading(server, 0, 4 * SECOND), (UuCaptureEvidence::Active { generation: SECOND }, None));
+        assert_eq!(
+            inv.reading(server, 0, 4 * SECOND),
+            (UuCaptureEvidence::Active { generation: SECOND }, None)
+        );
         inv.record(DESTROY, 9, None, 5 * SECOND);
-        assert_eq!(inv.reading(server, 0, 10 * SECOND).0, UuCaptureEvidence::Unknown);
+        assert_eq!(
+            inv.reading(server, 0, 10 * SECOND).0,
+            UuCaptureEvidence::Unknown
+        );
         assert!(!consumer.ended);
         assert!(consumer.by_pid.len() <= 8);
     }
@@ -464,14 +481,34 @@ mod tests {
     #[test]
     fn a_recycled_pid_requires_fresh_frames_and_cannot_prove_a_complete_stop() {
         let mut consumer = Consumer::default();
-        consumer.for_event(17).unwrap().record(FRAME, 7, None, SECOND);
-        let server = ServerGeneration { pid: 17, created: 2 * SECOND };
+        consumer
+            .for_event(17)
+            .unwrap()
+            .record(FRAME, 7, None, SECOND);
+        let server = ServerGeneration {
+            pid: 17,
+            created: 2 * SECOND,
+        };
         let inv = consumer.for_server(server, 3 * SECOND);
-        assert_eq!(inv.reading(server, 0, 3 * SECOND).0, UuCaptureEvidence::Unknown);
+        assert_eq!(
+            inv.reading(server, 0, 3 * SECOND).0,
+            UuCaptureEvidence::Unknown
+        );
         inv.record(FRAME, 8, None, 4 * SECOND);
-        assert_eq!(inv.reading(server, 0, 4 * SECOND), (UuCaptureEvidence::Active { generation: 2 * SECOND }, None));
+        assert_eq!(
+            inv.reading(server, 0, 4 * SECOND),
+            (
+                UuCaptureEvidence::Active {
+                    generation: 2 * SECOND
+                },
+                None
+            )
+        );
         inv.record(DESTROY, 8, None, 5 * SECOND);
-        assert_eq!(inv.reading(server, 0, 10 * SECOND).0, UuCaptureEvidence::Unknown);
+        assert_eq!(
+            inv.reading(server, 0, 10 * SECOND).0,
+            UuCaptureEvidence::Unknown
+        );
     }
     #[test]
     #[ignore = "requires a Windows token with ETW real-time session rights"]

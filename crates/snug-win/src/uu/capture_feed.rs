@@ -234,8 +234,13 @@ pub(super) fn server_generation(pid: i32) -> Option<ServerGeneration> {
     let mut image = vec![0u16; 32768];
     let mut length = image.len() as u32;
     unsafe {
-        windows::Win32::System::Threading::QueryFullProcessImageNameW(handle,
-            windows::Win32::System::Threading::PROCESS_NAME_WIN32, windows::core::PWSTR(image.as_mut_ptr()), &mut length).ok()?;
+        windows::Win32::System::Threading::QueryFullProcessImageNameW(
+            handle,
+            windows::Win32::System::Threading::PROCESS_NAME_WIN32,
+            windows::core::PWSTR(image.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()?;
     }
     let path = String::from_utf16_lossy(&image[..length as usize]);
     if !path
