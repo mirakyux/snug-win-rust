@@ -411,6 +411,92 @@ fn real_owned_ipc_multimode_create_replace_release_uses_actual_edid() {
     assert!(LIVE.lock().unwrap().is_empty());
 }
 
+fn assert_edid_name(bytes: &[u8], baseline: &[u8], name: &[u8; 13], serial: u32) {
+    assert_eq!(&bytes[..95], &baseline[..95]);
+    assert_eq!(&bytes[95..108], name);
+    assert_eq!(&bytes[108..127], &baseline[108..127]);
+    assert_eq!(Edid::get_serial(bytes).unwrap(), serial);
+    assert_eq!(bytes.iter().map(|b| u32::from(*b)).sum::<u32>() % 256, 0);
+}
+
+#[test]
+fn real_owned_ipc_creates_two_distinct_edid_names_and_publishes_renamed_screen_on_rebuild() {
+    reset_owned();
+    let mut first = data();
+    first.name = Some("snug1".into());
+    let second = Monitor {
+        id: 2,
+        name: Some("Studio Screen".into()),
+        ..data()
+    };
+    assert_eq!(snug_reserve(OWNER, 1), SnugUpdateResult::Applied);
+    assert_eq!(snug_reserve(OWNER, 2), SnugUpdateResult::Applied);
+    assert_eq!(
+        snug_create(OWNER, vec![first.clone(), second]),
+        SnugUpdateResult::Applied
+    );
+
+    first.name = Some(" snug2 ".into());
+    assert_eq!(
+        snug_replace(OWNER, vec![first.clone()]),
+        SnugUpdateResult::Applied
+    );
+    assert_eq!(EDID_CAPTURES.lock().unwrap().len(), 2);
+
+    first.modes[0].width = 1600;
+    first.modes[0].height = 900;
+    assert_eq!(snug_replace(OWNER, vec![first]), SnugUpdateResult::Applied);
+    let captured = EDID_CAPTURES.lock().unwrap().clone();
+    assert_eq!(
+        captured.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [1, 2, 1]
+    );
+    assert_edid_name(
+        &captured[0].1,
+        &Edid::generate_with(1),
+        b"snug1\n       ",
+        1,
+    );
+    assert_edid_name(&captured[1].1, &Edid::generate_with(2), b"Studio Screen", 2);
+    assert_edid_name(
+        &captured[2].1,
+        &Edid::generate_for_mode(1, 1600, 900, 60),
+        b"snug2\n       ",
+        1,
+    );
+}
+
+#[test]
+fn real_native_edid_name_preserves_timing_fallback_and_legacy_default() {
+    let baseline = Edid::generate_with(1);
+    for name in [
+        None,
+        Some("  "),
+        Some("abcdefghijklmn"),
+        Some("屏幕"),
+        Some("bad\nname"),
+    ] {
+        let mut ctx = reset();
+        MONITOR_MODES.lock().unwrap()[0].data.name = name.map(str::to_owned);
+        ctx.create_monitor(1).unwrap();
+        assert_eq!(EDID_CAPTURES.lock().unwrap()[0].1, baseline);
+    }
+
+    let mut ctx = reset();
+    let mut monitor = data();
+    monitor.name = Some("snug7".into());
+    monitor.modes[0].width = 7680;
+    monitor.modes[0].height = 4320;
+    MONITOR_MODES.lock().unwrap()[0].data = monitor;
+    ctx.create_monitor(1).unwrap();
+    assert_edid_name(
+        &EDID_CAPTURES.lock().unwrap()[0].1,
+        &baseline,
+        b"snug7\n       ",
+        1,
+    );
+}
+
 #[test]
 fn real_ipc_validation_still_rejects_invalid_contract_before_native_calls() {
     for (width, height, rates) in [

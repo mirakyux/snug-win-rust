@@ -81,6 +81,25 @@ impl Edid {
         edid
     }
 
+    pub fn set_monitor_name(edid: &mut [u8], name: &str) {
+        let name = name.trim().as_bytes();
+        // The existing 0xFC descriptor has a 13-byte text payload.
+        let payload = &mut edid[95..108];
+        if name.is_empty()
+            || name.len() > payload.len()
+            || name.iter().any(|byte| !(b' '..=b'~').contains(byte))
+        {
+            return;
+        }
+        let (text, padding) = payload.split_at_mut(name.len());
+        text.copy_from_slice(name);
+        if let Some((terminator, spaces)) = padding.split_first_mut() {
+            *terminator = b'\n';
+            spaces.fill(b' ');
+        }
+        Self::gen_checksum(edid);
+    }
+
     fn preferred_dtd(width: u32, height: u32, refresh: u32) -> Option<([u8; 18], u8)> {
         // DTD active/blanking fields are 12-bit, pixel clock is 16-bit in 10kHz.
         // Legal IPC modes outside these limits still use the original EDID.

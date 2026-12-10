@@ -1,6 +1,6 @@
 //! snug —— SnugWin 的 Rust 重写（托盘程序 + 手机屏界面）。
 //!
-//! 阶段：核心逻辑层与虚拟屏管道已移植；显示配置、搬窗、钩子等平台层由 `snug-win` 逐步补齐。
+//! 此入口负责命令分发、权限检查、单实例和界面启动；平台副作用由 `snug-win` 实现。
 //! 屏幕按用户指定的分辨率工作；旧机型资料只用于读取和迁移历史配置。
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
@@ -24,22 +24,19 @@ mod rustdesk_session;
 mod settings;
 mod theme;
 mod shots;
+mod startup;
 mod tray;
 mod ui;
 
-use std::fs::File;
-
 use eframe::egui;
-use snug_core::{AppConfig, Paths};
-#[cfg(test)]
-use snug_core::PhoneCatalog;
+use snug_core::Paths;
 
 fn main() -> eframe::Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|arg| matches!(arg.as_str(), "--check-remote" | "--dump-remote")) {
         std::process::exit(remote_check::run(&arguments));
     }
-    let preview_settings = arguments.iter().find_map(|argument| phone_settings_preview(argument));
+    let preview_settings = arguments.iter().find_map(|argument| startup::phone_settings_preview(argument));
     let preview_all = arguments.iter().any(|argument| argument == "--preview-all");
     let preview_pins = arguments.iter().any(|argument| argument == "--preview-pins");
     let preview_desktop_settings = arguments.iter().any(|argument| argument == "--preview-desktop-settings");
@@ -58,7 +55,7 @@ fn main() -> eframe::Result<()> {
         || preview_output.is_some()
         || arguments.iter().any(|argument| argument == "--preview");
     let preview_requested = phone_preview_requested || preview_desktop_settings;
-    let start_minimized = has_minimized_flag(arguments.iter().cloned());
+    let start_minimized = startup::has_minimized_flag(arguments.iter().cloned());
     let update_mode = arguments.as_slice() == [snug_win::apps::UPDATE_MODE_ARG];
     let isolated = std::env::var_os("SNUGWIN_HOME").is_some();
     match privileged::dispatch(&arguments) {
@@ -82,8 +79,8 @@ fn main() -> eframe::Result<()> {
     }
     let elevated = snug_win::elevation::try_is_elevated()
         .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
-    match startup_permission(elevated, start_minimized, preview_requested || isolated, update_mode) {
-        StartupPermission::Elevate => {
+    match startup::startup_permission(elevated, start_minimized, preview_requested || isolated, update_mode) {
+        startup::StartupPermission::Elevate => {
             match snug_win::restart_elevated(&arguments) {
                 Ok(()) => return Ok(()),
                 Err(error) if (error.code().0 as u32 & 0xffff) == 5 => return Ok(()),
@@ -93,12 +90,12 @@ fn main() -> eframe::Result<()> {
                 }
             }
         }
-        StartupPermission::RejectElevatedUpdate => {
+        startup::StartupPermission::RejectElevatedUpdate => {
             snug_win::elevation::show_error_dialog("请从普通权限的桌面打开更新模式。");
             return Ok(());
         }
-        StartupPermission::SkipOrdinaryBackground => return Ok(()),
-        StartupPermission::Continue => {}
+        startup::StartupPermission::SkipOrdinaryBackground => return Ok(()),
+        startup::StartupPermission::Continue => {}
     }
     let paths = Paths::default();
     if let Err(err) = paths.ensure_dirs() {
@@ -120,7 +117,7 @@ fn main() -> eframe::Result<()> {
     crate::info!("SnugWin (Rust) 启动 v{}", snug_core::version::APP_VERSION);
     crate::info!("进程权限：{}", if elevated { "管理员" } else { "普通用户" });
 
-    let _instance_guard = match acquire_single_instance(&paths, update_mode) {
+    let _instance_guard = match startup::acquire_single_instance(&paths, update_mode) {
         Some(guard) => guard,
         None => {
             crate::warn!("已有实例在运行，本次退出");
@@ -161,7 +158,7 @@ fn main() -> eframe::Result<()> {
 
     crate::debug!("数据目录 {}", paths.data_dir().display());
 
-    let mut config = load_config(&paths);
+    let mut config = startup::load_config(&paths, !preview_requested && !update_mode);
     if arguments.iter().any(|arg| arg == "--uu-super-screen") {
         config.use_uu_super_screen = true;
         config.windows_primary_screen = None;
@@ -214,7 +211,7 @@ fn main() -> eframe::Result<()> {
         "Snug",
         options,
         Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx)?;
+            embedded_fonts::install(&cc.egui_ctx)?;
             let repaint_ctx = cc.egui_ctx.clone();
             // 托盘、退出请求和搬窗仍由主线程处理。egui 会合并未消费的重绘请求，
             // 心跳因此还向本进程窗口异步投递原生重绘，避免撤屏后一直等不到下一帧。
@@ -278,261 +275,4 @@ fn main() -> eframe::Result<()> {
     }
     logging::shutdown();
     result
-}
-
-fn phone_settings_preview(argument: &str) -> Option<settings::SettingsTab> {
-    let tab = match argument {
-        "--preview-settings" => "",
-        other => other.strip_prefix("--preview-settings=")?,
-    };
-    Some(match tab {
-        "general" => settings::SettingsTab::Home,
-        "interaction" => settings::SettingsTab::Gestures,
-        "diagnostics" => settings::SettingsTab::Diagnostics,
-        _ => settings::SettingsTab::Screens,
-    })
-}
-
-fn load_config(paths: &Paths) -> AppConfig {
-    let file = paths.config_file();
-    match std::fs::read_to_string(&file) {
-        Ok(json) => {
-            let cfg = AppConfig::from_json_or_default(&json);
-            crate::info!("已读取配置 {}", file.display());
-            cfg
-        }
-        Err(_) => {
-            crate::info!("首次运行：使用默认配置");
-            AppConfig::default()
-        }
-    }
-}
-
-#[cfg(test)]
-fn load_catalog_from(external: Option<&std::path::Path>) -> Option<PhoneCatalog> {
-    if let Some(path) = external.filter(|path| path.exists()) {
-        match PhoneCatalog::load_from_file(path) {
-            Ok(catalog) => {
-                crate::info!(
-                    "外部机型库已加载：{} 个品牌 / {} 款机型",
-                    catalog.brands.len(),
-                    catalog.models().count()
-                );
-                return Some(catalog);
-            }
-            Err(err) => crate::warn!("机型库读取失败 {}：{err}，改用内置库", path.display()),
-        }
-    }
-
-    match PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json")) {
-        Ok(catalog) => {
-            crate::info!(
-                "内置机型库已加载：{} 个品牌 / {} 款机型",
-                catalog.brands.len(),
-                catalog.models().count()
-            );
-            Some(catalog)
-        }
-        Err(err) => {
-            crate::warn!("内置机型库读取失败：{err}");
-            None
-        }
-    }
-}
-
-/// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
-fn install_fonts(ctx: &egui::Context) -> std::io::Result<()> {
-    ctx.on_end_pass("snug-viewport-font-atlas", std::sync::Arc::new(embedded_fonts::sync_viewport_font_atlas));
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyhl.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-        r"C:\Windows\Fonts\Deng.ttf",
-    ];
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let fonts = embedded_fonts::definitions(Some(bytes))?;
-        ctx.set_fonts(fonts);
-        crate::info!("已加载中文字体：{path}");
-        return Ok(());
-    }
-    crate::warn!("没有找到可用的中文字体，界面中文可能显示为方块");
-    // Keep bundled Latin and symbol fallback available without OS fonts.
-    ctx.set_fonts(embedded_fonts::definitions(None)?);
-    Ok(())
-}
-
-/// 单实例：持有数据目录下的锁文件句柄。
-fn acquire_single_instance(paths: &Paths, wait_for_update_handoff: bool) -> Option<File> {
-    let lock_path = paths.data_dir().join("snug.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .ok()?;
-    let started = std::time::Instant::now();
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Some(file),
-            Err(std::fs::TryLockError::WouldBlock)
-                if wait_for_update_handoff
-                    && started.elapsed() < std::time::Duration::from_secs(20) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum StartupPermission {
-    Continue,
-    Elevate,
-    SkipOrdinaryBackground,
-    RejectElevatedUpdate,
-}
-
-fn startup_permission(
-    elevated: bool,
-    minimized: bool,
-    preview_or_isolated: bool,
-    update: bool,
-) -> StartupPermission {
-    if elevated && update {
-        StartupPermission::RejectElevatedUpdate
-    } else if elevated || preview_or_isolated || update {
-        StartupPermission::Continue
-    } else if minimized {
-        // A legacy standard-permission logon task must neither prompt nor occupy the GUI lock.
-        StartupPermission::SkipOrdinaryBackground
-    } else {
-        StartupPermission::Elevate
-    }
-}
-/// 命令行里有没有 `--minimized`。
-///
-/// C# 用 `StringComparison.OrdinalIgnoreCase` 比，这里也一样：计划任务里写的是小写，
-/// 但有人手动拼 `--MINIMIZED` 也应当认。
-fn has_minimized_flag(args: impl IntoIterator<Item = String>) -> bool {
-    args.into_iter().any(|arg| arg.eq_ignore_ascii_case("--minimized"))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mobile_settings_preview_flags_do_not_select_the_desktop_window() {
-        use crate::settings::SettingsTab;
-        assert_eq!(super::phone_settings_preview("--preview-settings"), Some(SettingsTab::Screens));
-        assert_eq!(super::phone_settings_preview("--preview-settings=general"), Some(SettingsTab::Home));
-        assert_eq!(super::phone_settings_preview("--preview"), None);
-        assert_eq!(super::phone_settings_preview("--preview-desktop-settings"), None);
-    }
-    use super::{has_minimized_flag, load_catalog_from};
-
-    #[test]
-    fn manual_launch_requests_elevation_but_login_preview_and_update_do_not() {
-        use super::{StartupPermission::*, startup_permission};
-        assert_eq!(startup_permission(false, false, false, false), Elevate);
-        assert_eq!(startup_permission(true, false, false, false), Continue);
-        assert_eq!(startup_permission(false, true, false, false), SkipOrdinaryBackground);
-        assert_eq!(startup_permission(true, true, false, false), Continue);
-        assert_eq!(startup_permission(false, false, true, false), Continue);
-        assert_eq!(startup_permission(false, false, false, true), Continue);
-        assert_eq!(startup_permission(true, false, false, true), RejectElevatedUpdate);
-    }
-
-    struct CatalogDirectory(std::path::PathBuf);
-
-    impl CatalogDirectory {
-        fn new() -> Self {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "snug-catalog-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            ));
-            std::fs::create_dir(&path).expect("isolated catalog directory");
-            Self(path)
-        }
-
-        fn file(&self) -> std::path::PathBuf {
-            self.0.join("phone-models.json")
-        }
-    }
-
-    impl Drop for CatalogDirectory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.file());
-            let _ = std::fs::remove_dir(&self.0);
-        }
-    }
-
-    #[test]
-    fn catalog_embedded_is_available_without_external_files() {
-        let directory = CatalogDirectory::new();
-        let missing = directory.file();
-        assert!(!missing.exists());
-        for catalog in [load_catalog_from(None), load_catalog_from(Some(&missing))] {
-            let catalog = catalog.expect("embedded catalog requires no runtime source path");
-            assert_eq!(catalog.models().count(), 853);
-            for kind in [
-                snug_core::phone_models::DeviceKind::Phone,
-                snug_core::phone_models::DeviceKind::Tablet,
-                snug_core::phone_models::DeviceKind::Computer,
-            ] {
-                assert!(catalog.models().any(|model| model.kind == kind));
-            }
-        }
-        assert!(std::fs::read_dir(&directory.0).expect("empty directory").next().is_none());
-    }
-
-    #[test]
-    fn catalog_external_file_overrides_the_embedded_catalog() {
-        let directory = CatalogDirectory::new();
-        let path = directory.file();
-        let json = r#"{"brands":[{"name":"Custom","models":[{"name":"Test phone","screen":[1080,1920]}]}]}"#;
-        std::fs::write(&path, json).expect("external override");
-
-        let catalog = load_catalog_from(Some(&path)).expect("external catalog");
-
-        assert_eq!(catalog.models().count(), 1);
-        assert!(catalog.find_model("Custom Test phone").is_some());
-        assert_eq!(std::fs::read_to_string(path).expect("unchanged override"), json);
-    }
-
-    #[test]
-    fn catalog_invalid_external_file_falls_back_to_embedded_catalog() {
-        let directory = CatalogDirectory::new();
-        let path = directory.file();
-        for invalid in ["not JSON", "{}"] {
-            std::fs::write(&path, invalid).expect("invalid external override");
-
-            let catalog = load_catalog_from(Some(&path)).expect("embedded fallback");
-
-            assert_eq!(catalog.models().count(), 853);
-            assert_eq!(std::fs::read_to_string(&path).expect("unchanged override"), invalid);
-        }
-    }
-
-    #[test]
-    fn minimized_flag_is_recognized_regardless_of_case() {
-        assert!(has_minimized_flag(["--minimized".to_string()]));
-        assert!(has_minimized_flag(["--MINIMIZED".to_string()]));
-        assert!(has_minimized_flag(["--Minimized".to_string()]));
-    }
-
-    #[test]
-    fn minimized_flag_needs_other_args_to_be_ignored() {
-        assert!(!has_minimized_flag(Vec::new()));
-        assert!(!has_minimized_flag(["--other".to_string(), "minimized".to_string()]));
-        assert!(has_minimized_flag([
-            "--other".to_string(),
-            "--minimized".to_string()
-        ]));
-    }
 }
