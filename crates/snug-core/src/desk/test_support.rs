@@ -1025,6 +1025,7 @@ impl DeskSetHarness {
         ScreenWish {
             id: id.to_string(),
             name: id.to_string(),
+            display_name: id.to_string(),
             device: crate::phone_models::PhoneChoice::standard(),
             orientation: crate::phone_models::ScreenOrientation::Portrait,
             fit: ScreenFit::standard(),
@@ -1042,6 +1043,7 @@ impl DeskSetHarness {
         ScreenWish {
             id: id.to_string(),
             name: id.to_string(),
+            display_name: id.to_string(),
             device: crate::phone_models::PhoneChoice::standard_computer(),
             orientation: crate::phone_models::ScreenOrientation::Landscape,
             fit: ScreenFit::from_device(

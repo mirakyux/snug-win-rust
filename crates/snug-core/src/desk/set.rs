@@ -145,6 +145,7 @@ impl DeskSet {
         for wish in wishes {
             let key = DeskHub::key(&wish.id);
             if let Some(existing) = self.desks.get(&key) {
+                existing.set_display_name(wish.display_name);
                 existing.update_wish(wish.name, wish.fit, wish.behavior);
                 existing.set_wanted(true);
                 continue;
@@ -160,6 +161,7 @@ impl DeskSet {
                 wish.fit,
                 wish.id,
                 wish.name,
+                Some(wish.display_name),
                 wish.behavior,
                 self.forwarded_events(),
                 None,
@@ -227,7 +229,7 @@ impl DeskSet {
             let _desk = Desk::spawn(
                 &self.lane, self.books.clone(), self.displays.clone(), self.windows.clone(), self.apps.clone(),
                 &self.paths, self.timeline.clone(), crate::screen_fit::ScreenFit::standard(),
-                id, "残留窗口恢复", ScreenBehavior::TouchScreen, self.forwarded_events(), None,
+                id, "残留窗口恢复", None, ScreenBehavior::TouchScreen, self.forwarded_events(), None,
             );
             self.lane.run(move |hub: &mut DeskHub| hub.remove(&key));
         }

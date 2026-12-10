@@ -291,19 +291,23 @@ impl DeviceContext {
     pub fn create_monitor(&mut self, index: u32) -> Result<(), ContextError> {
         let mut attr = MonitorContext::object_attributes();
 
-        // Copy only the preferred tuple; IddCx may reenter MONITOR_MODES below.
-        let preferred = {
+        // Snapshot the EDID inputs; IddCx may reenter MONITOR_MODES below.
+        let (preferred, name) = {
             let lock = MONITOR_MODES
                 .lock()
                 .map_err(|_| anyhow!("Failed to lock mutex"))?;
-            lock.iter()
+            let monitor = lock
+                .iter()
                 .find(|monitor| monitor.data.id == index)
-                .and_then(|monitor| monitor.data.modes.first())
+                .map(|monitor| &monitor.data);
+            let preferred = monitor
+                .and_then(|monitor| monitor.modes.first())
                 .and_then(|mode| {
                     mode.refresh_rates
                         .first()
                         .map(|refresh| (mode.width, mode.height, *refresh))
-                })
+                });
+            (preferred, monitor.and_then(|monitor| monitor.name.clone()))
         };
         // Retain the serial identity and every advertised mode/rate, even when
         // the first tuple cannot fit a preferred EDID detailed timing descriptor.
@@ -311,6 +315,9 @@ impl DeviceContext {
             || Edid::generate_with(index),
             |(width, height, refresh)| Edid::generate_for_mode(index, width, height, refresh),
         );
+        if let Some(name) = name {
+            Edid::set_monitor_name(&mut edid, &name);
+        }
 
         let mut monitor_info = IDDCX_MONITOR_INFO {
             #[allow(clippy::cast_possible_truncation)]
