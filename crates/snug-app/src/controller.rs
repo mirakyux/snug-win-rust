@@ -991,7 +991,7 @@ impl Controller {
         match_uu_device_screen(&self.config.lock().ok()?.effective_screens(), &device.1)
     }
 
-    /// 所有已启用屏幕的 `(id, 名字)`，按配置顺序。
+    /// 所有已启用屏幕的 `(id, 界面名 · Windows/UU 显示名)`，按配置顺序。
     pub fn enabled_screens(&self) -> Vec<(String, String)> {
         let Ok(config) = self.config.lock() else {
             return Vec::new();
@@ -1000,7 +1000,10 @@ impl Controller {
             .effective_screens()
             .into_iter()
             .filter(|screen| screen.enabled)
-            .map(|screen| (screen.id, screen.name))
+            .map(|screen| {
+                let label = screen_label(&screen);
+                (screen.id, label)
+            })
             .collect()
     }
 
@@ -1535,6 +1538,10 @@ fn panel_recovery_bounds(state: &DeskState, frame: Rect, screen: Rect) -> Option
         .then_some(screen)
 }
 
+fn screen_label(screen: &snug_core::ScreenConfig) -> String {
+    format!("{} · {}", screen.name, screen.effective_display_name())
+}
+
 fn should_apply_screen_policy(
     authorization_pending: bool,
     startup_recovered: bool,
@@ -1675,6 +1682,21 @@ fn reconcile_primary_selection(
 mod tests {
 
     use super::{UuReading, panel_recovery_bounds, read_uu_sample};
+
+    #[test]
+    fn screen_labels_pair_the_configured_name_with_the_windows_display_name() {
+        let mut screen = snug_core::ScreenConfig::legacy_phone(
+            snug_core::PhoneChoice::standard(),
+            true,
+        );
+        assert_eq!(super::screen_label(&screen), format!("{} · snug1", screen.name));
+
+        screen.display_number = 2;
+        assert_eq!(super::screen_label(&screen), format!("{} · snug2", screen.name));
+
+        screen.display_name = Some("Desk".into());
+        assert_eq!(super::screen_label(&screen), format!("{} · Desk", screen.name));
+    }
 
     #[test]
     fn closing_the_primary_waits_for_restore_and_respects_reselection() {

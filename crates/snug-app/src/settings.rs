@@ -1284,7 +1284,8 @@ impl SettingsWindow {
                                         .truncate(),
                                 );
                                 let summary = format!(
-                                    "{} · {} · {}",
+                                    "{} · {} · {} · {}",
+                                    screen.effective_display_name(),
                                     screen.device.kind.display_name(),
                                     screen_spec_text(screen),
                                     if screen.enabled {
@@ -1361,12 +1362,14 @@ impl SettingsWindow {
             return;
         }
         let screens = cfg.effective_screens();
-        let enabled = screens.iter().enumerate().filter(|(_, s)| s.enabled);
+        let enabled = screens.iter().filter(|screen| screen.enabled);
         let mut selected = cfg.windows_primary_screen.clone();
-        let option_label = |index: usize, s: &ScreenConfig| format!("{} · {}", index + 1, s.name);
+        let option_label = |screen: &ScreenConfig| {
+            format!("{} · {}", screen.effective_display_name(), screen.name)
+        };
         let label = enabled.clone()
-            .find(|(_, s)| selected.as_deref() == Some(&s.id))
-            .map_or_else(|| "不指定".to_owned(), |(i, s)| option_label(i, s));
+            .find(|screen| selected.as_deref() == Some(&screen.id))
+            .map_or_else(|| "不指定".to_owned(), option_label);
         ui.label("Windows 系统主屏");
         let mode_off = cfg.phone_screen_mode() == PhoneScreenMode::Off;
         let has_screen = enabled.clone().next().is_some();
@@ -1386,8 +1389,12 @@ impl SettingsWindow {
                 .truncate()
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut selected, None, "不指定");
-                    for (index, screen) in enabled {
-                        ui.selectable_value(&mut selected, Some(screen.id.clone()), option_label(index, screen));
+                    for screen in enabled {
+                        ui.selectable_value(
+                            &mut selected,
+                            Some(screen.id.clone()),
+                            option_label(screen),
+                        );
                     }
                 });
         });
@@ -2254,6 +2261,8 @@ mod tests {
         let mut cfg = standard().sanitize();
         let before = cfg.clone();
         let mut output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains("snug1 ·"))));
         for (label, tab) in [
             ("交互", SettingsTab::Gestures),
             ("通用", SettingsTab::Home),
@@ -2280,7 +2289,7 @@ mod tests {
             let mut cfg = standard().sanitize();
             let before = cfg.clone();
             let screen = cfg.effective_screens().remove(0);
-            let option = format!("1 · {}", screen.name);
+            let option = format!("{} · {}", screen.effective_display_name(), screen.name);
             window.status.windows_primary_status = Some("当前驱动无法确认目标屏幕".into());
             let width = if desktop { 760.0 } else { 320.0 };
             let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
