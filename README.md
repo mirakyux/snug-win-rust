@@ -163,6 +163,6 @@ cargo test --workspace --locked
 cargo build --release -p snug-app --locked
 ```
 
-上述构建生成 `target/release/snug.exe`，默认不内嵌驱动。发布用的单文件 EXE 还需要与源码匹配的签名驱动归档。[驱动构建](driver/README.md) · [打包与发布](docs/release.md) · [停用和移除](docs/usage.md#停用和移除)
+上述构建生成 `target/release/snug.exe`，默认不内嵌驱动。发布用的单文件 EXE 还需要与源码匹配的签名驱动归档。[代码目录与职责](docs/code-structure.md) · [驱动构建](driver/README.md) · [打包与发布](docs/release.md) · [停用和移除](docs/usage.md#停用和移除)
 
 应用和仓库维护的虚拟显示驱动采用 MIT 许可。感谢 [Snug 原项目](https://github.com/zephyr4123/snug) 提供的设计与实现参考。[许可证](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)

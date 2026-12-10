@@ -788,11 +788,10 @@ mod tests {
     }
 
     #[test]
-    fn real_catalog_asset_loads() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/phone-models.json");
-        let cat = PhoneCatalog::load_from_file(path).expect("real catalog");
+    fn bundled_catalog_contains_phone_tablet_and_computer_models() {
+        let cat = PhoneCatalog::bundled();
         assert!(cat.brands.len() >= 10, "brands={}", cat.brands.len());
-        assert!(cat.models().count() >= 800, "models={}", cat.models().count());
+        assert_eq!(cat.models().count(), 853);
         assert!(cat.find_model("Apple iPhone 17 Pro Max").is_some());
 
         // v1.3 的机型库分段：手机 / 平板 / 电脑都要有，否则 C# 那边选不到平板/副屏。
