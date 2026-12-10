@@ -23,6 +23,7 @@ pub enum ScreenBehavior {
 pub struct ScreenWish {
     pub id: String,
     pub name: String,
+    pub display_name: String,
     pub device: PhoneChoice,
     pub orientation: ScreenOrientation,
     pub fit: ScreenFit,
@@ -68,6 +69,7 @@ impl ScreenPlan {
             .map(|screen| ScreenWish {
                 fit: Self::fit_of(&screen),
                 behavior: screen.effective_behavior(),
+                display_name: screen.effective_display_name(),
                 id: screen.id,
                 name: screen.name,
                 device: screen.device,
@@ -189,6 +191,8 @@ mod tests {
             device: computer(),
             enabled: true,
             name: "副屏".into(),
+            display_name: None,
+            display_number: 0,
             resolution: None,
             alternate_resolution: None,
             behavior: None,

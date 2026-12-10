@@ -17,11 +17,14 @@ pub(crate) fn phone_settings_preview(argument: &str) -> Option<crate::settings::
     })
 }
 
-pub(crate) fn load_config(paths: &Paths) -> AppConfig {
+pub(crate) fn load_config(paths: &Paths, persist_migrations: bool) -> AppConfig {
     let file = paths.config_file();
     match std::fs::read_to_string(&file) {
         Ok(json) => {
-            let cfg = AppConfig::from_json_or_default(&json);
+            let (cfg, migrated) = AppConfig::from_json_with_migrations(&json);
+            if migrated && persist_migrations && let Err(error) = cfg.save(&file) {
+                crate::warn!("无法保存显示器自动编号 {}：{error}", file.display());
+            }
             crate::info!("已读取配置 {}", file.display());
             cfg
         }
@@ -97,8 +100,30 @@ pub(crate) fn has_minimized_flag(args: impl IntoIterator<Item = String>) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        StartupPermission, has_minimized_flag, phone_settings_preview, startup_permission,
+        StartupPermission, has_minimized_flag, load_config, phone_settings_preview, startup_permission,
     };
+
+    #[test]
+    fn normal_startup_persists_migrated_display_numbers() {
+        let dir = std::env::temp_dir().join(format!("snug-display-name-{}", snug_core::config::new_guid()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = snug_core::Paths::with_data_dir(&dir);
+        let file = paths.config_file();
+        let legacy = r#"{"Screens":[{"Id":"phone","Enabled":false},{"Id":"tablet"}]}"#;
+        std::fs::write(&file, legacy).unwrap();
+
+        let preview = load_config(&paths, false);
+        assert_eq!(preview.effective_screens()[1].effective_display_name(), "snug2");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), legacy);
+
+        let startup = load_config(&paths, true);
+        let migrated = std::fs::read_to_string(&file).unwrap();
+        let (restored, needs_migration) = snug_core::AppConfig::from_json_with_migrations(&migrated);
+        assert!(!needs_migration);
+        assert_eq!(startup, restored);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn mobile_settings_preview_flags_do_not_select_the_desktop_window() {

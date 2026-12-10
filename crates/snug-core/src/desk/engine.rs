@@ -345,6 +345,7 @@ struct DeskShared {
     /// 屏身份（C# `PhoneDesk` 的 `_screenId` / `_screenName` / `_behavior`）。
     screen_id: String,
     screen_name: Mutex<String>,
+    display_name: Mutex<Option<String>>,
     requested_behavior: Mutex<ScreenBehavior>,
     events: DeskEvents,
 }
@@ -822,6 +823,7 @@ impl Desk {
             fit,
             ScreenConfig::LEGACY_PHONE_ID,
             PHONE_SCREEN_NAME,
+            None,
             ScreenBehavior::TouchScreen,
             events,
             Some(owner),
@@ -843,6 +845,7 @@ impl Desk {
         fit: ScreenFit,
         screen_id: impl Into<String>,
         screen_name: impl Into<String>,
+        display_name: Option<String>,
         behavior: ScreenBehavior,
         events: DeskEvents,
         owner: Option<Arc<HubOwner>>,
@@ -875,6 +878,7 @@ impl Desk {
             books,
             screen_id: screen_id.clone(),
             screen_name: Mutex::new(screen_name),
+            display_name: Mutex::new(display_name),
             requested_behavior: Mutex::new(behavior),
             events,
         });
@@ -926,6 +930,10 @@ impl Desk {
     /// 屏名（C# `ScreenName`），可用 [`Self::update_wish`] 改。
     pub fn screen_name(&self) -> String {
         self.inner.shared.screen_name.lock().expect("screen name").clone()
+    }
+
+    pub(crate) fn set_display_name(&self, name: String) {
+        *self.inner.shared.display_name.lock().expect("display name") = Some(name);
     }
 
     /// 这块屏是触屏还是电脑副屏（C# `Behavior`）。
@@ -1650,7 +1658,8 @@ impl DeskCore {
             before
         });
         let fit = self.fit();
-        let name = self.shared.screen_name.lock().expect("screen name").clone();
+        let display_name = self.shared.display_name.lock().expect("display name").clone();
+        let name = display_name.unwrap_or_else(|| self.shared.screen_name.lock().expect("screen name").clone());
         match self.shared.displays.create_named(fit, &name) {
             Ok(id) => {
                 self.display = Some(PendingDisplay { id, born_at: self.now() });

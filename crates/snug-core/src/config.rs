@@ -144,6 +144,10 @@ pub struct ScreenConfig {
     pub device: PhoneChoice,
     pub enabled: bool,
     pub name: String,
+    /// Optional Windows/UU monitor name. An empty field uses `display_number`.
+    pub display_name: Option<String>,
+    /// Stable automatic name slot. Zero is unassigned until AppConfig sanitizes the list.
+    pub display_number: u16,
     pub resolution: Option<ScreenResolution>,
     /// Last explicitly applied pixel size in the other direction.
     pub alternate_resolution: Option<ScreenResolution>,
@@ -163,6 +167,8 @@ impl ScreenConfig {
             device: phone.with_kind(DeviceKind::Phone),
             enabled,
             name: PHONE_SCREEN_NAME.to_string(),
+            display_name: None,
+            display_number: 1,
             resolution: Some(ScreenResolution::DEFAULT),
             alternate_resolution: None,
             behavior: None,
@@ -172,6 +178,14 @@ impl ScreenConfig {
 
     pub fn effective_behavior(&self) -> ScreenBehavior {
         self.behavior.unwrap_or_else(|| ScreenPlan::behavior_of(self.device.kind))
+    }
+
+    pub fn automatic_display_name(&self) -> String {
+        automatic_display_name(self.display_number.max(1))
+    }
+
+    pub fn effective_display_name(&self) -> String {
+        self.display_name.clone().unwrap_or_else(|| self.automatic_display_name())
     }
 
     pub fn default_resolution_for_editor(&self, orientation: ScreenOrientation) -> ScreenResolution {
@@ -232,6 +246,8 @@ impl ScreenConfig {
             device,
             enabled,
             name,
+            display_name,
+            display_number,
             resolution,
             alternate_resolution,
             behavior,
@@ -271,6 +287,8 @@ impl ScreenConfig {
             device,
             enabled,
             name,
+            display_name: display_name.as_deref().and_then(|name| parse_display_name(name).ok()).flatten(),
+            display_number,
             resolution,
             alternate_resolution,
             behavior,
@@ -287,10 +305,67 @@ impl Default for ScreenConfig {
             device: PhoneChoice::standard(),
             enabled: true,
             name: PHONE_SCREEN_NAME.to_string(),
+            display_name: None,
+            display_number: 0,
             resolution: Some(ScreenResolution::DEFAULT),
             alternate_resolution: None,
             behavior: None,
             fit_remote: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayNameError {
+    InvalidCharactersOrLength,
+    InUse,
+}
+
+fn parse_display_name(input: &str) -> Result<Option<String>, DisplayNameError> {
+    let name = input.trim();
+    if name.is_empty() {
+        Ok(None)
+    } else if name.len() <= 13 && name.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+        Ok(Some(name.to_owned()))
+    } else {
+        Err(DisplayNameError::InvalidCharactersOrLength)
+    }
+}
+
+fn automatic_display_name(number: u16) -> String {
+    format!("snug{number}")
+}
+
+fn next_display_number(screens: &[ScreenConfig]) -> u16 {
+    (1..=u16::MAX).find(|&number| {
+        let name = automatic_display_name(number);
+        screens.iter().all(|screen| {
+            screen.display_number != number
+                && !screen.display_name.as_deref().is_some_and(|custom| custom.eq_ignore_ascii_case(&name))
+        })
+    }).expect("at most four screens can reserve numbers and names")
+}
+
+fn sanitize_display_names(screens: &mut [ScreenConfig]) {
+    let mut numbers = HashSet::new();
+    for screen in screens.iter_mut() {
+        if screen.display_number != 0 && !numbers.insert(screen.display_number) {
+            screen.display_number = 0;
+        }
+    }
+    for index in 0..screens.len() {
+        if screens[index].display_number == 0 {
+            screens[index].display_number = next_display_number(screens);
+        }
+    }
+    // An automatic name stays reserved even while its screen uses a custom name.
+    let mut names: HashSet<_> = screens.iter().map(ScreenConfig::automatic_display_name).collect();
+    for screen in screens {
+        if let Some(name) = &screen.display_name
+            && !name.eq_ignore_ascii_case(&screen.automatic_display_name())
+            && !names.insert(name.to_ascii_lowercase())
+        {
+            screen.display_name = None;
         }
     }
 }
@@ -387,7 +462,7 @@ impl AppConfig {
             PhoneChoice::standard()
         };
 
-        let screens = match self.screens.take() {
+        let mut screens = match self.screens.take() {
             Some(raw) => {
                 // A user may already have a literal ID with the same name as a migrated one.
                 let literal_ids: HashSet<_> = raw.iter().map(|screen| screen.id.trim())
@@ -419,6 +494,7 @@ impl AppConfig {
             }
             None => vec![ScreenConfig::legacy_phone(fallback_phone.clone(), self.phone_screen)],
         };
+        sanitize_display_names(&mut screens);
 
         // `phone` / `phone_screen` 与「主手机屏」保持一致（C# 用第一块竖屏手机）。
         let legacy_phone = screens
@@ -462,6 +538,28 @@ impl AppConfig {
         }
     }
 
+    pub fn next_automatic_display_name(&self) -> String {
+        automatic_display_name(next_display_number(&self.effective_screens()))
+    }
+
+    /// Validate the text for a new screen or an existing one before saving it.
+    pub fn validate_display_name(
+        &self,
+        screen: Option<&ScreenConfig>,
+        input: &str,
+    ) -> Result<Option<String>, DisplayNameError> {
+        let custom = parse_display_name(input)?;
+        let effective = custom.clone().unwrap_or_else(|| {
+            screen.map_or_else(|| self.next_automatic_display_name(), ScreenConfig::automatic_display_name)
+        });
+        let in_use = self.effective_screens().iter().any(|other| {
+            screen.is_none_or(|screen| !screen.id.eq_ignore_ascii_case(&other.id))
+                && (effective.eq_ignore_ascii_case(&other.automatic_display_name())
+                    || other.display_name.as_deref().is_some_and(|name| effective.eq_ignore_ascii_case(name)))
+        });
+        if in_use { Err(DisplayNameError::InUse) } else { Ok(custom) }
+    }
+
     /// 主触屏（C# `PrimaryTouchScreen`）：优先竖屏手机，其次任意触屏，最后第一块。
     pub fn primary_touch_screen(&self) -> Option<ScreenConfig> {
         let screens = self.effective_screens();
@@ -482,10 +580,6 @@ impl AppConfig {
         device: PhoneChoice,
         name: Option<&str>,
     ) -> Self {
-        let mut list = self.effective_screens();
-        if list.len() >= ScreenConfig::LIMIT {
-            return self.clone();
-        }
         let clean_orientation = if device.kind == DeviceKind::Computer {
             ScreenOrientation::Landscape
         } else {
@@ -495,19 +589,28 @@ impl AppConfig {
             Some(name) if !name.trim().is_empty() => name.trim().to_string(),
             _ => ScreenConfig::suggested_name(&device, clean_orientation),
         };
-        let screen = ScreenConfig {
+        self.with_new_screen(ScreenConfig {
             id: new_guid(),
             orientation: clean_orientation,
             device,
             enabled: true,
             name: clean_name,
+            display_name: None,
+            display_number: 0,
             resolution: Some(ScreenResolution::default_for(clean_orientation)),
             alternate_resolution: None,
             behavior: None,
             fit_remote: None,
+        })
+    }
+
+    pub fn with_new_screen(&self, mut screen: ScreenConfig) -> Self {
+        let mut list = self.effective_screens();
+        if list.len() >= ScreenConfig::LIMIT {
+            return self.clone();
         }
-        .sanitize();
-        list.push(screen);
+        screen.display_number = next_display_number(&list);
+        list.push(screen.sanitize());
         Self { screens: Some(list), ..self.clone() }.sanitize()
     }
 
@@ -547,18 +650,23 @@ impl AppConfig {
     }
 
     pub fn from_json_or_default(json: &str) -> Self {
+        Self::from_json_with_migrations(json).0
+    }
+
+    /// The flag tells startup to persist the newly allocated display numbers.
+    pub fn from_json_with_migrations(json: &str) -> (Self, bool) {
         match serde_json::from_str::<Value>(json) {
             // 解析失败时 C# 直接 `return new AppConfig()`（连 Sanitize 都不跑），照搬。
-            Err(_) => Self::default(),
+            Err(_) => (Self::default(), false),
             Ok(value) => Self::from_value(&value),
         }
     }
 
     /// 大小写不敏感地读取配置对象。
-    fn from_value(value: &Value) -> Self {
+    fn from_value(value: &Value) -> (Self, bool) {
         let mut cfg = Self::default();
         let Some(obj) = value.as_object() else {
-            return cfg;
+            return (cfg, false);
         };
         let legacy_phone_screen = get_bool(obj, "phonescreen");
         cfg.phone_screen = legacy_phone_screen.unwrap_or(cfg.phone_screen);
@@ -615,6 +723,10 @@ impl AppConfig {
             }
             _ => None,
         };
+        let mut display_numbers = HashSet::new();
+        let migrated_display_numbers = cfg.screens.as_ref().is_none_or(|screens| {
+            screens.iter().any(|screen| screen.display_number == 0 || !display_numbers.insert(screen.display_number))
+        });
         // 只有读取旧文件时使用旧机型公式；新装的 Default 不走这条迁移路径。
         if cfg.screens.is_none() {
             let phone = if cfg.phone.screen.is_valid() { cfg.phone.clone() } else { PhoneChoice::standard() };
@@ -637,7 +749,7 @@ impl AppConfig {
                 }
             });
         cfg.set_phone_screen_mode(mode);
-        cfg
+        (cfg, migrated_display_numbers)
     }
 
     /// 写回磁盘用的 JSON（与 C# v1.3 字段一致：PascalCase + 新增 Screens/Theme）。
@@ -660,7 +772,11 @@ impl AppConfig {
                     "device": phone_choice_json(&screen.device),
                     "enabled": screen.enabled,
                     "name": screen.name,
+                    "displayNumber": screen.display_number,
                 });
+                if let Some(name) = &screen.display_name {
+                    value["displayName"] = Value::from(name.as_str());
+                }
                 let resolution = screen.resolution.unwrap_or_else(||
                     ScreenResolution::default_for(screen.orientation));
                 value["resolution"] = serde_json::json!({
@@ -820,6 +936,8 @@ fn parse_screen_config(value: &Value) -> Option<ScreenConfig> {
     let device = get_value(obj, "device").and_then(parse_phone_choice).unwrap_or(fallback.device);
     let enabled = get_bool(obj, "enabled").unwrap_or(fallback.enabled);
     let name = get_string(obj, "name").unwrap_or(fallback.name);
+    let display_name = get_string(obj, "displayName");
+    let display_number = get_i64(obj, "displayNumber").and_then(|value| u16::try_from(value).ok()).unwrap_or(0);
     let read_resolution = |key| get_value(obj, key).and_then(Value::as_object).and_then(|value| {
         Some(ScreenResolution {
             width: i32::try_from(get_i64(value, "width")?).ok()?,
@@ -842,6 +960,8 @@ fn parse_screen_config(value: &Value) -> Option<ScreenConfig> {
         device,
         enabled,
         name,
+        display_name,
+        display_number,
         resolution,
         alternate_resolution,
         behavior,
@@ -932,7 +1052,7 @@ mod tests {
             let mut value = cfg.to_value();
             let source = value["Screens"].as_array_mut().unwrap().last_mut().unwrap();
             source["device"]["screen"].as_object_mut().unwrap().remove("usesNativeAspectRatio");
-            let upgraded = AppConfig::from_value(&value);
+            let (upgraded, _) = AppConfig::from_value(&value);
             let screen = upgraded.effective_screens().pop().unwrap();
             assert_eq!(screen.name, "折叠屏");
             assert_eq!(screen.device, PhoneChoice::from_model(model));
@@ -1061,7 +1181,7 @@ mod tests {
             let values = legacy.as_object_mut().unwrap();
             values.remove("PhoneScreenMode");
             values.insert("PhoneScreen".into(), Value::Bool(enabled));
-            let migrated = AppConfig::from_value(&legacy);
+            let (migrated, _) = AppConfig::from_value(&legacy);
             assert_eq!(migrated.phone_screen_mode(), expected);
             assert!(migrated.effective_screens()[0].enabled);
         }
@@ -1089,7 +1209,7 @@ mod tests {
         assert!(off.windows_primary_screen.is_none());
         let mut stale = persisted.to_value();
         stale["PhoneScreenMode"] = serde_json::Value::String("Off".into());
-        assert!(AppConfig::from_value(&stale).windows_primary_screen.is_none());
+        assert!(AppConfig::from_value(&stale).0.windows_primary_screen.is_none());
     }
 
     #[test]
@@ -1386,6 +1506,62 @@ mod tests {
     }
 
     #[test]
+    fn display_name_migration_persists_numbers_and_skips_existing_reservations() {
+        let (config, migrated) = AppConfig::from_json_with_migrations(r#"{
+            "Screens": [
+                {"Id": "first", "Name": "我的手机", "Enabled": false},
+                {"Id": "second", "DisplayNumber": 1, "DisplayName": " Desk "},
+                {"Id": "third", "DisplayName": "SNUG1"}
+            ]
+        }"#);
+        assert!(migrated);
+        let screens = config.effective_screens();
+        assert_eq!(screens[0].effective_display_name(), "snug2");
+        assert_eq!(screens[0].name, "我的手机");
+        assert_eq!(screens[1].effective_display_name(), "Desk");
+        assert_eq!(screens[2].effective_display_name(), "snug3");
+
+        let (restored, migrated) = AppConfig::from_json_with_migrations(&config.to_json());
+        assert!(!migrated);
+        assert_eq!(config, restored);
+
+        let updated = restored.with_screen_removed("first");
+        assert_eq!(updated.next_automatic_display_name(), "snug2");
+        let updated = updated.with_screen_added(
+            ScreenOrientation::Portrait, PhoneChoice::standard(), None,
+        );
+        let screens = updated.effective_screens();
+        assert_eq!(screens[0].automatic_display_name(), "snug1");
+        assert_eq!(screens[1].effective_display_name(), "snug3");
+        assert_eq!(screens[2].effective_display_name(), "snug2");
+    }
+
+    #[test]
+    fn display_short_name_validation_reserves_custom_and_automatic_names() {
+        let config = AppConfig::default().sanitize().with_new_screen(ScreenConfig {
+            display_name: Some("Desk".into()),
+            ..ScreenConfig::default()
+        });
+        let screens = config.effective_screens();
+        let validate = |input| config.validate_display_name(Some(&screens[1]), input);
+        assert_eq!(validate(" "), Ok(None));
+        assert_eq!(validate("SNUG2"), Ok(Some("SNUG2".into())));
+        assert_eq!(validate(" A-1234567890 "), Ok(Some("A-1234567890".into())));
+        for invalid in ["我的桌面", "12345678901234", "bad\tname"] {
+            assert_eq!(validate(invalid), Err(DisplayNameError::InvalidCharactersOrLength));
+        }
+        assert_eq!(config.validate_display_name(None, "dEsK"), Err(DisplayNameError::InUse));
+        assert_eq!(config.validate_display_name(None, "Snug2"), Err(DisplayNameError::InUse));
+        assert_eq!(validate("Snug1"), Err(DisplayNameError::InUse));
+
+        let cleared = config.with_screen_updated(&screens[1].id, |mut screen| {
+            screen.display_name = None;
+            screen
+        });
+        assert_eq!(cleared.effective_screens()[1].effective_display_name(), "snug2");
+    }
+
+    #[test]
     fn screen_sanitize_falls_back_on_broken_spec() {
         // `ScreenConfig.Sanitize` 自己的兜底：坏分辨率回落标准屏（C# 直接调用时走这条）。
         let screen = ScreenConfig {
@@ -1398,6 +1574,8 @@ mod tests {
             },
             enabled: true,
             name: "   ".into(),
+            display_name: None,
+            display_number: 0,
             resolution: None,
             alternate_resolution: None,
             behavior: None,

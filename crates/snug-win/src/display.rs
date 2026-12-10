@@ -147,7 +147,8 @@ pub fn candidates_starting_after(existing_virtual_count: usize) -> Vec<u32> {
 fn is_virtual_monitor(monitor: &MonitorSnapshot) -> bool {
     let device = monitor.device_string.to_ascii_lowercase();
     let friendly = monitor.friendly_name.to_ascii_lowercase();
-    device.contains("virtual")
+    monitor.virtual_display_id.is_some()
+        || device.contains("virtual")
         || friendly.contains("virtudisplay")
         || friendly.contains("virtual")
 }
@@ -177,9 +178,7 @@ fn lost_physical_display<'a>(
     before: &'a [MonitorSnapshot],
     current: &[MonitorSnapshot],
 ) -> Option<&'a MonitorSnapshot> {
-    let is_physical = |monitor: &MonitorSnapshot| {
-        monitor.virtual_display_id.is_none() && !is_virtual_monitor(monitor)
-    };
+    let is_physical = |monitor: &MonitorSnapshot| !is_virtual_monitor(monitor);
     before.iter().filter(|monitor| is_physical(monitor)).find(|previous| {
         !current.iter().filter(|monitor| is_physical(monitor)).any(|monitor| {
             let same_output = if !previous.adapter_id.is_zero() && !monitor.adapter_id.is_zero() {
@@ -299,6 +298,7 @@ pub fn other_displays(monitors: &[MonitorSnapshot], phone_names: &HashSet<String
     monitors
         .iter()
         .filter(|m| !phone_names.contains(&normalized(&m.device_name)))
+        .filter(|m| m.virtual_display_id.is_none())
         .filter(|m| !contains_ignore_case(&m.device_string, "Virtual"))
         .filter(|m| !contains_ignore_case(&m.friendly_name, "VirtuDisplay"))
         .map(|m| OtherDisplay {
@@ -600,6 +600,8 @@ struct PhoneScreen<A: DisplayApi, V: VirtualDisplays> {
     startup_retries: Vec<(u32, String)>,
     /// Request tokens guard both pending creations and confirmed V2 entries.
     owners: HashMap<u32, String>,
+    /// Submitted EDID names for the current creation, independent of Windows' cached labels.
+    display_names: HashMap<u32, String>,
     /// PnP instance seen at Ready, pinned independently of the reusable connector and GDI name.
     primary_containers: HashMap<u32, String>,
     recovery: HashMap<u32, recovery::ReadyDisplay>,
@@ -631,6 +633,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             removals: HashMap::new(),
             startup_retries: Vec::new(),
             owners: HashMap::new(),
+            display_names: HashMap::new(),
             primary_containers: HashMap::new(),
             recovery: HashMap::new(),
             owned,
@@ -977,6 +980,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 maps.device_names
                     .insert(candidate, snapshot.device_name.clone());
             }
+            self.display_names.insert(candidate, vdd_name.to_owned());
             // Legacy cannot confirm creation; only a uniquely verified online output establishes it.
             if disposition == NotifyDisposition::SubmittedOnly
                 && let Some(store) = &self.owned
@@ -1146,7 +1150,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         }];
         let monitor = VddMonitor {
             id: display_id,
-            name: Some(MONITOR_NAME.to_string()),
+            name: self.display_names.get(&display_id).cloned(),
             enabled: true,
             modes,
         };
@@ -1317,6 +1321,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         }
         let mut maps = lock_maps(&self.maps);
         self.recovery.remove(&display_id);
+        self.display_names.remove(&display_id);
         self.primary_containers.remove(&display_id);
         maps.safe_area_displays.remove(&display_id);
         maps.fits.remove(&display_id);
@@ -1477,8 +1482,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         if !current.as_ref().is_some_and(|monitor| resolution_matches(monitor.mode, mode)) {
             let monitor = VddMonitor {
                 id: display_id,
-                name: Some(current.as_ref().map(|monitor| monitor.friendly_name.clone())
-                    .unwrap_or_else(|| MONITOR_NAME.to_string())),
+                name: self.display_names.get(&display_id).cloned(),
                 enabled: true,
                 modes: vec![VddMode {
                     width: mode.width as u32,
@@ -3755,10 +3759,12 @@ mod tests {
     fn other_displays_hides_phone_and_virtual_screens() {
         let phone = snapshot(r"\\.\DISPLAY2", "Virtual Display", Rect::ZERO, Rect::ZERO, false, mode(1080, 1900));
         let virtual_ = snapshot(r"\\.\DISPLAY3", "VirtuDisplay", Rect::ZERO, Rect::ZERO, false, mode(1080, 1900));
+        let mut renamed = snapshot(r"\\.\DISPLAY4", "snug2", Rect::ZERO, Rect::ZERO, false, mode(1080, 1920));
+        renamed.virtual_display_id = Some(1);
         let real = snapshot(r"\\.\DISPLAY1", "DELL U2720Q", Rect::ZERO, Rect::ZERO, true, mode(3840, 2160));
         let phones: HashSet<String> = [normalized(r"\\.\DISPLAY2")].into_iter().collect();
 
-        let list = other_displays(&[phone, virtual_, real.clone()], &phones);
+        let list = other_displays(&[phone, virtual_, renamed, real.clone()], &phones);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].device_name, real.device_name);
         assert_eq!(list[0].friendly_name, "DELL U2720Q");
@@ -4565,6 +4571,22 @@ mod tests {
             lock_maps(&screen.maps).device_names.get(&0).map(String::as_str),
             Some(r"\\.\DISPLAY2")
         );
+    }
+
+    #[test]
+    fn mode_changes_keep_the_name_submitted_at_creation() {
+        let mut world = world_with_phone(&[0]);
+        world.online_mode = Some((800, 600));
+        let (mut screen, shared) = screen(world);
+        let id = screen.create_with_name(ScreenFit::standard(), Some("Desk")).unwrap();
+        let fit = ScreenFit::from_phone(&snug_core::PhoneSpec::new(750.0, 1334.0, Some(375.0)));
+        assert!(screen.reshape(id, fit));
+        assert!(screen.apply_mode(id, mode(1080, 1920)));
+        let world = shared.lock().unwrap();
+        assert!(world.guarded_mode_requests.len() >= 3);
+        assert!(world.guarded_mode_requests.iter().flatten().all(|monitor| {
+            monitor.name.as_deref() == Some("Desk")
+        }));
     }
 
     #[test]

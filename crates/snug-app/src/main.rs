@@ -158,7 +158,7 @@ fn main() -> eframe::Result<()> {
 
     crate::debug!("数据目录 {}", paths.data_dir().display());
 
-    let mut config = startup::load_config(&paths);
+    let mut config = startup::load_config(&paths, !preview_requested && !update_mode);
     if arguments.iter().any(|arg| arg == "--uu-super-screen") {
         config.use_uu_super_screen = true;
         config.windows_primary_screen = None;

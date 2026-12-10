@@ -3,11 +3,11 @@
   "commit": "22fcd2e065aac13745cb27dc869848091b9e3a23",
   "license": "MIT",
   "cargoPackage": "virtual-display-driver",
-  "driverVersion": "0.4.0.13",
+  "driverVersion": "0.4.0.14",
   "minimumDriverVersion": "0.4.0.9",
-  "driverDate": "11/29/2026",
+  "driverDate": "12/10/2026",
   "sourceArchiveSha256": "6026df3a5521b4b8d22997d6de5fd898fbd0a4386ba13ffdc15833c2ac9a5f70",
-  "sourceTreeSha256": "804B11263BBE18BD859A5CA8C69ED8006B2EDB8C3484A769CC48EEC007E7152B",
+  "sourceTreeSha256": "BA3741B581DC89147A7BB6D09B1AAB815E7B5144060AE165C1DB6AE89D26A561",
   "requiredProtocolCapabilities": [
     "SnugReserve",
     "SnugCreate",
@@ -15,8 +15,8 @@
     "SnugRelease",
     "SnugCheck"
   ],
-  "releaseArchiveSha256": "EEB739F8C23150163C88C402A51C82ECA6D0DB0C2B7A9F966829D4EB233BF702",
-  "releaseSourceTreeSha256": "804B11263BBE18BD859A5CA8C69ED8006B2EDB8C3484A769CC48EEC007E7152B",
+  "releaseArchiveSha256": "2FE293390D01F8A7E3741EA92D23E14C29A39DF01E08B2E7095BFBB07E2B6AC5",
+  "releaseSourceTreeSha256": "BA3741B581DC89147A7BB6D09B1AAB815E7B5144060AE165C1DB6AE89D26A561",
   "releaseSignaturePolicy": "self-signed",
   "releaseSignerThumbprint": "BCCCC3AE6F561ED813B9BAE387CB50C5A5890B31"
 }
