@@ -2993,7 +2993,7 @@ dependencies = [
 
 [[package]]
 name = "snug-app"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "eframe",
  "serde",
@@ -3004,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "snug-core"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "serde",
  "serde_json",
@@ -3013,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "snug-win"
-version = "2026.12.9"
+version = "2026.12.10"
 dependencies = [
  "serde",
  "serde_json",
