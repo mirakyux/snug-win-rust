@@ -43,7 +43,8 @@ impl SettingsWindow {
                         "已关闭"
                     };
                     ui.weak(format!(
-                        "{} · {} · {status}",
+                        "{} · {} · {} · {status}",
+                        screen.effective_display_name(),
                         screen.device.kind.display_name(),
                         screen_spec_text(screen)
                     ));

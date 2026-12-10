@@ -7,6 +7,7 @@ pub(super) struct SecondaryPane {
     pub(super) settings: SettingsWindow,
     computer: ComputerLibrary,
     shots: crate::shots::Shots,
+    native_window: Option<u64>,
 }
 
 impl Default for SecondaryPane {
@@ -16,6 +17,7 @@ impl Default for SecondaryPane {
             settings: SettingsWindow::default(),
             computer: ComputerLibrary::default(),
             shots: crate::shots::Shots::new(Arc::new(|| {})),
+            native_window: None,
         }
     }
 }
@@ -117,13 +119,22 @@ impl PhoneHomeApp {
                 };
                 request.focus_if_activated =
                     computer && pane.computer.expanded && pane.computer.request_focus();
-                let Some(window) = snug_win::find_own_window(&title) else {
+                let window = pane
+                    .native_window
+                    .filter(|&handle| snug_win::window::own_window_has_title(handle, &title))
+                    .or_else(|| {
+                        let window = snug_win::find_own_window(&title);
+                        pane.native_window = window;
+                        window
+                    });
+                let Some(window) = window else {
                     return;
                 };
                 if !snug_win::placement_matches(window, &request, 2.0)
                     && (!snug_win::placement::apply_background(window, &request)
                         || !snug_win::placement_matches(window, &request, 2.0))
                 {
+                    pane.native_window = None;
                     return;
                 }
                 if pane.settings.is_open() {
