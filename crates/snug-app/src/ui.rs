@@ -730,7 +730,7 @@ impl PhoneHomeApp {
         ctx.request_repaint();
     }
 
-    /// 命令行预览可直接打开全部应用、搜索或置顶管理页，便于检查实际渲染。
+    /// 命令行预览可直接打开全部应用、搜索或置顶分组，便于检查实际渲染。
     pub(crate) fn set_preview_library(&mut self, all: bool, search: Option<String>, pins: bool) {
         if self.preview.is_some() {
             self.library_ui.set_preview_page(all, search, pins);
@@ -902,6 +902,7 @@ impl PhoneHomeApp {
             elevated: self.elevated,
             protected_login_copy: self.protected_login_copy,
             phone_screen_ready: state.screen_phase == PhoneScreenPhase::Ready,
+            watched_screen: self.controller.uu_streamed_panel(),
             phone_scale_percent: state
                 .display_id
                 .and_then(|id| self.display_layout.phone_scale_percent(id)),

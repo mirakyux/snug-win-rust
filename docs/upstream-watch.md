@@ -16,17 +16,25 @@
 
 ## 五个上游的当前对齐矩阵
 
-截至 **2026-12-08**，本轮对照的提交和版本如下。这里的“已吸收”表示当前源码已有对应实现或兼容边界；“待对齐”表示仍需代码改动或真实环境验收，不代表功能已经完成。
+截至 **2026-12-11**，macOS 主库以官方发布的 **v2.16.1** 为最新功能基线；社区分支保留各自已核对的版本。这里的“已吸收”表示当前源码已有对应实现或兼容边界；“待对齐”表示仍需代码改动或真实环境验收，不代表功能已经完成。
 
 | 仓库 | 对照版本 | 本轮已吸收或保留 | 仍需对齐或验收 |
 | --- | --- | --- | --- |
-| [zephyr4123/snug](https://github.com/zephyr4123/snug) | `main` `31a6d1dbfe`，v2.15.0 | 逐屏触摸/桌面模式、模式切换前归还窗口、手机/平板字号分档、桌面资源库按窗口位置分组；资源库置顶、最近激活和打开期间稳定排序；逐屏选择远控比例并填入草稿 | 远控比例和画布适配仍需真实客户端验证；保留显式应用分辨率的产品约定；macOS Dock 处理不适用于 Windows |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | v2.16.1（2026-12-10） | v2.15.0 中已接入的逐屏操作模式、窗口归还、字号分档、资源库置顶/最近激活/稳定排序和远控比例建议继续适用 | v2.16.0 新增 ToDesk；Windows 版尚无 ToDesk 适配，需先确认 Windows 会话、当前推流屏与输入信号。v2.16.1 的 RustDesk 修复针对 macOS/Linux Unix IPC；Windows 1.5.4+ 兼容仍待双端实测。分辨率继续显式应用；macOS Dock 不适用于 Windows |
 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | `4d133ac340`，v0.2.52 | Windows 设置、窗口归还和桌面/触摸模式接线的参考；当前候选源码已吸收逐屏模式、设置重开修复和字号跟随 | 远控中的模式切换、焦点和输入仍需真实客户端验证 |
 | [nicocart/snug-win](https://github.com/nicocart/snug-win) | `6d5b6f899c`，v1.9.0 | CrossDesk 1.7.8 的 slot 0 新轮次重枚举、会话断线输入复位，以及已有的显示身份保护和有限重试 | CrossDesk 手机端选屏、键鼠和多屏切换仍需双端实测；严格的进程、输入标记和拓扑身份校验继续保留 |
 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | `be7d7c1e9c`，v2.7.5 | 向日葵作为独立实验客户端接入；保留按被控桌面会话建屏/收屏和诊断信息的边界 | 不把日志增长单独当成新连接证据；向日葵真实连接、断开和触控仍未完成双端验收 |
 | [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | `f06b3b69a2`，v2.13.0 | 普通 RustDesk 只读会话检测；TangSY 扩展的真实画布可用于显式填写 RustDesk 视口 | 普通 RustDesk 没有画布协议，画布身份不明时显示 Unknown；分辨率只填草稿，必须由用户显式应用 |
 
 本轮整合记录和源码证据路径为 [`docs/upstream-integration-20261208.md`](upstream-integration-20261208.md)。完整测试仍以当前根分支的统一结果为准；本矩阵不把构造测试当作真实手机远控验收。
+
+### v2.16.0 ToDesk 与 v2.16.1 RustDesk 更新评估
+
+原版 [v2.16.0 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)将 ToDesk 支持列为新增功能，并报告 iPhone 真机与 Android 模拟器全流程测试。原版通过 macOS 上的 `ToDesk_Session` 会话进程判断是否有人进入桌面；推流日志只用于识别当前投射屏幕，不独立证明会话。该进程名、ScreenCaptureKit 日志及其输入信号都不能直接假定适用于 Windows。
+
+当前 Windows Rust 代码尚无 ToDesk 会话或投射屏适配。继续实现前，需要在 Windows ToDesk 与手机连接时确认可观测的进程生命周期、推流屏幕信号和输入事件来源，并验证断开、后台、切屏及触摸行为。完成这些证据之前，ToDesk 保持“待评估”，README 不将其列为已支持客户端。[原版适配说明](https://github.com/zephyr4123/snug/blob/main/docs/remotes/todesk/README.md) · [信号实现](https://github.com/zephyr4123/snug/blob/main/Sources/Remotes/ToDesk/Logic/ToDeskSignals.swift)
+
+v2.16.1 修复 RustDesk 1.5.4+ 拒绝第三方进程访问 macOS/Linux 本机 IPC 后的会话识别，改为从 RustDesk 日志判断推流；官方记录验证了 1.5.3 与 1.5.5。Windows 实现走不同边界：`crates/snug-win/src/rustdesk/pipe.rs` 连接 RustDesk 命名管道，并核对服务端进程镜像、PID 代次和 Windows 会话身份，因此不应照搬 Unix IPC 的日志迁移。RustDesk Windows 1.5.4+ 是否仍可正常建立连接、建撤屏和接收输入尚无双端实测，标记为待验证。[v2.16.1 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.1) · [本地管道校验](../crates/snug-win/src/rustdesk/pipe.rs)
 
 ### 历史下载方法
 

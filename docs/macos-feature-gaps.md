@@ -1,12 +1,14 @@
 # macOS 原版功能跟进清单
 
-## 2026-12-08 五库对齐结果
+## 2026-12-10 上游基线更新
 
-本轮以 macOS 主库 `zephyr4123/snug` `31a6d1dbfe`（v2.15.0）为功能基线，同时参考四个社区分支。下表列出 v2026.12.9 源码已对齐或吸收的功能，以及 Windows 权限和显示拓扑带来的边界。源码证据集中记录在 [`docs/upstream-integration-20261208.md`](upstream-integration-20261208.md)。
+本轮将 macOS 主库 `zephyr4123/snug` 的功能跟进基线更新到 v2.16.1（2026-12-10），同时沿用四个社区分支的已核对参考版本。v2.16.0 的通用 UI/交互作为本轮对齐基准；v2.16.0 ToDesk 与 v2.16.1 RustDesk 更新分别按 Windows 平台证据评估。2026-12-08 的代码整合和测试记录见 [`docs/upstream-integration-20261208.md`](upstream-integration-20261208.md)。
 
 | 来源 | 已进入当前源码 | 明确保留的边界 |
 | --- | --- | --- |
-| macOS v2.15.0 | 逐屏触摸/桌面模式、字号分档、桌面窗口位置分组、资源库置顶区与集中管理、最近使用和稳定列表、逐屏远控比例选择 | 不自动改用户已保存分辨率；远控比例和画布适配只生成草稿；macOS Dock 处理不适用于 Windows |
+| macOS v2.15.0 | 逐屏触摸/桌面模式、字号分档、桌面窗口位置分组、资源库置顶区、最近使用和稳定列表、逐屏远控比例选择 | 不自动改用户已保存分辨率；远控比例和画布适配只生成草稿；macOS Dock 处理不适用于 Windows |
+| macOS v2.16.0 | 已按共通流程对齐「App」标题、运行中/全部、置顶分组、独立搜索和运行中卡片操作；全部页采用 72 pt 图标与单行省略。为适应窄屏，列数按宽度在 1–4 列变化；搜索和分段控件仍固定显示，原版标题/搜索随内容滚动、仅分段吸顶。当前尚无 ToDesk 适配 | ToDesk 上游依赖 `ToDesk_Session` 会话进程和 macOS 推流日志；Windows 端的会话、推流屏幕和输入信号待确认，暂不宣称支持 |
+| macOS v2.16.1 | 不迁移 Unix IPC 日志回退；Windows 保留具名管道和身份校验 | RustDesk Windows 1.5.4+ 的会话/建撤屏/输入仍需双端实测；不能由 Mac/Linux 的 IPC 修复推断 Windows 已验证 |
 | Windows v0.2.52 分支 | 逐屏模式、设置重开修复、字号跟随的 Windows 接线 | 远控中的模式切换、焦点和输入仍需真实客户端验证 |
 | Windows v1.9.0 分支 | CrossDesk 1.7.8 重枚举和断线输入复位 | 保留共享 CCD 安全保护；手机端真实切屏和键鼠尚未验收 |
 | Sunlogin v2.7.5 | 向日葵实验会话接入和会话诊断边界 | 不把推流日志增长单独作为新会话证据 |
@@ -14,14 +16,30 @@
 
 显示诊断、CrossDesk 和 RustDesk 的源码与测试证据见[整合记录](upstream-integration-20261208.md)。真实客户端与多屏硬件的验收范围见下表。
 
+### ToDesk：等待 Windows 会话信号证据
+
+[原版 v2.16.0](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)新增 ToDesk，并报告 iPhone 真机与 Android 模拟器的完整流程测试。其 macOS 适配使用 `ToDesk_Session` 的进程生命周期作为远控会话证据，用推流日志判断当前投射屏幕；推流日志本身不作为会话依据。上游的进程与日志机制属于 macOS，不能直接移植到 Windows。
+
+Windows 端目前没有已验证的 ToDesk 会话进程名、推流屏幕日志格式或输入注入信号。本项目在确认这些来源前不新增 ToDesk 开关或会话适配。评估进入实现阶段前，需采集 Windows ToDesk 与手机连接时的进程树和开始/结束规律、会话/推流信号、当前观看屏幕、输入来源，并验证切屏、断开/后台和主屏进入行为；只有这些信号稳定后，才决定复用现有适配架构的具体接线。[上游 ToDesk 实测记录](https://github.com/zephyr4123/snug/blob/main/docs/remotes/todesk/README.md) · [信号实现](https://github.com/zephyr4123/snug/blob/main/Sources/Remotes/ToDesk/Logic/ToDeskSignals.swift)
+
+### RustDesk 1.5.4+：不照搬 Unix IPC 回退
+
+Snug v2.16.1 的 RustDesk 修复应对的是 macOS/Linux 上 RustDesk 1.5.4+ 改变 Unix 本机 IPC 访问控制，因而第三方 Snug 无法再读取 `VideoConnCount`；上游改用 RustDesk 日志判定会话。Windows 版的 `crates/snug-win/src/rustdesk/pipe.rs` 使用 Windows 命名管道，并核对服务进程镜像、PID 代次和 Windows 会话；这条实现路径不在上游改动范围内，也不需要替换成日志解析。
+
+仍需在 Windows RustDesk 1.5.4+ 上实测连接/断开、重连、屏幕选择和输入；在该证据完成前，将兼容性标为待实测，不把 Mac/Linux 的修复作为 Windows 通过证据。[v2.16.1 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.1) · [Windows 命名管道校验](../crates/snug-win/src/rustdesk/pipe.rs)
+
 主库 v2.15.0 在选择远控比例后直接更新屏幕。Windows 版按既有产品约定，先填入分辨率草稿，由用户点击「应用分辨率」后生效。该差异是保留的交互行为。[主库逐屏远控适配](https://github.com/zephyr4123/snug/commit/75f5d5dfbcec)
 
 ## Windows v2026.12.9
 
 - macOS v2.12.0 加入了逐屏选择触摸或桌面模式。Windows 版支持在桌面设置、触摸屏设置和桌面模式资源库中切换。同屏切换、归还失败后的重试和保留虚拟屏编号已有回归测试。真实远控连接中的手势、键鼠和焦点仍待双端验证。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.12.0)
 - 手机和平板的默认字号及应用记忆分开保存。旧的默认字号和应用记忆会用于手机，电脑的触摸模式使用平板档。桌面资源库按窗口位置分组，显示屏幕名称和最小化状态。
-- 竖屏触摸资源库和未搜索的桌面资源库显示顶部置顶区；触摸横屏保留左侧「管理置顶」入口。置顶和取消置顶集中在管理列表中勾选，日常应用网格仅显示状态角标。预览可查看和搜索管理列表，不能修改置顶。具体测试结果见本轮整合记录。
+- 此处记录的是 2026-12-08 旧版置顶管理界面；后续 v2.16.0 对齐调整见下节。
 - macOS v2.11.2 修复的横屏字号问题与同时登记的两个 HiDPI 档位有关。Windows 版建屏时只向驱动登记当前选择的物理分辨率，已用回归测试核对默认及自定义分辨率的登记结果。[原版发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.11.2) · [Windows 建屏配置](../crates/snug-core/src/screen_plan.rs)
+
+## 2026-12-11 dev 分支 UI 对齐
+
+按原版 v2.16.0 的主路径重做触摸与电脑屏资源库及 Windows 屏幕设置层级：运行中卡片就地置顶；全部应用页按「置顶」「其他 App」分组；搜索进入独立页面并分开列出 App 与窗口；电脑屏窗口行本身成为主要操作入口，右键切换所属 App 的置顶。屏幕设置按列表→单屏详情/新增分层，分辨率仍先改草稿再显式应用。驱动诊断、UU 超级屏复用、Windows 系统主屏、多屏控制等保留在 Windows 专属区域。
 
 ## Windows v1.5.0 功能跟进
 

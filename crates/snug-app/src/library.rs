@@ -91,7 +91,7 @@ impl Library {
         self.pins.iter().any(|pin| pin.eq_ignore_ascii_case(app_id))
     }
 
-    /// Available apps in the saved pin order; retained missing pins stay management-only.
+    /// Available apps in the saved pin order; unavailable pin IDs remain saved until the app returns.
     pub(crate) fn pinned_apps(&self) -> Vec<AppInfo> {
         let mut available = HashMap::new();
         for app in self.installed.iter().chain(self.running.iter().map(|app| &app.app)) {
@@ -99,34 +99,6 @@ impl Library {
         }
         self.pins.iter()
             .filter_map(|pin| available.get(&pin.to_ascii_lowercase()).map(|app| (**app).clone()))
-            .collect()
-    }
-
-    /// Management includes retained pins and never reorders rows after a check.
-    pub(crate) fn pin_candidates(&self, query: &str) -> Vec<AppInfo> {
-        let mut seen = HashSet::new();
-        let mut apps: Vec<_> = self
-            .installed
-            .iter()
-            .chain(self.running.iter().map(|app| &app.app))
-            .filter(|app| seen.insert(app.app_id.to_ascii_lowercase()))
-            .cloned()
-            .collect();
-        for app_id in &self.pins {
-            if seen.insert(app_id.to_ascii_lowercase()) {
-                apps.push(AppInfo {
-                    app_id: app_id.clone(),
-                    name: app_id.clone(),
-                    executable_path: None,
-                    launch_target: None,
-                    arguments: None,
-                    working_directory: None,
-                });
-            }
-        }
-        snug_core::apps::sorted(&apps)
-            .into_iter()
-            .filter(|app| self.matches_search(app, query))
             .collect()
     }
 
@@ -333,7 +305,7 @@ impl Library {
         snug_core::apps::action_for(app, &self.running)
     }
 
-    /// 按查询过滤已安装 App（走拼音搜索，和 C# 同一套）。
+    /// 按查询过滤已安装 App（走与原版一致的中英、拼音搜索）。
     pub fn filter_installed(&self, query: &str) -> Vec<AppInfo> {
         if query.trim().is_empty() {
             return self.installed_order(snug_core::apps::sorted(&self.installed));
@@ -343,9 +315,8 @@ impl Library {
 
     /// 某个 App 是否匹配搜索词（与「全部」页同一套拼音搜索）。
     ///
-    /// 「运行中」页签也要按搜索词过滤：原版 C# 的搜索是独立子页面，
-    /// 一输入就换成搜索结果页，跟当前页签无关；我们做成内嵌输入框后，
-    /// 只在「全部」页过滤会让用户在「运行中」页输入后看不到任何变化。
+    /// 桌面资源库在保留窗口位置分组时使用此函数过滤 App 名；触摸资源库的
+    /// 独立搜索页直接使用 `snug_core::apps::search`，同时搜索 App 和窗口标题。
     pub fn matches_search(&self, app: &AppInfo, query: &str) -> bool {
         if query.trim().is_empty() {
             return true;
@@ -394,74 +365,6 @@ pub(crate) struct LibraryView {
     pub(crate) installed: Vec<AppInfo>,
     pins: Vec<String>,
     visible: bool,
-}
-
-/// Stable semantic seed; scope it when an app has more than one visible entry.
-pub(crate) fn pin_button_id(app_id: &str) -> egui::Id {
-    egui::Id::new(("pin-app", app_id.to_ascii_lowercase()))
-}
-
-/// A management checkbox in an already reserved target; a wide target includes its label.
-pub(crate) fn pin_button_at(
-    ui: &mut egui::Ui,
-    library: &Library,
-    app: &AppInfo,
-    rect: egui::Rect,
-    id: egui::Id,
-) -> egui::Response {
-    let rect = egui::Rect::from_min_size(rect.min, rect.size().max(egui::vec2(44.0, 44.0)));
-    let response = ui.interact(rect, id, egui::Sense::click());
-    let pinned = library.is_pinned(&app.app_id);
-    let label = format!(
-        "{}：{}",
-        if pinned { "取消置顶" } else { "置顶" },
-        app.name,
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), pinned, &label)
-    });
-
-    let palette = crate::theme::palette(ui.visuals().dark_mode);
-    let center = egui::pos2(rect.left() + 22.0, rect.center().y);
-    let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
-    let color = if pinned {
-        palette.accent
-    } else {
-        palette.text_weak
-    };
-    let painter = ui.painter();
-    if active {
-        painter.rect_filled(rect.shrink(2.0), 6.0, palette.card_hover);
-    }
-    painter.circle_filled(center, 9.0, if pinned { palette.accent } else { palette.card });
-    painter.circle_stroke(
-        center,
-        9.0,
-        egui::Stroke::new(
-            if active { 1.5_f32 } else { 1.0_f32 },
-            if active { palette.accent } else { color },
-        ),
-    );
-
-    if pinned {
-        paint_check(painter, center, 1.0, palette.bg);
-    }
-    if rect.width() > 44.0 {
-        let mut job = egui::text::LayoutJob::simple(
-            app.name.clone(),
-            egui::FontId::proportional(14.0),
-            palette.text,
-            (rect.width() - 52.0).max(0.0),
-        );
-        job.wrap.max_rows = 1;
-        let galley = painter.layout_job(job);
-        painter.with_clip_rect(rect.intersect(ui.clip_rect())).galley(
-            egui::pos2(rect.left() + 44.0, center.y - galley.size().y / 2.0),
-            galley,
-            palette.text,
-        );
-    }
-    response.on_hover_text(label)
 }
 
 /// A passive marker for a pinned app; it adds no hit target or layout space.
@@ -673,35 +576,10 @@ mod tests {
             ["running-second.exe", "installed-second.exe", "running-first.exe", "installed-first.exe"],
         );
         assert_eq!(shortcuts[3], installed_first, "installed launch metadata takes precedence");
-        assert!(library.is_pinned("missing.exe"), "unavailable pins remain saved for management");
+        assert!(library.is_pinned("missing.exe"), "unavailable pins remain saved until the app returns");
         library.installed.reverse();
         library.running.reverse();
         assert_eq!(library.pinned_apps(), shortcuts, "scan ordering cannot reorder shortcuts");
-    }
-
-    #[test]
-    fn pin_management_merges_retained_and_running_apps_without_moving_checked_rows() {
-        let mut library = Library::with_data(
-            vec![app("a.exe", "Alpha"), app("b.exe", "Bravo")],
-            vec![
-                running(app("A.EXE", "Duplicate alpha"), 1),
-                running(app("c.exe", "Charlie"), 2),
-            ],
-        );
-        library.set_pins(&["missing.exe".into(), "A.EXE".into()]);
-        let ids = |library: &Library| library.pin_candidates("")
-            .into_iter()
-            .map(|app| app.app_id)
-            .collect::<Vec<_>>();
-        assert_eq!(ids(&library), ["a.exe", "b.exe", "c.exe", "missing.exe"]);
-        library.toggle_pin("b.exe");
-        assert_eq!(ids(&library), ["a.exe", "b.exe", "c.exe", "missing.exe"]);
-        let missing = library.pin_candidates("missing");
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].app_id, "missing.exe");
-        assert!(missing[0].launch_target.is_none());
-        library.toggle_pin("MISSING.EXE");
-        assert!(library.pin_candidates("missing").is_empty());
     }
 
     #[test]
@@ -800,25 +678,7 @@ mod tests {
         assert_eq!(view.installed.len(), 1);
     }
 
-    #[test]
-    fn pin_controls_remain_visible_and_have_a_touch_sized_target() {
-        let ctx = egui::Context::default();
-        let library = Library::default();
-        let app = app("first.exe", "First");
-        let mut response = None;
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let (_, rect) = ui.allocate_space(egui::vec2(44.0, 44.0));
-                response = Some(pin_button_at(ui, &library, &app, rect, pin_button_id(&app.app_id)));
-            });
-        });
-        let response = response.unwrap();
-        assert!(response.enabled());
-        assert_eq!(response.rect.size(), egui::vec2(44.0, 44.0));
-        assert_eq!(ctx.read_response(response.id).unwrap().rect, response.rect);
-    }
-
-    /// 「运行中」页签也要按搜索词过滤：真机上用户在那一页输入 `QQ` 什么都没变。
+    /// 桌面资源库过滤 App 名时仍须保留未搜索时的窗口位置分组。
     #[test]
     fn running_tab_honours_the_search_query() {
         let qq = running(app("QQ.exe", "QQ"), 100);

@@ -119,6 +119,17 @@ enum UuReading {
     Stale,
 }
 
+fn fresh_uu_panel_target(
+    connected: bool,
+    target: Option<(std::time::Instant, String)>,
+) -> Option<String> {
+    if !connected {
+        return None;
+    }
+    let (sampled_at, screen_id) = target?;
+    (sampled_at.elapsed().as_secs_f64() <= UU_SAMPLE_MAX_AGE).then_some(screen_id)
+}
+
 fn read_uu_sample(
     latest: &std::sync::Mutex<Option<UuSample>>,
     now: f64,
@@ -973,11 +984,8 @@ impl Controller {
     }
 
     pub fn uu_streamed_panel(&self) -> Option<String> {
-        if !self.session.lock().ok()?.is_connected() {
-            return None;
-        }
-        let (time, id) = self.uu_panel_target.lock().ok()?.clone()?;
-        (time.elapsed().as_secs_f64() <= UU_SAMPLE_MAX_AGE).then_some(id)
+        let connected = self.session.lock().ok()?.is_connected();
+        fresh_uu_panel_target(connected, self.uu_panel_target.lock().ok()?.clone())
     }
 
     pub fn screen_for_current_uu_device(&self) -> Option<String> {
@@ -1681,7 +1689,32 @@ fn reconcile_primary_selection(
 #[cfg(test)]
 mod tests {
 
-    use super::{UuReading, panel_recovery_bounds, read_uu_sample};
+    use super::{UuReading, fresh_uu_panel_target, panel_recovery_bounds, read_uu_sample};
+
+    #[test]
+    fn streamed_panel_requires_a_connected_session_and_fresh_exact_target() {
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            fresh_uu_panel_target(true, Some((Instant::now(), "second-screen".into()))),
+            Some("second-screen".into())
+        );
+        assert_eq!(
+            fresh_uu_panel_target(false, Some((Instant::now(), "second-screen".into()))),
+            None
+        );
+        assert_eq!(fresh_uu_panel_target(true, None), None);
+        assert_eq!(
+            fresh_uu_panel_target(
+                true,
+                Some((
+                    Instant::now().checked_sub(Duration::from_secs(6)).unwrap(),
+                    "second-screen".into(),
+                )),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn screen_labels_pair_the_configured_name_with_the_windows_display_name() {

@@ -215,6 +215,8 @@ pub struct StatusInfo {
     pub protected_login_copy: bool,
     /// 手机屏是否已就绪（决定状态灯颜色）。
     pub phone_screen_ready: bool,
+    /// UU 近期确认正在投射的屏幕；其他远控或过期信号留空。
+    pub watched_screen: Option<String>,
     pub phone_scale_percent: Option<i32>,
     /// 能不能"重新进入手机屏"（C# `CanReenterPhoneScreen`：会话中且被收起过）。
     pub can_reenter: bool,
@@ -246,6 +248,7 @@ impl Default for StatusInfo {
             elevated: false,
             protected_login_copy: false,
             phone_screen_ready: false,
+            watched_screen: None,
             phone_scale_percent: None,
             can_reenter: false,
             status_summary: "待机中".to_string(),
@@ -710,6 +713,7 @@ impl SettingsWindow {
         self.screen_name_draft.clone_from(&screen.name);
         self.screen_display_name_draft = screen.display_name.clone().unwrap_or_default();
         self.confirm_delete = false;
+        self.reset_scroll = true;
     }
 
     pub fn close(&mut self) {
@@ -1262,6 +1266,7 @@ impl SettingsWindow {
             .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
         self.show_windows_display_scale(ui);
         self.windows_primary_controls(ui, cfg);
+        self.show_windows_primary_status(ui);
 
         let screens = cfg.effective_screens();
         if screens.is_empty() {
@@ -1399,6 +1404,9 @@ impl SettingsWindow {
                 });
         });
         cfg.windows_primary_screen = selected;
+    }
+
+    fn show_windows_primary_status(&self, ui: &mut egui::Ui) {
         if let Some(message) = &self.status.windows_primary_status {
             ui.add(egui::Label::new(message).wrap());
         }
@@ -2292,29 +2300,91 @@ mod tests {
             let option = format!("{} · {}", screen.effective_display_name(), screen.name);
             window.status.windows_primary_status = Some("当前驱动无法确认目标屏幕".into());
             let width = if desktop { 760.0 } else { 320.0 };
-            let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1800.0))),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
-            });
+            let mut frame = |cfg: &mut AppConfig, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, 1800.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        if desktop {
+                            window.show_desktop(ctx, cfg);
+                        } else {
+                            window.show(ctx, cfg);
+                        }
+                    },
+                )
+            };
+            if desktop {
+                let _ = frame(&mut cfg, Vec::new());
+                let output = frame(&mut cfg, Vec::new());
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(t) if t.galley.text() == "当前驱动无法确认目标屏幕")),
+                    "Windows primary status remains visible while its controls are collapsed"
+                );
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == "Windows 专属显示行为" => {
+                            Some(drawn_bounds(&shape.shape).center())
+                        }
+                        _ => None,
+                    })
+                    .expect("Windows-specific controls start collapsed");
+                for pressed in [true, false] {
+                    let _ = frame(
+                        &mut cfg,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            }
             for (text, expected) in [
-                ("不指定", None), (option.as_str(), Some(screen.id.as_str())),
-                (option.as_str(), Some(screen.id.as_str())), ("不指定", None),
+                ("不指定", None),
+                (option.as_str(), Some(screen.id.as_str())),
+                (option.as_str(), Some(screen.id.as_str())),
+                ("不指定", None),
             ] {
                 let _ = frame(&mut cfg, Vec::new());
                 let output = frame(&mut cfg, Vec::new());
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(t) if t.galley.text() == "当前驱动无法确认目标屏幕")));
-                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == text => Some(drawn_bounds(&shape.shape).center()),
-                    _ => None,
-                }).unwrap_or_else(|| panic!("missing {text} at {width} points"));
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(drawn_bounds(&shape.shape).center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {text} at {width} points"));
                 for pressed in [true, false] {
-                    let _ = frame(&mut cfg, vec![egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
-                            pressed, modifiers: egui::Modifiers::NONE }]);
+                    let _ = frame(
+                        &mut cfg,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
                 }
                 assert_eq!(cfg.windows_primary_screen.as_deref(), expected);
                 if expected.is_some() {
@@ -2483,8 +2553,15 @@ mod tests {
             assert_eq!(screens.len(), 2);
             let id = screens[1].id.clone();
             assert_eq!(screens[1].device.model.as_deref(), Some("华为 Pura X View"));
-            click(&mut cfg, if desktop { "华为 Pura X View" } else { "详情" });
-            for label in ["机型 · 华为 Pura X View", "华为", "Apple", "选择型号", "iPhone Duo 内屏", "添加同设备横屏"] {
+            click(&mut cfg, if desktop { "详情  ›" } else { "详情" });
+            for label in [
+                "机型 · 华为 Pura X View",
+                "华为",
+                "Apple",
+                "选择型号",
+                "iPhone Duo 内屏",
+                "添加同设备横屏",
+            ] {
                 click(&mut cfg, label);
             }
             let saved = AppConfig::from_json_or_default(&cfg.to_json()).effective_screens();
