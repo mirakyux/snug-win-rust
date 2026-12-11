@@ -1094,7 +1094,13 @@ impl MobileLibraryUi {
     ) {
         let query = self.query.trim();
         if query.is_empty() {
-            for group in snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&self.view.installed)) {
+            // Running apps can be absent from the installed-app scan (portable apps,
+            // per-user launchers, and apps whose shortcut was not discovered). Keep
+            // them in the empty-query browse list, while `sorted` de-duplicates an
+            // app that is present in both sources by AppId.
+            let mut candidates = self.view.installed.clone();
+            candidates.extend(apps.iter().map(|app| app.app.clone()));
+            for group in snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&candidates)) {
                 ui.label(egui::RichText::new(group.letter).small().weak());
                 for app in group.apps {
                     self.search_app_result(ui, library, apps, state, palette, app, action);
@@ -2000,6 +2006,57 @@ mod tests {
         assert!(action.is_none());
         assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "F").is_some()));
         assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "Fixture editor").is_some()));
+    }
+
+    #[test]
+    fn empty_search_includes_running_apps_missing_from_installed_scan_once() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let installed = fixture().running()[0].app.clone();
+        let portable = AppInfo {
+            app_id: "portable-helper.exe".into(),
+            name: "Portable helper".into(),
+            ..installed.clone()
+        };
+        let mut running = fixture().running().to_vec();
+        running.push(RunningApp {
+            app: portable,
+            pid: 991235,
+            windows: Vec::new(),
+        });
+        let mut library = Library::with_data(vec![installed], running);
+        let mut view = MobileLibraryUi {
+            searching: true,
+            ..Default::default()
+        };
+
+        let (output, action) = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            egui::vec2(400.0, 900.0),
+            vec![],
+        );
+        assert!(action.is_none());
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| text_rect(&shape.shape, "Portable helper").is_some())
+                .count(),
+            1,
+            "running-only app should be listed exactly once"
+        );
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| text_rect(&shape.shape, "Fixture editor").is_some())
+                .count(),
+            1,
+            "installed and running app should remain de-duplicated"
+        );
     }
 
     #[test]
