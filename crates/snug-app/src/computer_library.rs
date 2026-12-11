@@ -8,9 +8,17 @@ use std::collections::HashSet;
 use crate::library::{Library, LibraryView};
 use crate::mobile_library::LibraryAction;
 
-const PIN_BUTTON_WIDTH: f32 = 80.0;
-const RESTORE_BUTTON_WIDTH: f32 = 72.0;
+const PIN_BUTTON_WIDTH: f32 = crate::theme::tokens::DESKTOP_TARGET;
+const RESTORE_BUTTON_WIDTH: f32 = crate::theme::tokens::DESKTOP_TARGET;
 const PRIMARY_ROW_MIN_WIDTH: f32 = 160.0;
+
+fn pin_control_id(app_id: &str) -> egui::Id {
+    egui::Id::new(("computer-library", "pin", app_id))
+}
+
+fn restore_control_id(window: WindowKey) -> egui::Id {
+    egui::Id::new(("computer-library", "restore", window))
+}
 
 #[derive(Default)]
 pub(crate) struct ComputerLibrary {
@@ -67,22 +75,18 @@ fn pin_button(
 ) {
     let label = pin_label(library, app);
     let selected = library.is_pinned(&app.app_id);
-    let response = ui
-        .add_enabled(
-            enabled,
-            egui::Button::new(label)
-                .selected(selected)
-                .min_size(egui::vec2(PIN_BUTTON_WIDTH, crate::theme::tokens::DESKTOP_TARGET)),
-        )
-        .on_hover_text(format!("{label}：{}", app.name));
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
-            ui.is_enabled() && enabled,
+    let response = ui.add_enabled_ui(enabled, |ui| {
+        crate::mobile_library::library_icon_control(
+            ui,
+            pin_control_id(&app.app_id),
+            &format!("{label} {}", app.name),
+            crate::mobile_library::Glyph::Pin,
+            crate::theme::palette(ui.visuals().dark_mode),
+            egui::vec2(PIN_BUTTON_WIDTH, crate::theme::tokens::DESKTOP_TARGET),
             selected,
-            format!("{label} {}", app.name),
+            false,
         )
-    });
+    }).inner;
     if response.clicked() {
         *action = Some(ComputerAction::Library(LibraryAction::TogglePin(
             app.app_id.clone(),
@@ -478,17 +482,10 @@ mod pin_context_menu_tests {
         })
     }
 
-    fn button_rect(output: &egui::FullOutput, width: f32, below_y: f32) -> Option<egui::Rect> {
-        output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect)
-                if (rect.rect.width() - width).abs() < 0.5
-                    && (rect.rect.height() - crate::theme::tokens::DESKTOP_TARGET).abs() < 0.5
-                    && rect.rect.top() > below_y =>
-            {
-                Some(rect.rect)
-            }
-            _ => None,
-        })
+    fn control_rect(ctx: &egui::Context, id: egui::Id) -> egui::Rect {
+        ctx.read_response(id)
+            .expect("icon control keeps its accessible hit target")
+            .rect
     }
 
     fn open_pin_menu(
@@ -536,8 +533,8 @@ mod pin_context_menu_tests {
     #[test]
     fn desktop_app_row_exposes_a_visible_pin_action_without_opening_the_app() {
         let (ctx, mut dock, mut library) = fixture();
-        let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
-        let pin = text_rect(&output, "置顶").expect("the row exposes pin without requiring right-click");
+        let _ = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
+        let pin = control_rect(&ctx, pin_control_id("fixture.exe"));
         let (request, _) = pointer_click(
             &ctx,
             &mut dock,
@@ -556,8 +553,8 @@ mod pin_context_menu_tests {
     #[test]
     fn preview_keeps_the_visible_pin_action_read_only() {
         let (ctx, mut dock, mut library) = fixture();
-        let (_, output) = frame_output(&ctx, &mut dock, &mut library, true, Vec::new());
-        let pin = text_rect(&output, "置顶").expect("the preview explains the available action");
+        let _ = frame_output(&ctx, &mut dock, &mut library, true, Vec::new());
+        let pin = control_rect(&ctx, pin_control_id("fixture.exe"));
         let (request, _) = pointer_click(
             &ctx,
             &mut dock,
@@ -574,7 +571,7 @@ mod pin_context_menu_tests {
     fn visible_pin_action_fits_narrow_desktop_library_width() {
         for width in [220.0, 260.0] {
             let (ctx, mut dock, mut library) = fixture();
-            let (_, output) = frame_output_with_work_at(
+            let _ = frame_output_with_work_at(
                 &ctx,
                 &mut dock,
                 &mut library,
@@ -583,7 +580,11 @@ mod pin_context_menu_tests {
                 egui::vec2(width, 600.0),
                 Vec::new(),
             );
-            let pin = text_rect(&output, "置顶").expect("pin action stays visible at narrow width");
+            let pin = control_rect(&ctx, pin_control_id("fixture.exe"));
+            assert_eq!(
+                pin.size(),
+                egui::vec2(PIN_BUTTON_WIDTH, crate::theme::tokens::DESKTOP_TARGET)
+            );
             assert!(pin.right() <= width);
         }
     }
@@ -604,10 +605,13 @@ mod pin_context_menu_tests {
                 Vec::new(),
             );
             let primary = text_rect(&output, "移至此屏").expect("primary window action stays visible");
-            let restore = button_rect(&output, RESTORE_BUTTON_WIDTH, primary.center().y)
-                .expect("borrowed window keeps its restore hit target");
-            let pin = button_rect(&output, PIN_BUTTON_WIDTH, primary.center().y)
-                .expect("window's app keeps its pin hit target");
+            let restore = control_rect(&ctx, restore_control_id(WindowKey::new(991234, 7)));
+            let pin = control_rect(&ctx, pin_control_id("fixture.exe"));
+            assert_eq!(restore.size(), pin.size());
+            assert_eq!(
+                pin.size(),
+                egui::vec2(PIN_BUTTON_WIDTH, crate::theme::tokens::DESKTOP_TARGET)
+            );
             for (label, rect) in [("restore", restore), ("pin", pin)] {
                 assert!(rect.left() >= 0.0, "{label} extends left of a {width}px library: {rect:?}");
                 assert!(rect.right() <= width, "{label} extends right of a {width}px library: {rect:?}");
@@ -648,7 +652,7 @@ mod pin_context_menu_tests {
 
             let (restore_ctx, mut restore_dock, mut restore_library) = fixture_with_window();
             let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
-            let (_, restore_output) = frame_output_with_work_at_and_borrowed(
+            let _ = frame_output_with_work_at_and_borrowed(
                 &restore_ctx,
                 &mut restore_dock,
                 &mut restore_library,
@@ -658,9 +662,7 @@ mod pin_context_menu_tests {
                 egui::vec2(width, 600.0),
                 Vec::new(),
             );
-            let primary = text_rect(&restore_output, "移至此屏").expect("primary action is visible");
-            let restore = button_rect(&restore_output, RESTORE_BUTTON_WIDTH, primary.center().y)
-                .expect("restore hit target is visible");
+            let restore = control_rect(&restore_ctx, restore_control_id(WindowKey::new(991234, 7)));
             let (request, _) = pointer_click_with_borrowed(
                 &restore_ctx,
                 &mut restore_dock,
@@ -680,7 +682,7 @@ mod pin_context_menu_tests {
 
             let (pin_ctx, mut pin_dock, mut pin_library) = fixture_with_window();
             let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
-            let (_, pin_output) = frame_output_with_work_at_and_borrowed(
+            let _ = frame_output_with_work_at_and_borrowed(
                 &pin_ctx,
                 &mut pin_dock,
                 &mut pin_library,
@@ -690,9 +692,7 @@ mod pin_context_menu_tests {
                 egui::vec2(width, 600.0),
                 Vec::new(),
             );
-            let primary = text_rect(&pin_output, "移至此屏").expect("primary action is visible");
-            let pin = button_rect(&pin_output, PIN_BUTTON_WIDTH, primary.center().y)
-                .expect("pin hit target is visible");
+            let pin = control_rect(&pin_ctx, pin_control_id("fixture.exe"));
             let (request, _) = pointer_click_with_borrowed(
                 &pin_ctx,
                 &mut pin_dock,
@@ -878,7 +878,7 @@ mod pin_context_menu_tests {
         );
         assert!(request.is_none());
         assert!(contains_text(&output, "正在移至此屏 · Fixture document"));
-        let pin = text_rect(&output, "置顶").expect("disabled pin control remains visible");
+        let pin = control_rect(&ctx, pin_control_id("fixture.exe"));
         let (request, _) = pointer_click_with_busy(
             &ctx,
             &mut dock,
@@ -896,8 +896,8 @@ mod pin_context_menu_tests {
     fn desktop_pin_button_reports_its_selected_state() {
         let (ctx, mut dock, mut library) = fixture();
         library.set_pins(&["fixture.exe".into()]);
-        let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
-        let target = text_rect(&output, "取消置顶").expect("pinned shortcut exposes unpin");
+        let _ = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
+        let target = control_rect(&ctx, pin_control_id("fixture.exe"));
         let (_, output) = pointer_click(
             &ctx,
             &mut dock,
@@ -1272,15 +1272,20 @@ impl ComputerLibrary {
                                                     },
                                                 );
                                                 if let Some(window) = restore
-                                                    && ui
-                                                        .add_sized(
-                                                            [
-                                                                RESTORE_BUTTON_WIDTH,
-                                                                crate::theme::tokens::DESKTOP_TARGET,
-                                                            ],
-                                                            egui::Button::new("还原"),
-                                                        )
-                                                        .clicked()
+                                                    && crate::mobile_library::library_icon_control(
+                                                        ui,
+                                                        restore_control_id(window),
+                                                        "还原窗口",
+                                                        crate::mobile_library::Glyph::Restore,
+                                                        palette,
+                                                        egui::vec2(
+                                                            RESTORE_BUTTON_WIDTH,
+                                                            crate::theme::tokens::DESKTOP_TARGET,
+                                                        ),
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .clicked()
                                                 {
                                                     action = Some(ComputerAction::Return(window));
                                                 }
@@ -1325,15 +1330,20 @@ impl ComputerLibrary {
                                                     (ui.available_width() - action_width).max(0.0),
                                                 );
                                                 if let Some(window) = restore
-                                                    && ui
-                                                        .add_sized(
-                                                            [
-                                                                RESTORE_BUTTON_WIDTH,
-                                                                crate::theme::tokens::DESKTOP_TARGET,
-                                                            ],
-                                                            egui::Button::new("还原"),
-                                                        )
-                                                        .clicked()
+                                                    && crate::mobile_library::library_icon_control(
+                                                        ui,
+                                                        restore_control_id(window),
+                                                        "还原窗口",
+                                                        crate::mobile_library::Glyph::Restore,
+                                                        palette,
+                                                        egui::vec2(
+                                                            RESTORE_BUTTON_WIDTH,
+                                                            crate::theme::tokens::DESKTOP_TARGET,
+                                                        ),
+                                                        false,
+                                                        false,
+                                                    )
+                                                    .clicked()
                                                 {
                                                     action = Some(ComputerAction::Return(window));
                                                 }

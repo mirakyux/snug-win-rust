@@ -1,21 +1,26 @@
 use super::super::{
-    phone_screen_mode_controls, screen_spec_text, AppConfig, RESOLUTION_PRESETS, ResolutionDraft,
-    ScreenConfig, ScreenResolution, SettingsAction, SettingsWindow, egui,
+    phone_screen_mode_controls, screen_list_row, screen_resolution_editor, screen_spec_text,
+    AppConfig, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig, ScreenResolution, SettingsAction,
+    SettingsWindow, egui,
 };
 use crate::theme::tokens;
-use snug_core::{DeviceKind, ScreenOrientation};
+use snug_core::DeviceKind;
 
 impl SettingsWindow {
     pub(super) fn desktop_screens(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         let palette = crate::theme::palette(ui.visuals().dark_mode);
         if self.adding_screen {
-            if ui
-                .add(
-                    egui::Button::new("‹ 屏幕列表")
-                        .min_size(egui::vec2(120.0, tokens::SETTINGS_ROW_TARGET)),
-                )
-                .on_hover_text("返回已配置屏幕")
-                .clicked()
+            if crate::mobile_library::library_icon_control(
+                ui,
+                egui::Id::new(("settings", "desktop", "back-to-screens")),
+                "返回已配置屏幕",
+                crate::mobile_library::Glyph::ArrowLeft,
+                palette,
+                egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
+                false,
+                false,
+            )
+            .clicked()
             {
                 self.adding_screen = false;
                 self.reset_scroll = true;
@@ -33,13 +38,17 @@ impl SettingsWindow {
                 self.confirm_delete = false;
                 return;
             };
-            if ui
-                .add(
-                    egui::Button::new("‹ 屏幕列表")
-                        .min_size(egui::vec2(120.0, tokens::SETTINGS_ROW_TARGET)),
-                )
-                .on_hover_text("返回已配置屏幕")
-                .clicked()
+            if crate::mobile_library::library_icon_control(
+                ui,
+                egui::Id::new(("settings", "desktop", "back-to-screens")),
+                "返回已配置屏幕",
+                crate::mobile_library::Glyph::ArrowLeft,
+                palette,
+                egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
+                false,
+                false,
+            )
+            .clicked()
             {
                 self.screen_detail = None;
                 self.confirm_delete = false;
@@ -62,22 +71,41 @@ impl SettingsWindow {
             return;
         }
 
-        self.desktop_screen_status_controls(ui, cfg);
-        ui.add_space(tokens::SPACE_S);
-        phone_screen_mode_controls(ui, cfg);
-        ui.add_space(tokens::SPACE_L);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("屏幕");
-            if ui
-                .add_enabled(
-                    screens.len() < ScreenConfig::LIMIT,
-                    egui::Button::new("添加屏幕")
-                        .min_size(egui::vec2(112.0, tokens::SETTINGS_ROW_TARGET)),
+            ui.label(
+                egui::RichText::new("屏幕")
+                    .size(tokens::FONT_SECTION)
+                    .strong(),
+            );
+            let add = ui.add_enabled_ui(screens.len() < ScreenConfig::LIMIT, |ui| {
+                crate::mobile_library::library_icon_control(
+                    ui,
+                    egui::Id::new(("settings", "desktop", "add-screen")),
+                    "添加屏幕",
+                    crate::mobile_library::Glyph::Plus,
+                    palette,
+                    egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
+                    false,
+                    false,
                 )
-                .clicked()
-            {
+            });
+            if add.inner.clicked() {
                 self.adding_screen = true;
                 self.reset_scroll = true;
+            }
+            if crate::mobile_library::library_icon_control(
+                ui,
+                egui::Id::new(("settings", "desktop", "preview-screen")),
+                "预览界面",
+                crate::mobile_library::Glyph::Window,
+                palette,
+                egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
+                false,
+                false,
+            )
+            .clicked()
+            {
+                self.actions.push(SettingsAction::OpenPreview);
             }
         });
         if screens.is_empty() {
@@ -85,45 +113,44 @@ impl SettingsWindow {
         }
         for screen in &screens {
             let screen_id = screen.id.clone();
+            let summary = format!(
+                "{} · {} · {}",
+                screen.effective_display_name(),
+                screen.device.kind.display_name(),
+                screen_spec_text(screen)
+            );
+            let pending = self
+                .resolution_drafts
+                .get(&screen.id)
+                .is_some_and(|draft| draft.differs_from_screen(screen));
             ui.push_id(("desktop-screen-row", screen_id), |ui| {
                 crate::theme::card_frame(palette, tokens::CARD_PADDING)
                     .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&screen.name).strong());
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {} · {}",
-                                        screen.effective_display_name(),
-                                        screen.device.kind.display_name(),
-                                        screen_spec_text(screen)
-                                    ))
-                                    .small()
-                                    .weak(),
-                                );
-                            });
+                        ui.horizontal(|ui| {
+                            let watching = self.status.watched_screen.as_deref()
+                                == Some(screen.id.as_str());
+                            let spacing = ui.spacing().item_spacing.x;
+                            let status_width = if watching { 54.0 + spacing } else { 0.0 };
+                            let row_width = (ui.available_width() - 82.0 - status_width - spacing)
+                                .max(0.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(row_width, tokens::SETTINGS_ROW_TARGET),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    if screen_list_row(
+                                        ui,
+                                        screen,
+                                        &summary,
+                                        tokens::SETTINGS_ROW_TARGET,
+                                        pending,
+                                    ) {
+                                        self.select_screen_detail(screen);
+                                    }
+                                },
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add_sized(
-                                            [72.0, tokens::SETTINGS_ROW_TARGET],
-                                            egui::Button::new("详情  ›"),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.select_screen_detail(screen);
-                                    }
-                                    if self.status.watched_screen.as_deref()
-                                        == Some(screen.id.as_str())
-                                    {
-                                        ui.label(
-                                            egui::RichText::new("正在看")
-                                                .small()
-                                                .strong()
-                                                .color(ui.visuals().hyperlink_color),
-                                        );
-                                    }
                                     let mut enabled = screen.enabled;
                                     if ui
                                         .add_sized(
@@ -138,6 +165,14 @@ impl SettingsWindow {
                                             current
                                         });
                                     }
+                                    if watching {
+                                        ui.label(
+                                            egui::RichText::new("正在看")
+                                                .small()
+                                                .strong()
+                                                .color(ui.visuals().hyperlink_color),
+                                        );
+                                    }
                                 },
                             );
                         });
@@ -145,6 +180,16 @@ impl SettingsWindow {
             });
             ui.add_space(tokens::SPACE_S);
         }
+
+        ui.add_space(tokens::SPACE_S);
+        ui.label(
+            egui::RichText::new("显示与运行状态")
+                .size(tokens::FONT_SECTION)
+                .strong(),
+        );
+        self.desktop_screen_status_controls(ui, cfg);
+        ui.add_space(tokens::SPACE_S);
+        phone_screen_mode_controls(ui, cfg);
 
         ui.add_space(tokens::SPACE_S);
         ui.collapsing("Windows 专属显示行为", |ui| {
@@ -163,9 +208,6 @@ impl SettingsWindow {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(&self.status.status_summary).strong());
-                    if ui.button("预览界面").clicked() {
-                        self.actions.push(SettingsAction::OpenPreview);
-                    }
                     if ui.button("虚拟屏投影").clicked() {
                         self.actions.push(SettingsAction::OpenProjection);
                     }
@@ -258,50 +300,20 @@ impl SettingsWindow {
             ui.label(egui::RichText::new("设备型号").strong());
             changed |= self.edit_model(ui, &mut screen);
 
-            ui.add_space(tokens::SPACE_S);
-            ui.label(egui::RichText::new("分辨率").strong());
-            ui.weak("调整值先作为预览草稿；点击「应用分辨率」后才会更改这块屏。");
             let draft = self
                 .resolution_drafts
                 .entry(id.clone())
                 .or_insert_with(|| ResolutionDraft::from_screen(&screen));
-            desktop_resolution(ui, draft);
-            super::super::resolution::remote_controls(
+            changed |= screen_resolution_editor(
                 ui,
                 draft,
-                &screen,
+                &mut screen,
+                self.status.failed_resolution_screen.as_deref() == Some(&id),
+                &mut self.actions,
+                &mut self.resolution_reset_notice,
+                tokens::SETTINGS_ROW_TARGET,
                 self.status.rustdesk_viewport,
             );
-            super::super::resolution::clarity_controls(ui, draft, &screen);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        draft.resolution().is_some(),
-                        egui::Button::new("应用分辨率"),
-                    )
-                    .clicked()
-                {
-                    if draft.apply(&mut screen) {
-                        changed = true;
-                    } else {
-                        self.actions
-                            .push(SettingsAction::RetryResolution(id.clone()));
-                    }
-                }
-                if ui.button("恢复默认").clicked() {
-                    let fit = snug_core::ScreenPlan::fit_of(&screen);
-                    let (width, height) = fit.pixel_size(fit.base_width());
-                    *draft = ResolutionDraft::from_resolution(
-                        screen.default_resolution_for_editor(orientation_for(width, height)),
-                    );
-                }
-            });
-            if self.status.failed_resolution_screen.as_deref() == Some(&id) {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Windows 未确认目标分辨率，请重新应用。",
-                );
-            }
         });
         if changed {
             *cfg = cfg.with_screen_updated(&id, |_| screen.clone());
@@ -423,14 +435,6 @@ fn desktop_resolution(ui: &mut egui::Ui, draft: &mut ResolutionDraft) {
     }
 }
 
-fn orientation_for(width: i32, height: i32) -> ScreenOrientation {
-    if width > height {
-        ScreenOrientation::Landscape
-    } else {
-        ScreenOrientation::Portrait
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +444,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
         let mut cfg = AppConfig::default().sanitize();
+        let screen_id = cfg.effective_screens()[0].id.clone();
         let screen = &mut cfg.screens.as_mut().unwrap()[0];
         screen.resolution = Some(ScreenResolution {
             width: 720,
@@ -447,7 +452,7 @@ mod tests {
         });
         let mut settings = SettingsWindow::new();
         settings.open();
-        settings.screen_detail = Some(screen.id.clone());
+        settings.screen_detail = Some(screen_id.clone());
         settings.screen_name_draft = screen.name.clone();
 
         fn frame(
@@ -471,7 +476,7 @@ mod tests {
 
         for (text, expected) in [
             (
-                "恢复默认",
+                "↺",
                 ScreenResolution {
                     width: 720,
                     height: 1280,
@@ -480,16 +485,28 @@ mod tests {
             ("应用分辨率", ScreenResolution::DEFAULT),
         ] {
             let output = frame(&ctx, &mut settings, &mut cfg, Vec::new());
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(shape) if shape.galley.text() == text => {
-                        Some(shape.galley.rect.translate(shape.pos.to_vec2()).center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("missing desktop button {text}"));
+            let pos = if text == "↺" {
+                ctx.read_response(egui::Id::new((
+                    "settings",
+                    "desktop",
+                    "resolution-default",
+                    screen_id.as_str(),
+                )))
+                .expect("default resolution icon remains accessible")
+                .rect
+                .center()
+            } else {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(shape) if shape.galley.text() == text => {
+                            Some(shape.galley.rect.translate(shape.pos.to_vec2()).center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing desktop button {text}"))
+            };
             for pressed in [true, false] {
                 frame(
                     &ctx,
@@ -723,28 +740,51 @@ mod tests {
                 );
             }
         };
+        let click_control = |settings: &mut SettingsWindow, cfg: &mut AppConfig, id: egui::Id| {
+            let _ = frame(settings, cfg, Vec::new());
+            let pos = ctx
+                .read_response(id)
+                .expect("icon-only control keeps a stable hit target")
+                .rect
+                .center();
+            for pressed in [true, false] {
+                frame(
+                    settings,
+                    cfg,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
 
         let output = frame(&mut settings, &mut cfg, Vec::new());
-        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "添加屏幕")));
+        let add_screen_id = egui::Id::new(("settings", "desktop", "add-screen"));
+        assert!(ctx.read_response(add_screen_id).is_some());
         assert!(output.shapes.iter().all(|shape| !matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "应用分辨率")));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "Windows 专属显示行为")));
 
-        click(&mut settings, &mut cfg, "详情  ›");
+        let screen_name = cfg.effective_screens()[0].name.clone();
+        click(&mut settings, &mut cfg, &screen_name);
         let detail = frame(&mut settings, &mut cfg, Vec::new());
         assert!(detail.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "应用分辨率")));
-        assert!(detail.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "‹ 屏幕列表")));
+        let back_id = egui::Id::new(("settings", "desktop", "back-to-screens"));
+        assert!(ctx.read_response(back_id).is_some());
         assert!(detail.shapes.iter().all(|shape| !matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "添加屏幕")));
 
-        click(&mut settings, &mut cfg, "‹ 屏幕列表");
+        click_control(&mut settings, &mut cfg, back_id);
         let list = frame(&mut settings, &mut cfg, Vec::new());
-        assert!(list.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text() == "添加屏幕")));
+        assert!(ctx.read_response(add_screen_id).is_some());
         assert!(list.shapes.iter().all(|shape| !matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "应用分辨率")));
         assert!(settings.screen_detail.is_none());

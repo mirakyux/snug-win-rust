@@ -27,6 +27,8 @@ pub struct Palette {
     pub tint: egui::Color32,
     /// 搜索框、分段轨道等轻凹底色。
     pub field: egui::Color32,
+    /// 卡片内的分隔线。
+    pub separator: egui::Color32,
     /// 触摸屏黑色分组背景上的浅填充。
     pub touch_fill: egui::Color32,
     /// 触摸屏分段控件的选中块。
@@ -53,6 +55,7 @@ impl Palette {
         selected_fill: egui::Color32::from_rgb(29, 70, 110),
         tint: egui::Color32::from_rgb(87, 170, 255),
         field: egui::Color32::from_rgb(50, 50, 52),
+        separator: egui::Color32::from_rgb(74, 74, 78),
         touch_fill: egui::Color32::from_rgb(28, 28, 30),
         segment: egui::Color32::from_rgb(99, 99, 102),
         text: egui::Color32::from_rgb(245, 245, 247),
@@ -70,6 +73,7 @@ impl Palette {
         selected_fill: egui::Color32::from_rgb(215, 232, 255),
         tint: egui::Color32::from_rgb(0, 122, 255),
         field: egui::Color32::from_rgb(227, 227, 233),
+        separator: egui::Color32::from_rgb(242, 242, 247),
         touch_fill: egui::Color32::from_rgb(227, 227, 233),
         segment: egui::Color32::WHITE,
         text: egui::Color32::from_rgb(28, 28, 30),
@@ -102,12 +106,17 @@ pub(crate) mod tokens {
     pub const FIELD_HEIGHT: f32 = 48.0;
     pub const SETTINGS_ROW_TARGET: f32 = 48.0;
     pub const DESKTOP_TARGET: f32 = 44.0;
-    pub const FONT_BODY: f32 = 18.0;
-    pub const FONT_LABEL: f32 = 15.0;
-    pub const FONT_CAPTION: f32 = 13.0;
+    pub const FONT_BODY: f32 = 16.0;
+    pub const FONT_LABEL: f32 = 14.0;
+    pub const FONT_CAPTION: f32 = 12.0;
     pub const FONT_SMALL: f32 = 12.0;
-    pub const FONT_TITLE_LARGE: f32 = 40.0;
-    pub const FONT_TITLE_COMPACT: f32 = 22.0;
+    pub const FONT_SECTION: f32 = 17.0;
+    pub const FONT_TITLE_LARGE: f32 = 28.0;
+    pub const FONT_TITLE_COMPACT: f32 = 20.0;
+    pub const FONT_TOUCH_APP_TITLE: f32 = 18.0;
+    pub const FONT_TOUCH_APP_SUBTITLE: f32 = 14.0;
+    pub const FONT_TOUCH_WINDOW: f32 = 16.0;
+    pub const TOUCH_APP_ICON: f32 = 40.0;
     pub const FONT_DESKTOP: f32 = 14.0;
     pub const FONT_DESKTOP_SMALL: f32 = 12.0;
 }
@@ -212,7 +221,10 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(tokens::FONT_BODY));
     style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(tokens::FONT_LABEL));
     style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(tokens::FONT_CAPTION));
-    style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
+    style.text_styles.insert(
+        egui::TextStyle::Heading,
+        egui::FontId::proportional(tokens::FONT_TITLE_COMPACT),
+    );
     style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
@@ -252,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn touch_geometry_tokens_follow_the_upstream_v216_scale() {
+    fn touch_targets_keep_upstream_geometry_with_a_compact_type_scale() {
         assert_eq!(tokens::TOUCH_TARGET, 56.0);
         assert_eq!(tokens::PAGE_MARGIN, 20.0);
         assert_eq!(tokens::CARD_PADDING, 12.0);
@@ -263,10 +275,17 @@ mod tests {
         assert_eq!(tokens::ICON_RADIUS, 13);
         assert_eq!(tokens::FIELD_HEIGHT, 48.0);
         assert_eq!(tokens::SETTINGS_ROW_TARGET, 48.0);
-        assert_eq!(tokens::FONT_BODY, 18.0);
-        assert_eq!(tokens::FONT_LABEL, 15.0);
-        assert_eq!(tokens::FONT_TITLE_LARGE, 40.0);
-        assert_eq!(tokens::FONT_TITLE_COMPACT, 22.0);
+        assert_eq!(tokens::FONT_BODY, 16.0);
+        assert_eq!(tokens::FONT_LABEL, 14.0);
+        assert_eq!(tokens::FONT_CAPTION, 12.0);
+        assert_eq!(tokens::FONT_SMALL, 12.0);
+        assert_eq!(tokens::FONT_SECTION, 17.0);
+        assert_eq!(tokens::FONT_TITLE_LARGE, 28.0);
+        assert_eq!(tokens::FONT_TITLE_COMPACT, 20.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_TITLE, 18.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_SUBTITLE, 14.0);
+        assert_eq!(tokens::FONT_TOUCH_WINDOW, 16.0);
+        assert_eq!(tokens::TOUCH_APP_ICON, 40.0);
     }
 
     #[test]
@@ -278,6 +297,8 @@ mod tests {
         assert_eq!(Palette::DARK.card, egui::Color32::from_rgb(28, 28, 30));
         assert_eq!(Palette::DARK.touch_fill, Palette::DARK.card);
         assert_eq!(Palette::DARK.segment, egui::Color32::from_rgb(99, 99, 102));
+        assert_eq!(Palette::DARK.separator, egui::Color32::from_rgb(74, 74, 78));
+        assert_eq!(Palette::LIGHT.separator, Palette::LIGHT.bg);
         assert_ne!(Palette::DARK.selected_fill, Palette::DARK.card_hover);
         assert_ne!(Palette::LIGHT.selected_fill, Palette::LIGHT.card_hover);
         assert_eq!(Palette::LIGHT.accent, egui::Color32::from_rgb(0, 96, 184));
