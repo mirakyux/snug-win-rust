@@ -374,14 +374,18 @@ impl PhoneHomeApp {
             .frame(
                 egui::Frame::default()
                     .fill(palette.card)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .corner_radius(crate::theme::tokens::CARD_RADIUS)
+                    .inner_margin(egui::Margin::symmetric(
+                        crate::theme::tokens::SPACE_M as i8,
+                        crate::theme::tokens::SPACE_S as i8,
+                    )),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let enter = ui.add(
                         egui::Button::new(
                             egui::RichText::new("📱 进入手机屏")
-                                .size(15.0)
+                                .size(crate::theme::tokens::FONT_LABEL)
                                 .color(palette.text),
                         )
                         .frame(false),
@@ -1400,7 +1404,7 @@ impl eframe::App for PhoneHomeApp {
                 if let Some(config) = selected_screen_config(&self.config, displayed_screen(&self.active_screen, &self.preview)) {
                     self.computer_library.screen_name = config.name;
                 }
-                match self.computer_library.show(ctx, &mut self.library, screen, state.work.is_some(), &state.borrowed, self.preview.is_some()) {
+                match self.computer_library.show(ctx, &mut self.library, screen, state.work.as_ref(), &state.borrowed, self.preview.is_some()) {
                     Some(ComputerAction::Focus(window)) if self.preview.is_none() => {
                         self.controller.focus_window(window.key, screen);
                     }
@@ -1500,11 +1504,7 @@ impl PhoneHomeApp {
         );
         let mut action = None;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::default()
-                    .fill(self.palette.home_bar)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
-            )
+            .frame(crate::theme::home_bar_frame(self.palette))
             .show(ctx, |ui| {
                 ui.add_enabled_ui(state.work.is_none(), |ui| {
                     action = return_bar(

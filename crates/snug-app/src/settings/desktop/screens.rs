@@ -1,15 +1,19 @@
 use super::super::{
-    AppConfig, PHONE_SCREEN_MODES, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig,
-    ScreenResolution, SettingsAction, SettingsWindow, egui, phone_screen_mode_label,
-    screen_spec_text,
+    phone_screen_mode_controls, screen_spec_text, AppConfig, RESOLUTION_PRESETS, ResolutionDraft,
+    ScreenConfig, ScreenResolution, SettingsAction, SettingsWindow, egui,
 };
+use crate::theme::tokens;
 use snug_core::{DeviceKind, ScreenOrientation};
 
 impl SettingsWindow {
     pub(super) fn desktop_screens(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
         if self.adding_screen {
             if ui
-                .button("‹ 屏幕列表")
+                .add(
+                    egui::Button::new("‹ 屏幕列表")
+                        .min_size(egui::vec2(120.0, tokens::SETTINGS_ROW_TARGET)),
+                )
                 .on_hover_text("返回已配置屏幕")
                 .clicked()
             {
@@ -17,7 +21,7 @@ impl SettingsWindow {
                 self.reset_scroll = true;
                 return;
             }
-            ui.add_space(8.0);
+            ui.add_space(tokens::SPACE_S);
             self.desktop_add_screen(ui, cfg);
             return;
         }
@@ -30,7 +34,10 @@ impl SettingsWindow {
                 return;
             };
             if ui
-                .button("‹ 屏幕列表")
+                .add(
+                    egui::Button::new("‹ 屏幕列表")
+                        .min_size(egui::vec2(120.0, tokens::SETTINGS_ROW_TARGET)),
+                )
                 .on_hover_text("返回已配置屏幕")
                 .clicked()
             {
@@ -39,7 +46,7 @@ impl SettingsWindow {
                 self.reset_scroll = true;
                 return;
             }
-            ui.add_space(8.0);
+            ui.add_space(tokens::SPACE_S);
             ui.heading(&screen.name);
             ui.label(
                 egui::RichText::new(format!(
@@ -50,19 +57,22 @@ impl SettingsWindow {
                 .small()
                 .weak(),
             );
-            ui.add_space(12.0);
+            ui.add_space(tokens::SPACE_M);
             self.desktop_edit_screen(ui, cfg, screen);
             return;
         }
 
         self.desktop_screen_status_controls(ui, cfg);
-        ui.add_space(16.0);
+        ui.add_space(tokens::SPACE_S);
+        phone_screen_mode_controls(ui, cfg);
+        ui.add_space(tokens::SPACE_L);
         ui.horizontal_wrapped(|ui| {
             ui.heading("屏幕");
             if ui
                 .add_enabled(
                     screens.len() < ScreenConfig::LIMIT,
-                    egui::Button::new("添加屏幕"),
+                    egui::Button::new("添加屏幕")
+                        .min_size(egui::vec2(112.0, tokens::SETTINGS_ROW_TARGET)),
                 )
                 .clicked()
             {
@@ -76,8 +86,7 @@ impl SettingsWindow {
         for screen in &screens {
             let screen_id = screen.id.clone();
             ui.push_id(("desktop-screen-row", screen_id), |ui| {
-                egui::Frame::group(ui.style())
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                crate::theme::card_frame(palette, tokens::CARD_PADDING)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.vertical(|ui| {
@@ -97,7 +106,10 @@ impl SettingsWindow {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .add_sized([72.0, 44.0], egui::Button::new("详情  ›"))
+                                        .add_sized(
+                                            [72.0, tokens::SETTINGS_ROW_TARGET],
+                                            egui::Button::new("详情  ›"),
+                                        )
                                         .clicked()
                                     {
                                         self.select_screen_detail(screen);
@@ -115,7 +127,7 @@ impl SettingsWindow {
                                     let mut enabled = screen.enabled;
                                     if ui
                                         .add_sized(
-                                            [82.0, 44.0],
+                                            [82.0, tokens::SETTINGS_ROW_TARGET],
                                             egui::Checkbox::new(&mut enabled, "启用"),
                                         )
                                         .changed()
@@ -131,23 +143,23 @@ impl SettingsWindow {
                         });
                     });
             });
-            ui.add_space(6.0);
+            ui.add_space(tokens::SPACE_S);
         }
 
-        ui.add_space(8.0);
+        ui.add_space(tokens::SPACE_S);
         ui.collapsing("Windows 专属显示行为", |ui| {
             ui.label(egui::RichText::new(
                 "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。"
             ).small().weak());
-            ui.add_space(8.0);
+            ui.add_space(tokens::SPACE_S);
             self.desktop_windows_behavior_controls(ui, cfg);
         });
         self.show_windows_primary_status(ui);
     }
 
     fn desktop_screen_status_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::same(12))
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        crate::theme::card_frame(palette, crate::theme::tokens::CARD_PADDING)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(&self.status.status_summary).strong());
@@ -193,22 +205,7 @@ impl SettingsWindow {
     }
 
     fn desktop_windows_behavior_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        let current_mode = cfg.phone_screen_mode();
-        let mut mode = current_mode;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("手机屏显示");
-            egui::ComboBox::from_id_salt("desktop-phone-screen-mode")
-                .selected_text(phone_screen_mode_label(mode))
-                .show_ui(ui, |ui| {
-                    for option in PHONE_SCREEN_MODES {
-                        ui.selectable_value(&mut mode, option, phone_screen_mode_label(option));
-                    }
-                });
-        });
-        if mode != current_mode {
-            cfg.set_phone_screen_mode(mode);
-        }
-        if mode == snug_core::PhoneScreenMode::Always {
+        if cfg.phone_screen_mode() == snug_core::PhoneScreenMode::Always {
             ui.checkbox(
                 &mut cfg.keep_windows_between_sessions,
                 "远控断开后，将窗口留在当前虚拟屏",
@@ -254,14 +251,14 @@ impl SettingsWindow {
             });
             changed |= self.edit_display_name(ui, cfg, &mut screen, true);
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
-            ui.add_space(12.0);
+            ui.add_space(tokens::SPACE_M);
             ui.label(egui::RichText::new("方向与使用模式").strong());
             changed |= super::super::screen_behavior_controls(ui, &mut screen);
-            ui.add_space(8.0);
+            ui.add_space(tokens::SPACE_S);
             ui.label(egui::RichText::new("设备型号").strong());
             changed |= self.edit_model(ui, &mut screen);
 
-            ui.add_space(8.0);
+            ui.add_space(tokens::SPACE_S);
             ui.label(egui::RichText::new("分辨率").strong());
             ui.weak("调整值先作为预览草稿；点击「应用分辨率」后才会更改这块屏。");
             let draft = self
@@ -311,7 +308,7 @@ impl SettingsWindow {
         }
         Self::add_other_direction(ui, cfg, &screen);
 
-        ui.add_space(4.0);
+        ui.add_space(tokens::SPACE_XS);
         if self.confirm_delete {
             ui.label("删除这块屏？屏幕会撤除，应用窗口归位。");
             ui.horizontal_wrapped(|ui| {

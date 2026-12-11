@@ -21,6 +21,7 @@
 //! 5. 通用切换浅色/深色/跟随系统，界面配色立刻更新。
 
 use eframe::egui;
+use crate::theme::tokens;
 use snug_core::config::ScreenResolution;
 use snug_core::desk::PhoneScreenErrorKind;
 use snug_core::{AppConfig, AppThemeMode, PhoneChoice, PhoneScreenMode, PhoneScreenSpec, ScreenConfig};
@@ -42,7 +43,7 @@ fn screen_behavior_controls(ui: &mut egui::Ui, screen: &mut ScreenConfig) -> boo
     ui.horizontal_wrapped(|ui| {
         for (value, label) in [(None, "按设备"), (Some(TouchScreen), "触摸"), (Some(Computer), "桌面")] {
             if ui.add(egui::Button::new(label).selected(screen.behavior == value)
-                .min_size(egui::vec2(60.0, 44.0))).clicked() {
+                .min_size(egui::vec2(60.0, crate::theme::tokens::TOUCH_TARGET))).clicked() {
                 screen.behavior = value;
             }
         }
@@ -72,6 +73,30 @@ pub(crate) fn phone_screen_mode_label(mode: PhoneScreenMode) -> &'static str {
         PhoneScreenMode::WhileConnected => "连接时显示",
         PhoneScreenMode::Always => "始终显示",
     }
+}
+
+fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
+    ui.strong("手机屏显示");
+    let mode = cfg.phone_screen_mode();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(
+            crate::theme::tokens::SPACE_S,
+            crate::theme::tokens::SPACE_S,
+        );
+        for option in PHONE_SCREEN_MODES {
+            if ui
+                .add(
+                    egui::Button::new(phone_screen_mode_label(option))
+                        .selected(mode == option)
+                        .min_size(egui::vec2(72.0, crate::theme::tokens::TOUCH_TARGET)),
+                )
+                .clicked()
+                && mode != option
+            {
+                cfg.set_phone_screen_mode(option);
+            }
+        }
+    });
 }
 
 /// 保留旧五种入口及索引；界面只呈现屏幕、交互、通用三类。
@@ -543,14 +568,14 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
         .show_ui(ui, |ui| {
             for (index, &(_, _, label)) in RESOLUTION_PRESETS.iter().enumerate() {
                 if ui
-                    .add_sized([ui.available_width(), 48.0], egui::Button::new(label))
+                    .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new(label))
                     .clicked()
                 {
                     draft.select_preset(index);
                 }
             }
             if ui
-                .add_sized([ui.available_width(), 48.0], egui::Button::new("自定义"))
+                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new("自定义"))
                 .clicked()
             {
                 draft.custom = true;
@@ -562,14 +587,14 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
             ui.vertical(|ui| {
                 ui.label("宽");
                 ui.add_sized(
-                    [field_width, 48.0],
+                    [field_width, tokens::FIELD_HEIGHT],
                     egui::TextEdit::singleline(&mut draft.width),
                 );
             });
             ui.vertical(|ui| {
                 ui.label("高");
                 ui.add_sized(
-                    [field_width, 48.0],
+                    [field_width, tokens::FIELD_HEIGHT],
                     egui::TextEdit::singleline(&mut draft.height),
                 );
             });
@@ -900,14 +925,14 @@ impl SettingsWindow {
             .frame(
                 egui::Frame::default()
                     .fill(palette.bg)
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
+                    .inner_margin(egui::Margin::symmetric(tokens::PAGE_MARGIN as i8, tokens::SPACE_S as i8)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let scoped = self.on_screen_detail.is_some();
                     let general = scoped && self.tab == SettingsTab::Home;
                     if ui
-                        .add_sized([96.0, 48.0], egui::Button::new(if general { "‹ 屏幕设置" } else { "‹ 应用" }))
+                        .add_sized([96.0, tokens::TOUCH_TARGET], egui::Button::new(if general { "‹ 屏幕设置" } else { "‹ 应用" }))
                         .clicked()
                     {
                         if general {
@@ -918,7 +943,11 @@ impl SettingsWindow {
                         }
                     }
                     let title = if general { "通用设置" } else if scoped { "屏幕设置" } else { "设置" };
-                    ui.label(egui::RichText::new(title).size(22.0).strong());
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(crate::theme::tokens::FONT_TITLE_COMPACT)
+                            .strong(),
+                    );
                     if scoped && !general && ui.button("通用设置").clicked() {
                         self.tab = SettingsTab::Home;
                         self.reset_scroll = true;
@@ -927,10 +956,10 @@ impl SettingsWindow {
                 if self.on_screen_detail.is_none() { self.tab_bar(ui); }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::default().fill(palette.bg).inner_margin(16.0))
+            .frame(egui::Frame::default().fill(palette.bg).inner_margin(tokens::PAGE_MARGIN))
             .show(ctx, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(48.0);
+                ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(tokens::TOUCH_TARGET);
                 self.scroll_page(ui, cfg);
             });
     }
@@ -953,7 +982,7 @@ impl SettingsWindow {
                 };
                 if ui
                     .add_sized(
-                        [width, 48.0],
+                        [width, tokens::TOUCH_TARGET],
                         egui::Button::new(text).selected(self.tab == tab),
                     )
                     .clicked()
@@ -1057,12 +1086,16 @@ impl SettingsWindow {
 
     /// 一张卡片（C# bento 首页的 `Border` 卡片）：标题小字 + 内容。
     fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        egui::Frame::group(ui.style())
-            .inner_margin(egui::Margin::symmetric(12, 10))
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        crate::theme::card_frame(palette, crate::theme::tokens::CARD_PADDING)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(title).size(12.0).weak());
-                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(crate::theme::tokens::FONT_CAPTION)
+                        .weak(),
+                );
+                ui.add_space(crate::theme::tokens::SPACE_XS);
                 add(ui)
             })
             .inner
@@ -1081,7 +1114,7 @@ impl SettingsWindow {
                         .add(
                             egui::Button::new(label)
                                 .selected(cfg.theme == mode)
-                                .min_size(egui::vec2(64.0, 48.0)),
+                                .min_size(egui::vec2(64.0, tokens::TOUCH_TARGET)),
                         )
                         .clicked()
                     {
@@ -1107,7 +1140,7 @@ impl SettingsWindow {
             ] {
                 ui.label(label);
                 ui.horizontal(|ui| {
-                    let target = egui::vec2(48.0, 48.0);
+                    let target = egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET);
                     if ui.add_enabled(*steps > 0, egui::Button::new("−").min_size(target)).clicked() {
                         *steps -= 1;
                     }
@@ -1156,7 +1189,7 @@ impl SettingsWindow {
         ui.add_space(8.0);
         if ui
             .add_sized(
-                [ui.available_width(), 48.0],
+                [ui.available_width(), tokens::TOUCH_TARGET],
                 egui::Button::new("更新与关于").selected(self.show_updates),
             )
             .clicked()
@@ -1171,7 +1204,7 @@ impl SettingsWindow {
         ui.add_space(8.0);
         if ui
             .add_sized(
-                [ui.available_width(), 48.0],
+                [ui.available_width(), tokens::TOUCH_TARGET],
                 egui::Button::new("驱动与日志").selected(self.show_diagnostics),
             )
             .clicked()
@@ -1231,7 +1264,7 @@ impl SettingsWindow {
                 .strong()
                 .color(palette.accent),
         );
-        ui.add_space(8.0);
+        ui.add_space(tokens::SPACE_S);
         if !cfg.use_uu_super_screen && !self.status.pipe_available {
             ui.label("虚拟显示器驱动未就绪");
             if ui.button("安装 / 修复驱动").clicked() {
@@ -1239,48 +1272,32 @@ impl SettingsWindow {
             }
             ui.add_space(8.0);
         }
-        ui.strong("手机屏显示");
-        let mode = cfg.phone_screen_mode();
+        phone_screen_mode_controls(ui, cfg);
+        ui.add_space(tokens::SPACE_S);
+        let screens = cfg.effective_screens();
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            for option in PHONE_SCREEN_MODES {
-                if ui
-                    .add(
-                        egui::Button::new(phone_screen_mode_label(option))
-                            .selected(mode == option)
-                            .min_size(egui::vec2(72.0, 48.0)),
-                    )
-                    .clicked()
-                    && mode != option
-                {
-                    cfg.set_phone_screen_mode(option);
-                }
+            ui.heading("屏幕列表");
+            if ui
+                .add_enabled(
+                    screens.len() < ScreenConfig::LIMIT,
+                    egui::Button::new("添加屏幕").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
+                )
+                .clicked()
+            {
+                self.adding_screen = true;
             }
         });
-        ui.add_space(8.0);
-        if cfg.phone_screen_mode() == PhoneScreenMode::Always {
-            ui.checkbox(&mut cfg.keep_windows_between_sessions, "远控断开后，将窗口留在当前虚拟屏");
-        }
-        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
-        ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
-            .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
-        self.show_windows_display_scale(ui);
-        self.windows_primary_controls(ui, cfg);
-        self.show_windows_primary_status(ui);
-
-        let screens = cfg.effective_screens();
         if screens.is_empty() {
-            ui.label("还没有屏幕");
+            ui.label("还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。");
         }
         for screen in &screens {
-            egui::Frame::group(ui.style())
-                .inner_margin(10.0)
+            crate::theme::card_frame(palette, tokens::CARD_PADDING)
                 .show(ui, |ui| {
                     let text_width =
                         (ui.available_width() - 72.0 - ui.spacing().item_spacing.x).max(40.0);
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(text_width, 56.0),
+                            egui::vec2(text_width, tokens::TOUCH_TARGET),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.add_sized(
@@ -1307,23 +1324,14 @@ impl SettingsWindow {
                             },
                         );
                         if ui
-                            .add_sized([72.0, 48.0], egui::Button::new("详情"))
+                            .add_sized([72.0, tokens::TOUCH_TARGET], egui::Button::new("详情"))
                             .clicked()
                         {
                             self.select_screen_detail(screen);
                         }
                     });
                 });
-            ui.add_space(6.0);
-        }
-        if ui
-            .add_enabled(
-                screens.len() < ScreenConfig::LIMIT,
-                egui::Button::new("添加屏幕").min_size(egui::vec2(ui.available_width(), 48.0)),
-            )
-            .clicked()
-        {
-            self.adding_screen = true;
+            ui.add_space(tokens::SPACE_S);
         }
         ui.label(
             egui::RichText::new(format!(
@@ -1333,13 +1341,34 @@ impl SettingsWindow {
             .small()
             .weak(),
         );
-        ui.add_space(8.0);
+        ui.add_space(tokens::SPACE_S);
         if ui
-            .add_sized([ui.available_width(), 48.0], egui::Button::new("预览界面"))
+            .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new("预览界面"))
             .clicked()
         {
             self.actions.push(SettingsAction::OpenPreview);
         }
+        ui.add_space(tokens::SPACE_M);
+        ui.collapsing("Windows 专属显示行为", |ui| {
+            ui.label(
+                egui::RichText::new("多屏、UU 复用和 Windows 系统显示选项。")
+                    .small()
+                    .weak(),
+            );
+            ui.add_space(tokens::SPACE_S);
+            if cfg.phone_screen_mode() == PhoneScreenMode::Always {
+                ui.checkbox(
+                    &mut cfg.keep_windows_between_sessions,
+                    "远控断开后，将窗口留在当前虚拟屏",
+                );
+            }
+            ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
+            ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
+                .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
+            self.show_windows_display_scale(ui);
+            self.windows_primary_controls(ui, cfg);
+        });
+        self.show_windows_primary_status(ui);
         self.screen_session_actions(ui);
         self.page_footer(ui, cfg);
     }
@@ -1387,7 +1416,11 @@ impl SettingsWindow {
         };
         ui.weak(help);
         ui.add_enabled_ui(!mode_off && has_screen, |ui| {
-            ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(44.0);
+            ui.spacing_mut().interact_size.y = ui
+                .spacing()
+                .interact_size
+                .y
+                .max(crate::theme::tokens::TOUCH_TARGET);
             egui::ComboBox::from_id_salt("windows-primary-screen")
                 .selected_text(label)
                 .width(ui.available_width().min(320.0))
@@ -1428,7 +1461,7 @@ impl SettingsWindow {
     fn page_screen_detail(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, id: &str) {
         let on_screen = self.on_screen_detail.as_deref() == Some(id);
         if !on_screen && ui
-            .add(egui::Button::new("‹ 屏幕列表").min_size(egui::vec2(120.0, 48.0)))
+            .add(egui::Button::new("‹ 屏幕列表").min_size(egui::vec2(120.0, tokens::TOUCH_TARGET)))
             .clicked()
         {
             self.screen_detail = None;
@@ -1459,13 +1492,13 @@ impl SettingsWindow {
         if !on_screen {
             ui.label("名字");
             let name_response = ui.add_sized(
-                [ui.available_width(), 48.0],
+                [ui.available_width(), tokens::FIELD_HEIGHT],
                 egui::TextEdit::singleline(&mut self.screen_name_draft),
             );
             let save_name = ui
                 .add_enabled(
                     !self.screen_name_draft.trim().is_empty(),
-                    egui::Button::new("保存名字").min_size(egui::vec2(112.0, 48.0)),
+                    egui::Button::new("保存名字").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
                 )
                 .clicked()
                 || (name_response.lost_focus()
@@ -1502,7 +1535,7 @@ impl SettingsWindow {
             if ui
                 .add_enabled(
                     draft.resolution().is_some(),
-                    egui::Button::new("应用分辨率").min_size(egui::vec2(120.0, 48.0)),
+                    egui::Button::new("应用分辨率").min_size(egui::vec2(120.0, tokens::TOUCH_TARGET)),
                 )
                 .clicked()
             {
@@ -1513,7 +1546,7 @@ impl SettingsWindow {
                 }
             }
             if ui
-                .add(egui::Button::new("恢复默认").min_size(egui::vec2(112.0, 48.0)))
+                .add(egui::Button::new("恢复默认").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                 .clicked()
             {
                 let fit = snug_core::ScreenPlan::fit_of(&screen);
@@ -1531,13 +1564,13 @@ impl SettingsWindow {
         }
         if !on_screen {
             Self::add_other_direction(ui, cfg, &screen);
-            ui.add_space(16.0);
+            ui.add_space(tokens::SPACE_L);
             if self.confirm_delete {
                 ui.label(egui::RichText::new("删除这块屏？").strong());
                 ui.label("屏幕会撤除，上面的窗口放回原处；应用保持打开。");
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(egui::Button::new("确认删除").min_size(egui::vec2(112.0, 48.0)))
+                        .add(egui::Button::new("确认删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                         .clicked()
                     {
                         *cfg = cfg.with_screen_removed(id);
@@ -1546,7 +1579,7 @@ impl SettingsWindow {
                         self.confirm_delete = false;
                     }
                     if ui
-                        .add(egui::Button::new("取消删除").min_size(egui::vec2(112.0, 48.0)))
+                        .add(egui::Button::new("取消删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                         .clicked()
                     {
                         self.confirm_delete = false;
@@ -1558,7 +1591,7 @@ impl SettingsWindow {
                         egui::RichText::new("删除这块屏")
                             .color(crate::theme::palette(ui.visuals().dark_mode).warn),
                     )
-                    .min_size(egui::vec2(120.0, 48.0)),
+                    .min_size(egui::vec2(120.0, tokens::TOUCH_TARGET)),
                 )
                 .clicked()
             {
@@ -1569,13 +1602,13 @@ impl SettingsWindow {
             ui.separator();
             if cfg.windows_primary_screen.as_deref() == Some(id) {
                 ui.label("取消后将尝试恢复原来的 Windows 主屏，这块屏仍可继续使用。");
-                if ui.add(egui::Button::new("取消主屏").min_size(egui::vec2(116.0, 44.0))).clicked() {
+                if ui.add(egui::Button::new("取消主屏").min_size(egui::vec2(116.0, tokens::TOUCH_TARGET))).clicked() {
                     self.actions.push(SettingsAction::UnpinScreenById(id.into()));
                 }
             }
             ui.label("退出会归还这块屏上的窗口。使用 CrossDesk 或连连控时，会保留显示器供重新选择。");
             if ui.add(egui::Button::new(if self.confirm_dismiss { "确认退出此屏幕" } else { "退出此屏幕" })
-                .min_size(egui::vec2(116.0, 44.0))).clicked() {
+                .min_size(egui::vec2(116.0, tokens::TOUCH_TARGET))).clicked() {
                 if self.confirm_dismiss {
                     self.actions.push(SettingsAction::DismissScreenById(id.into()));
                     self.close();
@@ -1590,7 +1623,7 @@ impl SettingsWindow {
 
     fn page_add_screen(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         if ui
-            .add(egui::Button::new("‹ 屏幕列表").min_size(egui::vec2(120.0, 48.0)))
+            .add(egui::Button::new("‹ 屏幕列表").min_size(egui::vec2(120.0, tokens::TOUCH_TARGET)))
             .clicked()
         {
             self.adding_screen = false;
@@ -1610,7 +1643,7 @@ impl SettingsWindow {
                     .add(
                         egui::Button::new(label)
                             .selected(self.new_screen_kind == kind)
-                            .min_size(egui::vec2(64.0, 48.0)),
+                            .min_size(egui::vec2(64.0, tokens::TOUCH_TARGET)),
                     )
                     .clicked()
                 {
@@ -1644,7 +1677,7 @@ impl SettingsWindow {
         ui.add_space(8.0);
         ui.label("名字（可选）");
         ui.add_sized(
-            [ui.available_width(), 48.0],
+            [ui.available_width(), tokens::FIELD_HEIGHT],
             egui::TextEdit::singleline(&mut self.new_screen_name).hint_text("例如：手机工作区"),
         );
         let display_name = self.new_display_name_field(ui, cfg, false);
@@ -1654,7 +1687,7 @@ impl SettingsWindow {
         if ui
             .add_enabled(
                 can_add,
-                egui::Button::new("确认添加").min_size(egui::vec2(ui.available_width(), 48.0)),
+                egui::Button::new("确认添加").min_size(egui::vec2(ui.available_width(), tokens::TOUCH_TARGET)),
             )
             .clicked()
             && let Some(resolution) = self.new_screen_resolution.resolution()
@@ -1671,7 +1704,7 @@ impl SettingsWindow {
             ui.label("窗口还原，应用保持打开，可从胶囊或托盘重新进入。");
             if ui
                 .add_sized(
-                    [ui.available_width(), 48.0],
+                    [ui.available_width(), tokens::TOUCH_TARGET],
                     egui::Button::new("收起并还原窗口"),
                 )
                 .clicked()
@@ -1681,7 +1714,7 @@ impl SettingsWindow {
                 self.open = false;
             }
             if ui
-                .add_sized([ui.available_width(), 48.0], egui::Button::new("继续使用"))
+                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new("继续使用"))
                 .clicked()
             {
                 self.confirm_dismiss = false;
@@ -1689,7 +1722,7 @@ impl SettingsWindow {
         } else if self.status.phone_screen_ready {
             if ui
                 .add_sized(
-                    [ui.available_width(), 48.0],
+                    [ui.available_width(), tokens::TOUCH_TARGET],
                     egui::Button::new("收起手机屏"),
                 )
                 .clicked()
@@ -1699,7 +1732,7 @@ impl SettingsWindow {
         } else if self.status.can_reenter
             && ui
                 .add_sized(
-                    [ui.available_width(), 48.0],
+                    [ui.available_width(), tokens::TOUCH_TARGET],
                     egui::Button::new("重新进入手机屏"),
                 )
                 .clicked()
@@ -2319,38 +2352,38 @@ mod tests {
                     },
                 )
             };
+            let _ = frame(&mut cfg, Vec::new());
+            let output = frame(&mut cfg, Vec::new());
             if desktop {
-                let _ = frame(&mut cfg, Vec::new());
-                let output = frame(&mut cfg, Vec::new());
                 assert!(
                     output.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(t) if t.galley.text() == "当前驱动无法确认目标屏幕")),
                     "Windows primary status remains visible while its controls are collapsed"
                 );
-                let pos = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(t) if t.galley.text() == "Windows 专属显示行为" => {
-                            Some(drawn_bounds(&shape.shape).center())
-                        }
-                        _ => None,
-                    })
-                    .expect("Windows-specific controls start collapsed");
-                for pressed in [true, false] {
-                    let _ = frame(
-                        &mut cfg,
-                        vec![
-                            egui::Event::PointerMoved(pos),
-                            egui::Event::PointerButton {
-                                pos,
-                                button: egui::PointerButton::Primary,
-                                pressed,
-                                modifiers: egui::Modifiers::NONE,
-                            },
-                        ],
-                    );
-                }
+            }
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Windows 专属显示行为" => {
+                        Some(drawn_bounds(&shape.shape).center())
+                    }
+                    _ => None,
+                })
+                .expect("Windows-specific controls start collapsed");
+            for pressed in [true, false] {
+                let _ = frame(
+                    &mut cfg,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
             }
             for (text, expected) in [
                 ("不指定", None),
@@ -2393,6 +2426,74 @@ mod tests {
             }
             assert_eq!(cfg, before);
         }
+    }
+
+    #[test]
+    fn narrow_screen_list_precedes_collapsed_windows_specific_controls() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut window = SettingsWindow::new();
+        window.open();
+        let mut cfg = standard().sanitize();
+        let before = cfg.clone();
+        let mut frame = |events: Vec<egui::Event>| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    window.show(ctx, &mut cfg);
+                },
+            )
+        };
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = frame(Vec::new());
+        }
+        let position = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(drawn_bounds(&shape.shape).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing visible {label}"))
+        };
+        assert!(position(&output, "详情").y < position(&output, "Windows 专属显示行为").y);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Windows 系统主屏")));
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "同时显示已启用的屏幕")));
+        let fold = position(&output, "Windows 专属显示行为");
+        for pressed in [true, false] {
+            let _ = frame(vec![
+                egui::Event::PointerMoved(fold),
+                egui::Event::PointerButton {
+                    pos: fold,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        for _ in 0..2 {
+            output = frame(Vec::new());
+        }
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "Windows 系统主屏")));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "同时显示已启用的屏幕")));
+        drop(frame);
+        assert_eq!(cfg, before, "expanding the advanced section must be read-only");
     }
 
     #[test]
@@ -3091,6 +3192,16 @@ mod tests {
         window.status.phone_scale_percent = Some(175);
         window.open();
 
+        let output = settle_settings(&ctx, &mut window, &mut cfg);
+        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text() == "虚拟屏缩放 175%")));
+        click_settings_label(
+            &ctx,
+            &output,
+            "Windows 专属显示行为",
+            &mut window,
+            &mut cfg,
+        );
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "虚拟屏缩放 175%")));

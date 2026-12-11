@@ -371,7 +371,7 @@ pub(crate) struct LibraryView {
 pub(crate) fn paint_pin_badge(ui: &egui::Ui, icon_rect: egui::Rect) {
     let palette = crate::theme::palette(ui.visuals().dark_mode);
     let center = egui::pos2(icon_rect.right() - 3.0, icon_rect.top() + 3.0);
-    ui.painter().circle_filled(center, 6.0, palette.accent);
+    ui.painter().circle_filled(center, 6.0, palette.tint);
     paint_check(ui.painter(), center, 0.6, palette.bg);
 }
 

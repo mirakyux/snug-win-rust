@@ -1,4 +1,5 @@
 use eframe::egui;
+use snug_core::desk::{DeskWork, DeskWorkKind};
 use snug_core::Rect;
 use snug_core::apps::AppAction;
 use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
@@ -6,6 +7,10 @@ use std::collections::HashSet;
 
 use crate::library::{Library, LibraryView};
 use crate::mobile_library::LibraryAction;
+
+const PIN_BUTTON_WIDTH: f32 = 80.0;
+const RESTORE_BUTTON_WIDTH: f32 = 72.0;
+const PRIMARY_ROW_MIN_WIDTH: f32 = 160.0;
 
 #[derive(Default)]
 pub(crate) struct ComputerLibrary {
@@ -45,6 +50,150 @@ fn pin_context_menu(
     });
 }
 
+fn pin_label(library: &Library, app: &AppInfo) -> &'static str {
+    if library.is_pinned(&app.app_id) {
+        "取消置顶"
+    } else {
+        "置顶"
+    }
+}
+
+fn pin_button(
+    ui: &mut egui::Ui,
+    library: &Library,
+    app: &AppInfo,
+    enabled: bool,
+    action: &mut Option<ComputerAction>,
+) {
+    let label = pin_label(library, app);
+    let selected = library.is_pinned(&app.app_id);
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(label)
+                .selected(selected)
+                .min_size(egui::vec2(PIN_BUTTON_WIDTH, crate::theme::tokens::DESKTOP_TARGET)),
+        )
+        .on_hover_text(format!("{label}：{}", app.name));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled() && enabled,
+            selected,
+            format!("{label} {}", app.name),
+        )
+    });
+    if response.clicked() {
+        *action = Some(ComputerAction::Library(LibraryAction::TogglePin(
+            app.app_id.clone(),
+        )));
+    }
+}
+
+fn row_actions_fit_inline(
+    available_width: f32,
+    has_restore: bool,
+    has_pin: bool,
+    item_spacing: f32,
+) -> bool {
+    let action_count = u8::from(has_restore) + u8::from(has_pin);
+    if action_count == 0 {
+        return true;
+    }
+    let restore_width = if has_restore { RESTORE_BUTTON_WIDTH } else { 0.0 };
+    let pin_width = if has_pin { PIN_BUTTON_WIDTH } else { 0.0 };
+    available_width - restore_width - pin_width - f32::from(action_count) * item_spacing
+        >= PRIMARY_ROW_MIN_WIDTH
+}
+struct PrimaryRowContext<'a> {
+    library: &'a Library,
+    preview: bool,
+    palette: crate::theme::Palette,
+    action: &'a mut Option<ComputerAction>,
+}
+
+fn primary_row_action(
+    ui: &mut egui::Ui,
+    width: f32,
+    row: &Row,
+    label: &str,
+    verb: &str,
+    context: PrimaryRowContext<'_>,
+) -> bool {
+    let PrimaryRowContext {
+        library,
+        preview,
+        palette,
+        action,
+    } = context;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width.max(0.0), crate::theme::tokens::DESKTOP_TARGET),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id("primary-row-action"),
+        egui::Sense::click(),
+    );
+    let selected = matches!(row, Row::Window(_, true));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            format!("{verb} · {label}"),
+        )
+    });
+    if selected {
+        ui.painter().rect_filled(
+            rect,
+            crate::theme::tokens::DESKTOP_CONTROL_RADIUS,
+            palette.selected_fill,
+        );
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            crate::theme::tokens::DESKTOP_CONTROL_RADIUS,
+            palette.card_hover,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            crate::theme::tokens::DESKTOP_CONTROL_RADIUS,
+            crate::theme::focus_stroke(palette),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let verb_width = 64.0_f32.min(rect.width());
+    let label_rect = egui::Rect::from_min_max(
+        rect.min + egui::vec2(crate::theme::tokens::SPACE_M, 0.0),
+        egui::pos2(rect.right() - verb_width - crate::theme::tokens::SPACE_S, rect.bottom()),
+    );
+    ui.painter()
+        .with_clip_rect(label_rect)
+        .text(
+            label_rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(crate::theme::tokens::FONT_LABEL),
+            palette.text,
+        );
+    ui.painter().text(
+        rect.right_center() - egui::vec2(crate::theme::tokens::SPACE_M, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        verb,
+        egui::FontId::proportional(crate::theme::tokens::FONT_CAPTION),
+        palette.accent,
+    );
+    if let Some(app) = row.pinnable_app(library) {
+        pin_context_menu(&response, library, app, !preview, action);
+    }
+    let clicked = response.clicked();
+    response.on_hover_text(label);
+    clicked
+}
+
 pub(crate) enum ComputerAction {
     Focus(WindowInfo),
     Return(WindowKey),
@@ -63,7 +212,7 @@ fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))),
             events, ..Default::default()
         }, |ctx| {
-            request = dock.show(ctx, &mut library, Rect::new(0.0, 0.0, 320.0, 600.0), false, &HashSet::new(), preview);
+            request = dock.show(ctx, &mut library, Rect::new(0.0, 0.0, 320.0, 600.0), None, &HashSet::new(), preview);
         });
         let output = frame(Vec::new());
         let center = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -153,12 +302,44 @@ mod pin_context_menu_tests {
         preview: bool,
         events: Vec<egui::Event>,
     ) -> (Option<ComputerAction>, egui::FullOutput) {
+        let work = busy.then(|| DeskWork::with_label(DeskWorkKind::Placing, "Fixture document"));
+        frame_output_with_work(ctx, dock, library, work.as_ref(), preview, events)
+    }
+
+    fn frame_output_with_work(
+        ctx: &egui::Context,
+        dock: &mut ComputerLibrary,
+        library: &mut Library,
+        work: Option<&DeskWork>,
+        preview: bool,
+        events: Vec<egui::Event>,
+    ) -> (Option<ComputerAction>, egui::FullOutput) {
+        frame_output_with_work_at(
+            ctx,
+            dock,
+            library,
+            work,
+            preview,
+            egui::vec2(320.0, 600.0),
+            events,
+        )
+    }
+
+    fn frame_output_with_work_at(
+        ctx: &egui::Context,
+        dock: &mut ComputerLibrary,
+        library: &mut Library,
+        work: Option<&DeskWork>,
+        preview: bool,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Option<ComputerAction>, egui::FullOutput) {
         let mut request = None;
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(320.0, 600.0),
+                    size,
                 )),
                 events,
                 ..Default::default()
@@ -167,13 +348,79 @@ mod pin_context_menu_tests {
                 request = dock.show(
                     ctx,
                     library,
-                    Rect::new(0.0, 0.0, 320.0, 600.0),
-                    busy,
+                    Rect::new(0.0, 0.0, f64::from(size.x), f64::from(size.y)),
+                    work,
                     &HashSet::new(),
                     preview,
                 );
             },
         );
+        (request, output)
+    }
+
+    fn frame_output_with_work_at_and_borrowed(
+        ctx: &egui::Context,
+        dock: &mut ComputerLibrary,
+        library: &mut Library,
+        work: Option<&DeskWork>,
+        preview: bool,
+        borrowed: &HashSet<WindowKey>,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> (Option<ComputerAction>, egui::FullOutput) {
+        let mut request = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                request = dock.show(
+                    ctx,
+                    library,
+                    Rect::new(0.0, 0.0, f64::from(size.x), f64::from(size.y)),
+                    work,
+                    borrowed,
+                    preview,
+                );
+            },
+        );
+        (request, output)
+    }
+
+    fn pointer_click_with_borrowed(
+        ctx: &egui::Context,
+        dock: &mut ComputerLibrary,
+        library: &mut Library,
+        borrowed: &HashSet<WindowKey>,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) -> (Option<ComputerAction>, egui::FullOutput) {
+        let mut request = None;
+        let mut output = egui::FullOutput::default();
+        for pressed in [true, false] {
+            let (current, next_output) = frame_output_with_work_at_and_borrowed(
+                ctx,
+                dock,
+                library,
+                None,
+                false,
+                borrowed,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            request = current.or(request);
+            output = next_output;
+        }
         (request, output)
     }
 
@@ -231,6 +478,19 @@ mod pin_context_menu_tests {
         })
     }
 
+    fn button_rect(output: &egui::FullOutput, width: f32, below_y: f32) -> Option<egui::Rect> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if (rect.rect.width() - width).abs() < 0.5
+                    && (rect.rect.height() - crate::theme::tokens::DESKTOP_TARGET).abs() < 0.5
+                    && rect.rect.top() > below_y =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+    }
+
     fn open_pin_menu(
         ctx: &egui::Context,
         dock: &mut ComputerLibrary,
@@ -271,6 +531,181 @@ mod pin_context_menu_tests {
             Some(ComputerAction::Library(LibraryAction::App(AppAction::Open(app))))
                 if app.app_id == "fixture.exe"
         ));
+    }
+
+    #[test]
+    fn desktop_app_row_exposes_a_visible_pin_action_without_opening_the_app() {
+        let (ctx, mut dock, mut library) = fixture();
+        let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
+        let pin = text_rect(&output, "置顶").expect("the row exposes pin without requiring right-click");
+        let (request, _) = pointer_click(
+            &ctx,
+            &mut dock,
+            &mut library,
+            false,
+            pin.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(matches!(
+            request,
+            Some(ComputerAction::Library(LibraryAction::TogglePin(ref id))) if id == "fixture.exe"
+        ));
+        assert!(!library.is_pinned("fixture.exe"), "the owner persists the pin action");
+    }
+
+    #[test]
+    fn preview_keeps_the_visible_pin_action_read_only() {
+        let (ctx, mut dock, mut library) = fixture();
+        let (_, output) = frame_output(&ctx, &mut dock, &mut library, true, Vec::new());
+        let pin = text_rect(&output, "置顶").expect("the preview explains the available action");
+        let (request, _) = pointer_click(
+            &ctx,
+            &mut dock,
+            &mut library,
+            true,
+            pin.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(request.is_none());
+        assert!(!library.is_pinned("fixture.exe"));
+    }
+
+    #[test]
+    fn visible_pin_action_fits_narrow_desktop_library_width() {
+        for width in [220.0, 260.0] {
+            let (ctx, mut dock, mut library) = fixture();
+            let (_, output) = frame_output_with_work_at(
+                &ctx,
+                &mut dock,
+                &mut library,
+                None,
+                false,
+                egui::vec2(width, 600.0),
+                Vec::new(),
+            );
+            let pin = text_rect(&output, "置顶").expect("pin action stays visible at narrow width");
+            assert!(pin.right() <= width);
+        }
+    }
+
+    #[test]
+    fn borrowed_window_row_keeps_primary_restore_and_pin_actions_separate_when_narrow() {
+        for width in [220.0, 260.0] {
+            let (ctx, mut dock, mut library) = fixture_with_window();
+            let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
+            let (_, output) = frame_output_with_work_at_and_borrowed(
+                &ctx,
+                &mut dock,
+                &mut library,
+                None,
+                false,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                Vec::new(),
+            );
+            let primary = text_rect(&output, "移至此屏").expect("primary window action stays visible");
+            let restore = button_rect(&output, RESTORE_BUTTON_WIDTH, primary.center().y)
+                .expect("borrowed window keeps its restore hit target");
+            let pin = button_rect(&output, PIN_BUTTON_WIDTH, primary.center().y)
+                .expect("window's app keeps its pin hit target");
+            for (label, rect) in [("restore", restore), ("pin", pin)] {
+                assert!(rect.left() >= 0.0, "{label} extends left of a {width}px library: {rect:?}");
+                assert!(rect.right() <= width, "{label} extends right of a {width}px library: {rect:?}");
+            }
+            assert_eq!(restore.center().y, pin.center().y);
+            assert_eq!(
+                restore.top() - primary.center().y,
+                crate::theme::tokens::DESKTOP_TARGET / 2.0 + crate::theme::tokens::SPACE_S,
+                "narrow actions form the next row, not a distant overlay"
+            );
+
+            let (primary_ctx, mut primary_dock, mut primary_library) = fixture_with_window();
+            let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
+            let (_, primary_output) = frame_output_with_work_at_and_borrowed(
+                &primary_ctx,
+                &mut primary_dock,
+                &mut primary_library,
+                None,
+                false,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                Vec::new(),
+            );
+            let primary = text_rect(&primary_output, "移至此屏").expect("primary action is visible");
+            let (request, _) = pointer_click_with_borrowed(
+                &primary_ctx,
+                &mut primary_dock,
+                &mut primary_library,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                primary.center(),
+            );
+            assert!(matches!(
+                request,
+                Some(ComputerAction::Library(LibraryAction::App(AppAction::Pull(window))))
+                    if window.key == WindowKey::new(991234, 7)
+            ), "the primary action text must remain inside its hit target at {width}px");
+
+            let (restore_ctx, mut restore_dock, mut restore_library) = fixture_with_window();
+            let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
+            let (_, restore_output) = frame_output_with_work_at_and_borrowed(
+                &restore_ctx,
+                &mut restore_dock,
+                &mut restore_library,
+                None,
+                false,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                Vec::new(),
+            );
+            let primary = text_rect(&restore_output, "移至此屏").expect("primary action is visible");
+            let restore = button_rect(&restore_output, RESTORE_BUTTON_WIDTH, primary.center().y)
+                .expect("restore hit target is visible");
+            let (request, _) = pointer_click_with_borrowed(
+                &restore_ctx,
+                &mut restore_dock,
+                &mut restore_library,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                restore.center(),
+            );
+            let restore_action = match request {
+                Some(ComputerAction::Return(key)) if key == WindowKey::new(991234, 7) => "return",
+                Some(ComputerAction::Library(LibraryAction::App(AppAction::Pull(_)))) => "pull",
+                Some(ComputerAction::Library(LibraryAction::TogglePin(_))) => "pin",
+                Some(ComputerAction::Focus(_)) => "focus",
+                _ => "none",
+            };
+            assert_eq!(restore_action, "return", "restore click missed at {width}px: {restore:?}");
+
+            let (pin_ctx, mut pin_dock, mut pin_library) = fixture_with_window();
+            let borrowed = HashSet::from([WindowKey::new(991234, 7)]);
+            let (_, pin_output) = frame_output_with_work_at_and_borrowed(
+                &pin_ctx,
+                &mut pin_dock,
+                &mut pin_library,
+                None,
+                false,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                Vec::new(),
+            );
+            let primary = text_rect(&pin_output, "移至此屏").expect("primary action is visible");
+            let pin = button_rect(&pin_output, PIN_BUTTON_WIDTH, primary.center().y)
+                .expect("pin hit target is visible");
+            let (request, _) = pointer_click_with_borrowed(
+                &pin_ctx,
+                &mut pin_dock,
+                &mut pin_library,
+                &borrowed,
+                egui::vec2(width, 600.0),
+                pin.center(),
+            );
+            assert!(matches!(
+                request,
+                Some(ComputerAction::Library(LibraryAction::TogglePin(ref id))) if id == "fixture.exe"
+            ));
+        }
     }
 
     #[test]
@@ -412,7 +847,10 @@ mod pin_context_menu_tests {
             egui::PointerButton::Secondary,
         );
         assert!(request.is_none());
-        assert!(text_rect(&output, "置顶").is_none(), "busy state blocks the context action");
+        assert!(
+            text_rect(&output, "正在移至此屏 · Fixture document").is_some(),
+            "busy state explains why the library is disabled"
+        );
         let (request, _) = pointer_click_with_busy(
             &ctx,
             &mut dock,
@@ -424,6 +862,146 @@ mod pin_context_menu_tests {
         );
         assert!(request.is_none(), "busy state blocks the window move too");
         assert!(!library.is_pinned("fixture.exe"));
+    }
+
+    #[test]
+    fn busy_state_names_the_operation_and_target() {
+        let (ctx, mut dock, mut library) = fixture_with_window();
+        let work = DeskWork::with_label(DeskWorkKind::Placing, "Fixture document");
+        let (request, output) = frame_output_with_work(
+            &ctx,
+            &mut dock,
+            &mut library,
+            Some(&work),
+            false,
+            Vec::new(),
+        );
+        assert!(request.is_none());
+        assert!(contains_text(&output, "正在移至此屏 · Fixture document"));
+        let pin = text_rect(&output, "置顶").expect("disabled pin control remains visible");
+        let (request, _) = pointer_click_with_busy(
+            &ctx,
+            &mut dock,
+            &mut library,
+            true,
+            false,
+            pin.center(),
+            egui::PointerButton::Primary,
+        );
+        assert!(request.is_none(), "busy work prevents changing pins");
+        assert!(!library.is_pinned("fixture.exe"));
+    }
+
+    #[test]
+    fn desktop_pin_button_reports_its_selected_state() {
+        let (ctx, mut dock, mut library) = fixture();
+        library.set_pins(&["fixture.exe".into()]);
+        let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
+        let target = text_rect(&output, "取消置顶").expect("pinned shortcut exposes unpin");
+        let (_, output) = pointer_click(
+            &ctx,
+            &mut dock,
+            &mut library,
+            false,
+            target.center(),
+            egui::PointerButton::Primary,
+        );
+        let info = output
+            .platform_output
+            .events
+            .iter()
+            .find_map(|event| match event {
+                egui::output::OutputEvent::Clicked(info)
+                    if info.label.as_deref() == Some("取消置顶 Fixture") =>
+                {
+                    Some(info)
+                }
+                _ => None,
+            })
+            .expect("unpin click announces a semantic button state");
+        assert_eq!(info.selected, Some(true));
+    }
+
+    #[test]
+    fn current_screen_window_row_reports_its_selected_state() {
+        let (ctx, _, library) = fixture_with_window();
+        let window = library.running()[0].windows[0].clone();
+        let row = Row::Window(window, true);
+        let palette = crate::theme::Palette::LIGHT;
+        fn draw_row(
+            ctx: &egui::Context,
+            row: &Row,
+            library: &Library,
+            palette: crate::theme::Palette,
+            events: Vec<egui::Event>,
+        ) -> (egui::FullOutput, egui::Id) {
+            let mut row_id = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 80.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        row_id = Some(ui.make_persistent_id("primary-row-action"));
+                        let mut action = None;
+                        primary_row_action(
+                            ui,
+                            280.0,
+                            row,
+                            "Fixture document",
+                            "切换",
+                            PrimaryRowContext {
+                                library,
+                                preview: false,
+                                palette,
+                                action: &mut action,
+                            },
+                        );
+                    });
+                },
+            );
+            (output, row_id.expect("primary row was rendered"))
+        }
+        let (_, id) = draw_row(&ctx, &row, &library, palette, Vec::new());
+        let target = ctx.read_response(id).unwrap().rect.center();
+        let mut output = egui::FullOutput::default();
+        for pressed in [true, false] {
+            output = draw_row(
+                &ctx,
+                &row,
+                &library,
+                palette,
+                vec![
+                    egui::Event::PointerMoved(target),
+                    egui::Event::PointerButton {
+                        pos: target,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            )
+            .0;
+        }
+        let info = output
+            .platform_output
+            .events
+            .iter()
+            .find_map(|event| match event {
+                egui::output::OutputEvent::Clicked(info)
+                    if info.label.as_deref() == Some("切换 · Fixture document") =>
+                {
+                    Some(info)
+                }
+                _ => None,
+            })
+            .expect("current-screen row click announces its state");
+        assert_eq!(info.selected, Some(true));
     }
 
     fn contains_text(output: &egui::FullOutput, expected: &str) -> bool {
@@ -477,13 +1055,15 @@ impl ComputerLibrary {
         ctx: &egui::Context,
         library: &mut Library,
         screen: Rect,
-        busy: bool,
+        work: Option<&DeskWork>,
         borrowed: &HashSet<WindowKey>,
         preview: bool,
     ) -> Option<ComputerAction> {
         let mut action = None;
+        let busy = work.is_some();
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::theme::compact_controls(ui);
+            let palette = crate::theme::palette(ui.visuals().dark_mode);
             if !self.expanded {
                 self.hide();
                 if ui
@@ -532,11 +1112,38 @@ impl ComputerLibrary {
                 }
                 return;
             }
-            let search = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("搜索应用或窗口")
-                    .desired_width(f32::INFINITY),
-            );
+            if let Some(work) = work {
+                let (status, label) = match work.kind {
+                    DeskWorkKind::Opening => ("正在打开", work.label.as_deref()),
+                    DeskWorkKind::Placing => ("正在移至此屏", work.label.as_deref()),
+                    DeskWorkKind::PuttingBack => ("正在还原窗口", work.label.as_deref()),
+                    DeskWorkKind::Zooming => ("正在调整字号", work.label.as_deref()),
+                    DeskWorkKind::Reshaping => ("正在调整屏幕", work.label.as_deref()),
+                    DeskWorkKind::Dismissing => ("正在退出屏幕", work.label.as_deref()),
+                };
+                crate::theme::card_frame(palette, crate::theme::tokens::CARD_PADDING).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!(
+                            "{status}{}",
+                            label.map(|label| format!(" · {label}")).unwrap_or_default()
+                        ));
+                    });
+                });
+                ui.add_space(crate::theme::tokens::SPACE_S);
+            }
+            let search = crate::theme::card_frame(palette, crate::theme::tokens::SPACE_S)
+                .fill(palette.field)
+                .corner_radius(crate::theme::tokens::DESKTOP_CONTROL_RADIUS)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.query)
+                            .hint_text("搜索应用或窗口")
+                            .desired_width(f32::INFINITY)
+                            .frame(false),
+                    )
+                })
+                .inner;
             if std::mem::take(&mut self.focus_search) {
                 search.request_focus();
             }
@@ -557,18 +1164,27 @@ impl ComputerLibrary {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut pin_actions = HashSet::new();
                         if self.query.trim().is_empty() {
                             let pinned = library.pinned_apps();
                             if !pinned.is_empty() {
-                                ui.strong("置顶");
-                                ui.horizontal_wrapped(|ui| {
+                                crate::theme::card_frame(
+                                    palette,
+                                    crate::theme::tokens::CARD_PADDING,
+                                )
+                                .show(ui, |ui| {
+                                    ui.strong("置顶");
+                                    ui.add_space(crate::theme::tokens::SPACE_XS);
+                                    ui.horizontal_wrapped(|ui| {
                                     for app in &pinned {
-                                        let response = ui
-                                            .add_sized(
-                                                [100.0, 44.0],
-                                                egui::Button::new(&app.name).truncate(),
-                                            )
-                                            .on_hover_text(&app.name);
+                                        pin_actions.insert(app.app_id.to_ascii_lowercase());
+                                        ui.horizontal(|ui| {
+                                            let response = ui
+                                                .add_sized(
+                                                    [100.0, crate::theme::tokens::DESKTOP_TARGET],
+                                                    egui::Button::new(&app.name).truncate(),
+                                                )
+                                                .on_hover_text(&app.name);
                                         pin_context_menu(
                                             &response,
                                             library,
@@ -586,7 +1202,16 @@ impl ComputerLibrary {
                                                 request => ComputerAction::Library(LibraryAction::App(request)),
                                             });
                                         }
+                                            pin_button(
+                                                ui,
+                                                library,
+                                                app,
+                                                !preview && !busy,
+                                                &mut action,
+                                            );
+                                        });
                                     }
+                                    });
                                 });
                             }
                         }
@@ -596,81 +1221,134 @@ impl ComputerLibrary {
                             if group.is_empty() {
                                 continue;
                             }
-                            ui.add_space(8.0);
+                            ui.add_space(crate::theme::tokens::SPACE_S);
                             ui.strong(heading);
                             for (index, row) in group.into_iter().enumerate() {
+                                let pin_app = row.pinnable_app(library).cloned();
+                                let show_pin = pin_app.as_ref().is_some_and(|app| {
+                                    pin_actions.insert(app.app_id.to_ascii_lowercase())
+                                });
                                 let (label, verb) = row.text(library);
                                 let clicked = ui
                                     .push_id((heading, index), |ui| {
-                                        ui.horizontal(|ui| {
-                                            let restore = matches!(
-                                                &row,
-                                                Row::Window(window, _) if borrowed.contains(&window.key)
-                                            );
-                                            let width = (ui.available_width()
-                                                - if restore { 76.0 } else { 0.0 })
-                                                .max(0.0);
-                                            let (rect, _) =
-                                                ui.allocate_exact_size(egui::vec2(width, 44.0), egui::Sense::hover());
-                                            let response = ui.interact(
-                                                rect,
-                                                ui.make_persistent_id("primary-row-action"),
-                                                egui::Sense::click(),
-                                            );
-                                            response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::WidgetType::Button,
-                                                    ui.is_enabled(),
-                                                    format!("{verb} · {label}"),
-                                                )
-                                            });
-                                            let palette = crate::theme::palette(ui.visuals().dark_mode);
-                                            if response.hovered() || response.has_focus() {
-                                                ui.painter().rect_filled(rect, 6.0, palette.card_hover);
+                                        let restore = match &row {
+                                            Row::Window(window, _) if borrowed.contains(&window.key) => {
+                                                Some(window.key)
                                             }
-                                            let verb_width = 64.0_f32.min(rect.width());
-                                            let label_rect = egui::Rect::from_min_max(
-                                                rect.min + egui::vec2(12.0, 0.0),
-                                                egui::pos2(rect.right() - verb_width - 8.0, rect.bottom()),
-                                            );
-                                            ui.painter()
-                                                .with_clip_rect(label_rect)
-                                                .text(
-                                                    label_rect.left_center(),
-                                                    egui::Align2::LEFT_CENTER,
+                                            _ => None,
+                                        };
+                                        let pin_app = show_pin.then_some(pin_app.as_ref()).flatten();
+                                        let inline = row_actions_fit_inline(
+                                            ui.available_width(),
+                                            restore.is_some(),
+                                            pin_app.is_some(),
+                                            ui.spacing().item_spacing.x,
+                                        );
+                                        if inline {
+                                            ui.horizontal(|ui| {
+                                                let action_count =
+                                                    u8::from(restore.is_some()) + u8::from(pin_app.is_some());
+                                                let action_width = restore
+                                                    .map(|_| RESTORE_BUTTON_WIDTH)
+                                                    .unwrap_or_default()
+                                                    + pin_app
+                                                        .map(|_| PIN_BUTTON_WIDTH)
+                                                        .unwrap_or_default()
+                                                    + f32::from(action_count)
+                                                        * ui.spacing().item_spacing.x;
+                                                let primary_width =
+                                                    (ui.available_width() - action_width).max(0.0);
+                                                let clicked = primary_row_action(
+                                                    ui,
+                                                    primary_width,
+                                                    &row,
                                                     &label,
-                                                    egui::FontId::proportional(14.0),
-                                                    palette.text,
+                                                    verb,
+                                                    PrimaryRowContext {
+                                                        library,
+                                                        preview,
+                                                        palette,
+                                                        action: &mut action,
+                                                    },
                                                 );
-                                            ui.painter().text(
-                                                rect.right_center() - egui::vec2(12.0, 0.0),
-                                                egui::Align2::RIGHT_CENTER,
+                                                if let Some(window) = restore
+                                                    && ui
+                                                        .add_sized(
+                                                            [
+                                                                RESTORE_BUTTON_WIDTH,
+                                                                crate::theme::tokens::DESKTOP_TARGET,
+                                                            ],
+                                                            egui::Button::new("还原"),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    action = Some(ComputerAction::Return(window));
+                                                }
+                                                if let Some(app) = pin_app {
+                                                    pin_button(
+                                                        ui,
+                                                        library,
+                                                        app,
+                                                        !preview && !busy,
+                                                        &mut action,
+                                                    );
+                                                }
+                                                clicked
+                                            })
+                                            .inner
+                                        } else {
+                                            let clicked = primary_row_action(
+                                                ui,
+                                                ui.available_width(),
+                                                &row,
+                                                &label,
                                                 verb,
-                                                egui::FontId::proportional(13.0),
-                                                palette.accent,
-                                            );
-                                            if let Some(app) = row.pinnable_app(library) {
-                                                pin_context_menu(
-                                                    &response,
+                                                PrimaryRowContext {
                                                     library,
-                                                    app,
-                                                    !preview,
-                                                    &mut action,
+                                                    preview,
+                                                    palette,
+                                                    action: &mut action,
+                                                },
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let action_count =
+                                                    u8::from(restore.is_some()) + u8::from(pin_app.is_some());
+                                                let action_width = restore
+                                                    .map(|_| RESTORE_BUTTON_WIDTH)
+                                                    .unwrap_or_default()
+                                                    + pin_app
+                                                        .map(|_| PIN_BUTTON_WIDTH)
+                                                        .unwrap_or_default()
+                                                    + f32::from(action_count)
+                                                        * ui.spacing().item_spacing.x;
+                                                ui.add_space(
+                                                    (ui.available_width() - action_width).max(0.0),
                                                 );
-                                            }
-                                            let clicked = response.clicked();
-                                            response.on_hover_text(&label);
-                                            if let Row::Window(window, _) = &row
-                                                && restore
-                                                && ui
-                                                    .add_sized([72.0, 44.0], egui::Button::new("还原"))
-                                                    .clicked()
-                                            {
-                                                action = Some(ComputerAction::Return(window.key));
-                                            }
+                                                if let Some(window) = restore
+                                                    && ui
+                                                        .add_sized(
+                                                            [
+                                                                RESTORE_BUTTON_WIDTH,
+                                                                crate::theme::tokens::DESKTOP_TARGET,
+                                                            ],
+                                                            egui::Button::new("还原"),
+                                                        )
+                                                        .clicked()
+                                                {
+                                                    action = Some(ComputerAction::Return(window));
+                                                }
+                                                if let Some(app) = pin_app {
+                                                    pin_button(
+                                                        ui,
+                                                        library,
+                                                        app,
+                                                        !preview && !busy,
+                                                        &mut action,
+                                                    );
+                                                }
+                                            });
                                             clicked
-                                        })
-                                        .inner
+                                        }
                                     })
                                     .inner;
                                 if clicked || (submit && action.is_none()) {

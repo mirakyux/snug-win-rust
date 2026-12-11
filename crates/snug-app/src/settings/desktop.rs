@@ -13,7 +13,7 @@ impl SettingsWindow {
             .frame(
                 egui::Frame::new()
                     .fill(palette.card)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::same(crate::theme::tokens::CARD_PADDING as i8)),
             )
             .show(ctx, |ui| {
                 compact_controls(ui);
@@ -31,7 +31,7 @@ impl SettingsWindow {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg)
-                    .inner_margin(egui::Margin::same(18)),
+                    .inner_margin(egui::Margin::same(crate::theme::tokens::PAGE_MARGIN as i8)),
             )
             .show(ctx, |ui| {
                 compact_controls(ui);

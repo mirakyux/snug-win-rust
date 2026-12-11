@@ -150,7 +150,7 @@ impl PhoneHomeApp {
                         child,
                         &mut self.library,
                         full,
-                        state.work.is_some(),
+                        state.work.as_ref(),
                         &state.borrowed,
                         false,
                     );
@@ -170,11 +170,7 @@ impl PhoneHomeApp {
                         Some(snug_core::desk::DeskNotice::WindowTooLarge { .. })
                     );
                     egui::CentralPanel::default()
-                        .frame(
-                            egui::Frame::default()
-                                .fill(self.palette.home_bar)
-                                .inner_margin(egui::Margin::symmetric(8, 6)),
-                        )
+                        .frame(crate::theme::home_bar_frame(self.palette))
                         .show(child, |ui| {
                             ui.add_enabled_ui(state.work.is_none(), |ui| {
                                 bar_action = return_bar(

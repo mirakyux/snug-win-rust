@@ -6,7 +6,7 @@ use snug_core::desk::{DeskNotice, DeskState, DeskWorkKind};
 use snug_core::windows::{AppInfo, RunningApp, WindowInfo, WindowKey};
 
 use crate::library::{Library, LibraryView, paint_pin_badge};
-use crate::theme::Palette;
+use crate::theme::{self, Palette};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LibraryAction {
@@ -29,14 +29,22 @@ pub enum LibraryAction {
     TogglePin(String),
 }
 
-const TARGET: f32 = 44.0;
+const TARGET: f32 = theme::tokens::TOUCH_TARGET;
+const APP_ACTION_GAP: f32 = theme::tokens::SPACE_S;
+const APP_HEADER_MIN_WIDTH: f32 = 160.0;
+const PIN_ACTION_WIDTH: f32 = 84.0;
+const NEW_WINDOW_ACTION_WIDTH: f32 = 72.0;
+const QUIT_ACTION_WIDTH: f32 = 64.0;
+const COMPACT_PIN_ACTION_WIDTH: f32 = 64.0;
+const COMPACT_NEW_WINDOW_ACTION_WIDTH: f32 = 64.0;
+const COMPACT_QUIT_ACTION_WIDTH: f32 = 56.0;
+const CANCEL_ACTION_WIDTH: f32 = 64.0;
+const CONFIRM_QUIT_ACTION_WIDTH: f32 = 96.0;
 
 #[derive(Clone, Copy)]
 enum Glyph {
     Phone,
     Window,
-    NewWindow,
-    Quit,
     Close,
     Restore,
     Settings,
@@ -44,14 +52,6 @@ enum Glyph {
 
 fn control_id(kind: &str, key: impl std::hash::Hash) -> egui::Id {
     egui::Id::new(("mobile-library", kind, key))
-}
-
-fn search_fill(palette: Palette) -> egui::Color32 {
-    if palette.dark {
-        egui::Color32::from_rgb(43, 46, 54)
-    } else {
-        egui::Color32::from_rgb(228, 228, 234)
-    }
 }
 
 fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, glyph: Glyph, color: egui::Color32) {
@@ -62,11 +62,13 @@ fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, glyph: Glyph, color: e
     };
     match glyph {
         Glyph::Settings => {
-            let points = (0..32).map(|i| {
-                let angle = i as f32 * std::f32::consts::TAU / 32.0;
-                let radius = if i % 4 < 2 { 9.0 } else { 7.0 };
-                center + egui::vec2(angle.cos(), angle.sin()) * radius
-            }).collect();
+            let points = (0..32)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 32.0;
+                    let radius = if i % 4 < 2 { 9.0 } else { 7.0 };
+                    center + egui::vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect();
             painter.add(egui::Shape::closed_line(points, stroke));
             painter.circle_stroke(center, 3.0, stroke);
         }
@@ -76,40 +78,13 @@ fn paint_glyph(painter: &egui::Painter, rect: egui::Rect, glyph: Glyph, color: e
             line(egui::vec2(-2.0, -6.0), egui::vec2(2.0, -6.0));
             line(egui::vec2(-1.0, 5.5), egui::vec2(1.0, 5.5));
         }
-        Glyph::Window | Glyph::NewWindow => {
+        Glyph::Window => {
             let body = egui::Rect::from_center_size(center, egui::vec2(17.0, 13.0));
             painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Inside);
             line(egui::vec2(-7.0, -2.5), egui::vec2(7.0, -2.5));
             for x in [-5.0, -2.0] {
                 painter.circle_filled(center + egui::vec2(x, -4.5), 0.7, color);
             }
-            if matches!(glyph, Glyph::NewWindow) {
-                let plus = center + egui::vec2(-7.0, 6.0);
-                painter.circle_filled(plus, 4.5, color);
-                let ink = if color.r() < 128 {
-                    egui::Color32::WHITE
-                } else {
-                    egui::Color32::BLACK
-                };
-                painter.line_segment(
-                    [plus + egui::vec2(-2.0, 0.0), plus + egui::vec2(2.0, 0.0)],
-                    (1.0, ink),
-                );
-                painter.line_segment(
-                    [plus + egui::vec2(0.0, -2.0), plus + egui::vec2(0.0, 2.0)],
-                    (1.0, ink),
-                );
-            }
-        }
-        Glyph::Quit => {
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(13.0, 13.0)),
-                2.5,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-            line(egui::vec2(-2.5, -2.5), egui::vec2(2.5, 2.5));
-            line(egui::vec2(-2.5, 2.5), egui::vec2(2.5, -2.5));
         }
         Glyph::Close => {
             painter.circle_filled(center, 8.0, color.gamma_multiply(0.65));
@@ -176,25 +151,42 @@ fn icon_button(
             },
         );
     }
+    if response.has_focus() {
+        ui.painter().circle_stroke(
+            rect.center(),
+            19.0,
+            theme::focus_stroke(palette),
+        );
+    }
     let caption = match glyph {
-        Glyph::NewWindow => "新建",
-        Glyph::Quit => "退出",
         Glyph::Phone => "屏幕",
         _ => label,
     };
     paint_glyph(
         ui.painter(),
-        rect.translate(egui::vec2(0.0, if matches!(glyph, Glyph::Settings) { 0.0 } else { -6.0 })),
+        rect.translate(egui::vec2(
+            0.0,
+            if matches!(glyph, Glyph::Settings) {
+                0.0
+            } else {
+                -6.0
+            },
+        )),
         glyph,
         if matches!(glyph, Glyph::Phone) {
-            palette.accent
+            palette.tint
         } else {
             palette.text_weak
         },
     );
     if !matches!(glyph, Glyph::Settings) {
-        ui.painter().text(rect.center() + egui::vec2(0.0, 13.0), egui::Align2::CENTER_CENTER,
-            caption, egui::FontId::proportional(11.0), palette.text);
+        ui.painter().text(
+            rect.center() + egui::vec2(0.0, 13.0),
+            egui::Align2::CENTER_CENTER,
+            caption,
+            egui::FontId::proportional(theme::tokens::FONT_SMALL),
+            palette.text,
+        );
     }
     response.on_hover_text(label)
 }
@@ -287,6 +279,99 @@ fn app_action(library: &Library, state: &DeskState, app: &AppInfo) -> LibraryAct
     }
 }
 
+fn app_actions_width(confirming: bool, quitting: bool, compact: bool) -> f32 {
+    if confirming {
+        CANCEL_ACTION_WIDTH + CONFIRM_QUIT_ACTION_WIDTH + APP_ACTION_GAP
+    } else if quitting {
+        92.0
+    } else {
+        let (pin, new_window, quit) = if compact {
+            (
+                COMPACT_PIN_ACTION_WIDTH,
+                COMPACT_NEW_WINDOW_ACTION_WIDTH,
+                COMPACT_QUIT_ACTION_WIDTH,
+            )
+        } else {
+            (PIN_ACTION_WIDTH, NEW_WINDOW_ACTION_WIDTH, QUIT_ACTION_WIDTH)
+        };
+        pin + new_window + quit + APP_ACTION_GAP * 2.0
+    }
+}
+
+fn app_card_stacks_actions(content_width: f32, actions_width: f32) -> bool {
+    content_width < actions_width + APP_HEADER_MIN_WIDTH + APP_ACTION_GAP
+}
+
+fn action_pill(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    width: f32,
+    selected: bool,
+    destructive: bool,
+    palette: Palette,
+) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(width, TARGET));
+    let response = ui.interact(rect, id, egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let capsule = rect.shrink2(egui::vec2(0.0, theme::tokens::SPACE_XS + 2.0));
+    let fill = if destructive {
+        if response.is_pointer_button_down_on() || response.hovered() {
+            palette.card_hover
+        } else {
+            palette.bg
+        }
+    } else if selected {
+        palette.selected_fill
+    } else if response.is_pointer_button_down_on() || response.hovered() {
+        palette.card_hover
+    } else {
+        palette.bg
+    };
+    let color = if destructive {
+        ui.visuals().error_fg_color
+    } else if selected {
+        palette.accent
+    } else {
+        palette.text
+    };
+    ui.painter()
+        .rect_filled(capsule, theme::tokens::PILL_RADIUS, fill);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            capsule,
+            theme::tokens::PILL_RADIUS,
+            theme::focus_stroke(palette),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(theme::tokens::FONT_LABEL),
+        color,
+    );
+    ui.painter().galley(
+        capsule.center() - galley.size() / 2.0,
+        galley,
+        color,
+    );
+    response.on_hover_text(label)
+}
+
+struct AppActionContext<'a> {
+    library: &'a Library,
+    state: &'a DeskState,
+    palette: Palette,
+    compact: bool,
+}
+
 fn text(ui: &egui::Ui, value: &str, rect: egui::Rect, size: f32, color: egui::Color32) {
     let mut job = egui::text::LayoutJob::simple(
         value.to_string(),
@@ -311,12 +396,35 @@ fn app_button(
     palette: Palette,
 ) -> egui::Response {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width.max(0.0), 48.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(width.max(0.0), TARGET), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &app.name)
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            &app.name,
+        )
     });
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 10.0, palette.card_hover);
+    if selected {
+        ui.painter().rect_filled(
+            rect,
+            theme::tokens::CONTROL_RADIUS,
+            palette.selected_fill,
+        );
+    } else if response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(
+            rect,
+            theme::tokens::CONTROL_RADIUS,
+            palette.card_hover,
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            theme::tokens::CONTROL_RADIUS,
+            theme::focus_stroke(palette),
+            egui::StrokeKind::Inside,
+        );
     }
     let side = 32.0_f32.min(rect.width());
     let icon_rect =
@@ -329,12 +437,12 @@ fn app_button(
             egui::Color32::WHITE,
         );
     } else {
-        ui.painter().rect_filled(icon_rect, 10.0, palette.bg);
+        ui.painter().rect_filled(icon_rect, theme::tokens::ICON_RADIUS, palette.bg);
         ui.painter().text(
             icon_rect.center(),
             egui::Align2::CENTER_CENTER,
             app.name.chars().next().unwrap_or('?'),
-            egui::FontId::proportional(20.0),
+                    egui::FontId::proportional(theme::tokens::FONT_BODY),
             palette.accent,
         );
     }
@@ -346,7 +454,7 @@ fn app_button(
             egui::pos2(left, rect.top() + 4.0),
             egui::pos2(rect.right(), rect.top() + 26.0),
         ),
-        17.0,
+        theme::tokens::FONT_BODY,
         palette.text,
     );
     text(
@@ -356,7 +464,7 @@ fn app_button(
             egui::pos2(left, rect.top() + 27.0),
             egui::pos2(rect.right(), rect.bottom()),
         ),
-        13.0,
+        theme::tokens::FONT_CAPTION,
         palette.text_weak,
     );
     response
@@ -405,13 +513,14 @@ impl MobileLibraryUi {
         self.confirming = None;
     }
 
-    fn segments(&mut self, ui: &mut egui::Ui, palette: Palette) {
+    fn segments(&mut self, ui: &mut egui::Ui, palette: Palette) -> egui::Rect {
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), TARGET),
             egui::Sense::hover(),
         );
         let track = rect.shrink2(egui::vec2(0.0, 5.0));
-        ui.painter().rect_filled(track, 8.0, search_fill(palette));
+        ui.painter()
+            .rect_filled(track, theme::tokens::CONTROL_RADIUS, palette.touch_fill);
         for (index, tab, label) in [(0, Tab::Running, "运行中"), (1, Tab::All, "全部")] {
             let half = egui::Rect::from_min_size(
                 rect.min + egui::vec2(index as f32 * rect.width() / 2.0, 0.0),
@@ -419,17 +528,33 @@ impl MobileLibraryUi {
             );
             let response = ui.interact(half, control_id("tab", index), egui::Sense::click());
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, ui.is_enabled(), label)
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    ui.is_enabled(),
+                    self.tab == tab,
+                    label,
+                )
             });
             if self.tab == tab {
-                ui.painter()
-                    .rect_filled(half.shrink2(egui::vec2(2.0, 7.0)), 6.0, palette.card);
+                ui.painter().rect_filled(
+                    half.shrink2(egui::vec2(2.0, 7.0)),
+                    theme::tokens::CONTROL_RADIUS,
+                    palette.segment,
+                );
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    half.shrink2(egui::vec2(2.0, 7.0)),
+                    theme::tokens::CONTROL_RADIUS,
+                    theme::focus_stroke(palette),
+                    egui::StrokeKind::Inside,
+                );
             }
             ui.painter().text(
                 half.center(),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::proportional(13.0),
+                egui::FontId::proportional(theme::tokens::FONT_LABEL),
                 palette.text,
             );
             if response.clicked() {
@@ -437,25 +562,51 @@ impl MobileLibraryUi {
                 self.confirming = None;
             }
         }
+        rect
     }
 
     fn header(&mut self, ui: &mut egui::Ui, palette: Palette, compact: bool) {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(8.0);
+            ui.add_space(theme::tokens::SPACE_S);
             ui.label(
                 egui::RichText::new("App")
-                    .size(if compact { 18.0 } else { 28.0 })
+                    .size(if compact {
+                        theme::tokens::FONT_TITLE_COMPACT
+                    } else {
+                        theme::tokens::FONT_TITLE_LARGE
+                    })
                     .strong()
                     .color(palette.text),
             );
-            ui.add_space(6.0);
-            let (rect, response) = ui.allocate_exact_size(
+            ui.add_space(theme::tokens::SPACE_S);
+            let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), TARGET),
+                egui::Sense::hover(),
+            );
+            let response = ui.interact(
+                rect,
+                control_id("search-entry", ()),
                 egui::Sense::click(),
             );
             let field = rect.shrink2(egui::vec2(0.0, 4.0));
-            ui.painter().rect_filled(field, 9.0, search_fill(palette));
+            ui.painter().rect_filled(
+                field,
+                theme::tokens::CONTROL_RADIUS,
+                if response.hovered() || response.is_pointer_button_down_on() {
+                    palette.card_hover
+                } else {
+                    palette.touch_fill
+                },
+            );
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    field,
+                    theme::tokens::CONTROL_RADIUS,
+                    theme::focus_stroke(palette),
+                    egui::StrokeKind::Inside,
+                );
+            }
             paint_magnifier(
                 ui,
                 egui::pos2(field.left() + 16.0, field.center().y - 1.5),
@@ -465,7 +616,7 @@ impl MobileLibraryUi {
                 egui::pos2(field.left() + 32.0, field.center().y),
                 egui::Align2::LEFT_CENTER,
                 "搜索 App",
-                egui::FontId::proportional(14.0),
+                egui::FontId::proportional(theme::tokens::FONT_LABEL),
                 palette.text_weak,
             );
             response.widget_info(|| {
@@ -476,79 +627,99 @@ impl MobileLibraryUi {
                 self.focus_search = true;
                 self.confirming = None;
             }
-            self.segments(ui, palette);
-            ui.add_space(3.0);
+            ui.add_space(theme::tokens::SPACE_XS);
         });
     }
 
     fn app_actions(
         &mut self,
         ui: &mut egui::Ui,
-        library: &Library,
         app: &RunningApp,
-        state: &DeskState,
-        palette: Palette,
+        context: AppActionContext<'_>,
         action: &mut Option<LibraryAction>,
     ) {
+        let AppActionContext {
+            library,
+            state,
+            palette,
+            compact,
+        } = context;
+        ui.spacing_mut().item_spacing.x = APP_ACTION_GAP;
         if state.quitting.contains(&app.pid) {
             ui.spinner();
-            ui.label(egui::RichText::new("正在退出").size(13.0));
+            ui.label(egui::RichText::new("正在退出").size(theme::tokens::FONT_CAPTION));
         } else if self.confirming == Some(Confirm::Quit(app.pid)) {
-            if ui
-                .add_sized(
-                    [44.0, TARGET],
-                    egui::Button::new(egui::RichText::new("取消").size(13.0)).frame(false),
-                )
-                .clicked()
+            if action_pill(
+                ui,
+                control_id("cancel-quit", app.pid),
+                "取消",
+                CANCEL_ACTION_WIDTH,
+                false,
+                false,
+                palette,
+            )
+            .clicked()
             {
                 self.confirming = None;
             }
-            if ui
-                .add_sized(
-                    [72.0, TARGET],
-                    egui::Button::new(
-                        egui::RichText::new("确认退出")
-                            .size(13.0)
-                            .color(ui.visuals().error_fg_color),
-                    )
-                    .frame(false),
-                )
-                .clicked()
+            if action_pill(
+                ui,
+                control_id("confirm-quit", app.pid),
+                "确认退出",
+                CONFIRM_QUIT_ACTION_WIDTH,
+                false,
+                true,
+                palette,
+            )
+            .clicked()
             {
                 *action = Some(LibraryAction::QuitApp(app.clone()));
             }
         } else {
             let pinned = library.is_pinned(&app.app.app_id);
-            if ui
-                .add_sized(
-                    [60.0, TARGET],
-                    egui::Button::new(if pinned { "已置顶" } else { "置顶" })
-                        .selected(pinned),
-                )
-                .on_hover_text(if pinned { "从置顶中移除" } else { "将此应用置顶" })
+            if action_pill(
+                ui,
+                control_id("pin-app", app.pid),
+                if pinned { "已置顶" } else { "置顶" },
+                if compact { COMPACT_PIN_ACTION_WIDTH } else { PIN_ACTION_WIDTH },
+                pinned,
+                false,
+                palette,
+            )
+                .on_hover_text(if pinned {
+                    "从置顶中移除"
+                } else {
+                    "将此应用置顶"
+                })
                 .clicked()
             {
                 *action = Some(LibraryAction::TogglePin(app.app.app_id.clone()));
             }
-            if icon_button(
+            if action_pill(
                 ui,
                 control_id("new-window", app.pid),
-                "新建窗口",
-                Glyph::NewWindow,
+                "新窗口",
+                if compact {
+                    COMPACT_NEW_WINDOW_ACTION_WIDTH
+                } else {
+                    NEW_WINDOW_ACTION_WIDTH
+                },
+                false,
+                false,
                 palette,
-                true,
             )
             .clicked()
             {
                 *action = Some(LibraryAction::NewWindow(app.clone()));
             }
-            if icon_button(
+            if action_pill(
                 ui,
                 control_id("quit", app.pid),
-                "退出 App",
-                Glyph::Quit,
+                "退出",
+                if compact { COMPACT_QUIT_ACTION_WIDTH } else { QUIT_ACTION_WIDTH },
+                false,
+                false,
                 palette,
-                true,
             )
             .clicked()
             {
@@ -568,28 +739,66 @@ impl MobileLibraryUi {
     ) {
         let icon = library.icon(ui.ctx(), &app.app);
         ui.push_id(("app-card", app.pid), |ui| {
-            egui::Frame::default()
-                .fill(palette.card)
-                .corner_radius(10)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.set_max_width(ui.available_width());
-                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                    let summary = if self.confirming == Some(Confirm::Quit(app.pid)) {
-                        "退出这个 App？".to_string()
-                    } else if app.windows.is_empty() {
-                        "没有窗口".to_string()
-                    } else {
-                        format!("{} 个窗口", app.windows.len())
-                    };
-                    let trailing = if self.confirming == Some(Confirm::Quit(app.pid)) {
-                        116.0
-                    } else if state.quitting.contains(&app.pid) {
-                        84.0
-                    } else {
-                        148.0
-                    };
-                    let width = (ui.available_width() - trailing).max(0.0);
+            theme::card_frame(palette, theme::tokens::CARD_PADDING).show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                let summary = if self.confirming == Some(Confirm::Quit(app.pid)) {
+                    "退出这个 App？".to_string()
+                } else if app.windows.is_empty() {
+                    "没有窗口".to_string()
+                } else {
+                    format!("{} 个窗口", app.windows.len())
+                };
+                let content_width = ui.available_width();
+                let compact_actions = content_width
+                    < PIN_ACTION_WIDTH
+                        + NEW_WINDOW_ACTION_WIDTH
+                        + QUIT_ACTION_WIDTH
+                        + APP_ACTION_GAP * 3.0;
+                let actions_width = app_actions_width(
+                    self.confirming == Some(Confirm::Quit(app.pid)),
+                    state.quitting.contains(&app.pid),
+                    compact_actions,
+                );
+                let stacked = app_card_stacks_actions(content_width, actions_width);
+                let app_width = if stacked {
+                    content_width
+                } else {
+                    (content_width - actions_width - APP_ACTION_GAP).max(0.0)
+                };
+                if stacked {
+                    ui.add_enabled_ui(!state.quitting.contains(&app.pid), |ui| {
+                        if app_button(
+                            ui,
+                            &app.app,
+                            &summary,
+                            icon.as_ref(),
+                            app_width,
+                            false,
+                            palette,
+                        )
+                        .clicked()
+                        {
+                            *action = Some(app_action(library, state, &app.app));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(
+                            (content_width - actions_width - APP_ACTION_GAP).max(0.0),
+                        );
+                        self.app_actions(
+                            ui,
+                            app,
+                            AppActionContext {
+                                library,
+                                state,
+                                palette,
+                                compact: compact_actions,
+                            },
+                            action,
+                        );
+                    });
+                } else {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!state.quitting.contains(&app.pid), |ui| {
                             if app_button(
@@ -597,7 +806,7 @@ impl MobileLibraryUi {
                                 &app.app,
                                 &summary,
                                 icon.as_ref(),
-                                width,
+                                app_width,
                                 false,
                                 palette,
                             )
@@ -606,27 +815,38 @@ impl MobileLibraryUi {
                                 *action = Some(app_action(library, state, &app.app));
                             }
                         });
-                        self.app_actions(ui, library, app, state, palette, action);
-                    });
-                    for window in &app.windows {
-                        let y = ui.cursor().top();
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(ui.min_rect().left(), y),
-                                egui::pos2(ui.max_rect().right(), y),
-                            ],
-                            (0.5, palette.bg),
+                        self.app_actions(
+                            ui,
+                            app,
+                            AppActionContext {
+                                library,
+                                state,
+                                palette,
+                                compact: compact_actions,
+                            },
+                            action,
                         );
-                        self.window_row(ui, window, state, palette, action);
-                        if state
-                            .placed
-                            .as_ref()
-                            .is_some_and(|placed| placed.window.key == window.key)
-                        {
-                            self.placed_controls(ui, state, palette, action);
-                        }
+                    });
+                }
+                for window in &app.windows {
+                    let y = ui.cursor().top();
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(ui.min_rect().left(), y),
+                            egui::pos2(ui.max_rect().right(), y),
+                        ],
+                        (0.5, palette.bg),
+                    );
+                    self.window_row(ui, window, state, palette, action);
+                    if state
+                        .placed
+                        .as_ref()
+                        .is_some_and(|placed| placed.window.key == window.key)
+                    {
+                        self.placed_controls(ui, state, palette, action);
                     }
-                });
+                }
+            });
         });
         ui.add_space(8.0);
     }
@@ -666,14 +886,33 @@ impl MobileLibraryUi {
                             egui::Sense::click(),
                         );
                         response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
+                            egui::WidgetInfo::selected(
                                 egui::WidgetType::Button,
                                 ui.is_enabled(),
+                                current,
                                 title(window),
                             )
                         });
-                        if response.hovered() || response.has_focus() {
-                            ui.painter().rect_filled(rect, 6.0, palette.card_hover);
+                        if current {
+                            ui.painter().rect_filled(
+                                rect,
+                                theme::tokens::CONTROL_RADIUS,
+                                palette.selected_fill,
+                            );
+                        } else if response.hovered() || response.has_focus() {
+                            ui.painter().rect_filled(
+                                rect,
+                                theme::tokens::CONTROL_RADIUS,
+                                palette.card_hover,
+                            );
+                        }
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                theme::tokens::CONTROL_RADIUS,
+                                theme::focus_stroke(palette),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                         let leading = egui::Rect::from_center_size(
                             egui::pos2(rect.left() + 17.0, rect.center().y),
@@ -684,7 +923,7 @@ impl MobileLibraryUi {
                             leading,
                             if current { Glyph::Phone } else { Glyph::Window },
                             if current {
-                                palette.accent
+                                palette.tint
                             } else {
                                 palette.text_weak
                             },
@@ -721,7 +960,7 @@ impl MobileLibraryUi {
                                 badge_rect,
                                 8.0,
                                 if current {
-                                    palette.accent.gamma_multiply(0.12)
+                                    palette.tint.gamma_multiply(0.12)
                                 } else {
                                     palette.bg
                                 },
@@ -730,7 +969,7 @@ impl MobileLibraryUi {
                                 badge_rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 label,
-                                egui::FontId::proportional(10.5),
+                                egui::FontId::proportional(theme::tokens::FONT_SMALL),
                                 color,
                             );
                         }
@@ -745,8 +984,11 @@ impl MobileLibraryUi {
                             if ui
                                 .add_sized(
                                     [44.0, TARGET],
-                                    egui::Button::new(egui::RichText::new("取消").size(13.0))
-                                        .frame(false),
+                                    egui::Button::new(
+                                        egui::RichText::new("取消")
+                                            .size(theme::tokens::FONT_CAPTION),
+                                    )
+                                    .frame(false),
                                 )
                                 .clicked()
                             {
@@ -757,7 +999,7 @@ impl MobileLibraryUi {
                                     [72.0, TARGET],
                                     egui::Button::new(
                                         egui::RichText::new("确认关闭")
-                                            .size(13.0)
+                                            .size(theme::tokens::FONT_CAPTION)
                                             .color(ui.visuals().error_fg_color),
                                     )
                                     .frame(false),
@@ -797,9 +1039,11 @@ impl MobileLibraryUi {
                 if ui
                     .add_enabled(
                         placed.zoom > snug_core::config::MIN_ZOOM_STEPS,
-                        egui::Button::new(egui::RichText::new("字号 −").size(13.0))
-                            .frame(false)
-                            .min_size(egui::vec2(52.0, TARGET)),
+                        egui::Button::new(
+                            egui::RichText::new("字号 −").size(theme::tokens::FONT_CAPTION),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(52.0, TARGET)),
                     )
                     .clicked()
                 {
@@ -811,15 +1055,17 @@ impl MobileLibraryUi {
                     } else {
                         format!("+{}", placed.zoom)
                     })
-                    .size(12.0)
+                    .size(theme::tokens::FONT_SMALL)
                     .color(palette.text_weak),
                 );
                 if ui
                     .add_enabled(
                         placed.zoom < snug_core::config::MAX_ZOOM_STEPS,
-                        egui::Button::new(egui::RichText::new("字号 +").size(13.0))
-                            .frame(false)
-                            .min_size(egui::vec2(52.0, TARGET)),
+                        egui::Button::new(
+                            egui::RichText::new("字号 +").size(theme::tokens::FONT_CAPTION),
+                        )
+                        .frame(false)
+                        .min_size(egui::vec2(52.0, TARGET)),
                     )
                     .clicked()
                 {
@@ -844,7 +1090,7 @@ impl MobileLibraryUi {
                     rect.center() + egui::vec2(9.0, 0.0),
                     egui::Align2::CENTER_CENTER,
                     "还原",
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(theme::tokens::FONT_CAPTION),
                     palette.text,
                 );
                 response.widget_info(|| {
@@ -913,13 +1159,18 @@ impl MobileLibraryUi {
     ) {
         let apps = self.view.installed.clone();
         if apps.is_empty() {
-            ui.label(if library.scanned_once { "没有找到已安装的应用" } else { "正在读取应用…" });
+            ui.label(if library.scanned_once {
+                "没有找到已安装的应用"
+            } else {
+                "正在读取应用…"
+            });
             return;
         }
         let (pinned, other): (Vec<_>, Vec<_>) = apps
             .into_iter()
             .partition(|app| library.is_pinned(&app.app_id));
-        for (heading, scope, group) in [("置顶", "pinned", pinned), ("其他 App", "other", other)] {
+        for (heading, scope, group) in [("置顶", "pinned", pinned), ("其他 App", "other", other)]
+        {
             if group.is_empty() {
                 continue;
             }
@@ -975,7 +1226,19 @@ impl MobileLibraryUi {
                             )
                         });
                         if response.hovered() || response.has_focus() {
-                            ui.painter().rect_filled(rect, 12.0, palette.card_hover);
+                            ui.painter().rect_filled(
+                                rect,
+                                theme::tokens::ICON_RADIUS,
+                                palette.card_hover,
+                            );
+                        }
+                        if response.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect,
+                                theme::tokens::ICON_RADIUS,
+                                theme::focus_stroke(palette),
+                                egui::StrokeKind::Inside,
+                            );
                         }
                         let icon_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.center().x - 36.0, rect.top() + 4.0),
@@ -989,14 +1252,17 @@ impl MobileLibraryUi {
                                 egui::Color32::WHITE,
                             );
                         } else {
-                            ui.painter()
-                                .rect_filled(icon_rect, 14.0, palette.card_hover);
+                            ui.painter().rect_filled(
+                                icon_rect,
+                                theme::tokens::CARD_RADIUS,
+                                palette.card_hover,
+                            );
                             ui.painter().text(
                                 icon_rect.center(),
                                 egui::Align2::CENTER_CENTER,
                                 app.name.chars().next().unwrap_or('?'),
                                 egui::FontId::proportional(24.0),
-                                palette.accent,
+                                palette.tint,
                             );
                         }
                         if pinned {
@@ -1010,7 +1276,7 @@ impl MobileLibraryUi {
                             label_rect,
                             egui::Label::new(
                                 egui::RichText::new(&app.name)
-                                    .size(12.0)
+                                    .size(theme::tokens::FONT_SMALL)
                                     .color(palette.text),
                             )
                             .truncate()
@@ -1054,33 +1320,21 @@ impl MobileLibraryUi {
             .map(|running| format!("运行中 · {} 个窗口", running.windows.len()))
             .unwrap_or_else(|| "未打开".into());
         let icon = library.icon(ui.ctx(), &app);
-        egui::Frame::default()
-            .fill(palette.card)
-            .corner_radius(10)
-            .inner_margin(8.0)
-            .show(ui, |ui| {
-                let width = ui.available_width();
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(
-                        !running.is_some_and(|app| state.quitting.contains(&app.pid)),
-                        |ui| {
-                            if app_button(
-                                ui,
-                                &app,
-                                &subtitle,
-                                icon.as_ref(),
-                                width,
-                                false,
-                                palette,
-                            )
+        theme::card_frame(palette, theme::tokens::CARD_PADDING).show(ui, |ui| {
+            let width = ui.available_width();
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(
+                    !running.is_some_and(|app| state.quitting.contains(&app.pid)),
+                    |ui| {
+                        if app_button(ui, &app, &subtitle, icon.as_ref(), width, false, palette)
                             .clicked()
-                            {
-                                *action = Some(app_action(library, state, &app));
-                            }
-                        },
-                    );
-                });
+                        {
+                            *action = Some(app_action(library, state, &app));
+                        }
+                    },
+                );
             });
+        });
     }
 
     fn search_results(
@@ -1100,6 +1354,20 @@ impl MobileLibraryUi {
             // app that is present in both sources by AppId.
             let mut candidates = self.view.installed.clone();
             candidates.extend(apps.iter().map(|app| app.app.clone()));
+            if candidates.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(theme::tokens::SPACE_XL);
+                    if library.scanned_once {
+                        ui.label("没有可浏览的应用");
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("正在读取应用…");
+                        });
+                    }
+                });
+                return;
+            }
             for group in snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&candidates)) {
                 ui.label(egui::RichText::new(group.letter).small().weak());
                 for app in group.apps {
@@ -1115,14 +1383,22 @@ impl MobileLibraryUi {
             return;
         }
         if !results.apps.is_empty() {
-            ui.label(egui::RichText::new("App").size(12.0).color(palette.text_weak));
+            ui.label(
+                egui::RichText::new("App")
+                    .size(12.0)
+                    .color(palette.text_weak),
+            );
             for app in results.apps {
                 self.search_app_result(ui, library, apps, state, palette, app, action);
             }
         }
         if !results.windows.is_empty() {
             ui.add_space(16.0);
-            ui.label(egui::RichText::new("窗口").size(12.0).color(palette.text_weak));
+            ui.label(
+                egui::RichText::new("窗口")
+                    .size(12.0)
+                    .color(palette.text_weak),
+            );
             for window in results.windows {
                 self.window_row(ui, &window, state, palette, action);
             }
@@ -1138,6 +1414,9 @@ impl MobileLibraryUi {
         palette: Palette,
         action: &mut Option<LibraryAction>,
     ) {
+        if let Some(notice) = &state.notice {
+            notice_row(ui, notice, action);
+        }
         let side = (ui.available_width() * 0.4).min(320.0);
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -1147,6 +1426,7 @@ impl MobileLibraryUi {
                 |ui| {
                     ui.set_max_width(side);
                     self.header(ui, palette, true);
+                    self.segments(ui, palette);
                     egui::ScrollArea::vertical()
                         .id_salt("library-sidebar")
                         .auto_shrink([false, false])
@@ -1155,11 +1435,16 @@ impl MobileLibraryUi {
                                 if apps.is_empty() {
                                     ui.label("没有正在运行的 App");
                                 }
-                                let has_pins = apps.iter().any(|app| library.is_pinned(&app.app.app_id));
+                                let has_pins =
+                                    apps.iter().any(|app| library.is_pinned(&app.app.app_id));
                                 let mut previous_group = None;
                                 for app in apps {
                                     let pinned = library.is_pinned(&app.app.app_id);
-                                    let group = if has_pins { Some(if pinned { "置顶" } else { "其他 App" }) } else { None };
+                                    let group = if has_pins {
+                                        Some(if pinned { "置顶" } else { "其他 App" })
+                                    } else {
+                                        None
+                                    };
                                     if group != previous_group {
                                         if let Some(group) = group {
                                             ui.label(egui::RichText::new(group).small().weak());
@@ -1175,7 +1460,8 @@ impl MobileLibraryUi {
                                             &format!("{} 个窗口", app.windows.len()),
                                             icon.as_ref(),
                                             width,
-                                            self.selected.or_else(|| apps.first().map(|app| app.pid))
+                                            self.selected
+                                                .or_else(|| apps.first().map(|app| app.pid))
                                                 == Some(app.pid),
                                             palette,
                                         )
@@ -1191,7 +1477,8 @@ impl MobileLibraryUi {
                                 let (pinned, other): (Vec<_>, Vec<_>) = all
                                     .into_iter()
                                     .partition(|app| library.is_pinned(&app.app_id));
-                                for (heading, group) in [("置顶", pinned), ("其他 App", other)] {
+                                for (heading, group) in [("置顶", pinned), ("其他 App", other)]
+                                {
                                     if group.is_empty() {
                                         continue;
                                     }
@@ -1206,10 +1493,16 @@ impl MobileLibraryUi {
                                             if app_button(
                                                 ui,
                                                 &app,
-                                                if running.is_some() { "运行中" } else { "未打开" },
+                                                if running.is_some() {
+                                                    "运行中"
+                                                } else {
+                                                    "未打开"
+                                                },
                                                 icon.as_ref(),
                                                 width,
-                                                running.is_some_and(|app| Some(app.pid) == self.selected),
+                                                running.is_some_and(|app| {
+                                                    Some(app.pid) == self.selected
+                                                }),
                                                 palette,
                                             )
                                             .clicked()
@@ -1218,7 +1511,8 @@ impl MobileLibraryUi {
                                                 if let Some(running) = running {
                                                     self.selected = Some(running.pid);
                                                 } else {
-                                                    *action = Some(app_action(library, state, &app));
+                                                    *action =
+                                                        Some(app_action(library, state, &app));
                                                 }
                                             }
                                         });
@@ -1273,59 +1567,156 @@ impl MobileLibraryUi {
         self.validate(&apps, state);
         let mut action = None;
         let busy = state.work.is_some();
+        let landscape = ctx.screen_rect().width() > ctx.screen_rect().height();
         if !self.searching || busy {
             egui::TopBottomPanel::top("library-navigation")
-                .frame(
-                    egui::Frame::default()
-                        .fill(palette.bg)
-                        .inner_margin(egui::Margin::symmetric(16, 3)),
-                )
+                .frame(egui::Frame::default().fill(palette.bg).inner_margin(
+                    egui::Margin::symmetric(
+                        theme::tokens::PAGE_MARGIN as i8,
+                        theme::tokens::SPACE_XS as i8,
+                    ),
+                ))
                 .show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     if !self.searching {
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.horizontal(|ui| {
                                 let preview_width = if preview { 76.0 } else { 0.0 };
-                                let return_width = if state.placed.is_some() { TARGET } else { 0.0 };
-                                let width = (ui.available_width() - TARGET - preview_width - return_width).max(0.0);
+                                let return_width =
+                                    if state.placed.is_some() { TARGET } else { 0.0 };
+                                let width =
+                                    (ui.available_width() - TARGET - preview_width - return_width)
+                                        .max(0.0);
                                 if let Some(placed) = &state.placed {
-                                    if icon_button(ui, control_id("return-placed", ()), "返回当前应用",
-                                        Glyph::Restore, palette, false)
-                                        .on_hover_text(&placed.window.app_name).clicked() {
+                                    if icon_button(
+                                        ui,
+                                        control_id("return-placed", ()),
+                                        "返回当前应用",
+                                        Glyph::Restore,
+                                        palette,
+                                        false,
+                                    )
+                                    .on_hover_text(&placed.window.app_name)
+                                    .clicked()
+                                    {
                                         action = Some(LibraryAction::ReturnPlaced);
                                     }
                                 }
                                 let (_, rect) = ui.allocate_space(egui::vec2(width, TARGET));
-                                let response = ui.interact(rect, control_id("screens", ()), egui::Sense::click());
-                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button,
-                                    ui.is_enabled(), format!("切换屏幕：{screen_label}")));
+                                let response = ui.interact(
+                                    rect,
+                                    control_id("screens", ()),
+                                    egui::Sense::click(),
+                                );
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        ui.is_enabled(),
+                                        format!("切换屏幕：{screen_label}"),
+                                    )
+                                });
                                 if response.hovered() || response.has_focus() {
-                                    ui.painter().rect_filled(rect, 10.0, palette.card_hover);
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        theme::tokens::CONTROL_RADIUS,
+                                        palette.card_hover,
+                                    );
                                 }
-                                ui.painter().circle_filled(rect.left_center() + egui::vec2(7.0, 0.0), 4.0, palette.accent);
-                                text(ui, if screen_label.is_empty() { "Windows PC" } else { screen_label },
-                                    egui::Rect::from_min_max(rect.min + egui::vec2(20.0, 12.0), rect.max - egui::vec2(8.0, 8.0)),
-                                    14.0, palette.text);
+                                if response.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        theme::tokens::CONTROL_RADIUS,
+                                        theme::focus_stroke(palette),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                ui.painter().circle_filled(
+                                    rect.left_center() + egui::vec2(7.0, 0.0),
+                                    4.0,
+                                    palette.tint,
+                                );
+                                text(
+                                    ui,
+                                    if screen_label.is_empty() {
+                                        "Windows PC"
+                                    } else {
+                                        screen_label
+                                    },
+                                    egui::Rect::from_min_max(
+                                        rect.min + egui::vec2(20.0, 12.0),
+                                        rect.max - egui::vec2(8.0, 8.0),
+                                    ),
+                                    14.0,
+                                    palette.text,
+                                );
                                 if response.on_hover_text("切换屏幕").clicked() {
                                     action = Some(LibraryAction::Screens);
                                 }
                                 if preview {
-                                    let (_, rect) = ui.allocate_space(egui::vec2(preview_width, TARGET));
-                                    let response = ui.interact(rect, control_id("close-preview", ()), egui::Sense::click());
-                                    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "关闭预览"));
+                                    let (_, rect) =
+                                        ui.allocate_space(egui::vec2(preview_width, TARGET));
+                                    let response = ui.interact(
+                                        rect,
+                                        control_id("close-preview", ()),
+                                        egui::Sense::click(),
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::WidgetType::Button,
+                                            ui.is_enabled(),
+                                            "关闭预览",
+                                        )
+                                    });
                                     let pill = rect.shrink2(egui::vec2(3.0, 6.0));
-                                    ui.painter().rect(pill, 16.0, if response.hovered() || response.has_focus() {
-                                        palette.card_hover
-                                    } else { palette.card }, (1.0_f32, palette.card_hover), egui::StrokeKind::Inside);
-                                    paint_glyph(ui.painter(), egui::Rect::from_center_size(
-                                        egui::pos2(pill.left() + 17.0, pill.center().y), egui::vec2(20.0, 20.0)), Glyph::Window, palette.text_weak);
-                                    ui.painter().text(egui::pos2(pill.right() - 10.0, pill.center().y),
-                                        egui::Align2::RIGHT_CENTER, "预览", egui::FontId::proportional(12.0), palette.text);
+                                    ui.painter().rect(
+                                        pill,
+                                        16.0,
+                                        if response.hovered() || response.has_focus() {
+                                            palette.card_hover
+                                        } else {
+                                            palette.card
+                                        },
+                                        (1.0_f32, palette.card_hover),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if response.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            pill,
+                                            16.0,
+                                            theme::focus_stroke(palette),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    paint_glyph(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(pill.left() + 17.0, pill.center().y),
+                                            egui::vec2(20.0, 20.0),
+                                        ),
+                                        Glyph::Window,
+                                        palette.text_weak,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(pill.right() - 10.0, pill.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "预览",
+                                        egui::FontId::proportional(12.0),
+                                        palette.text,
+                                    );
                                     if response.on_hover_text("关闭预览").clicked() {
                                         action = Some(LibraryAction::ClosePreview);
                                     }
                                 }
-                                if icon_button(ui, control_id("settings", ()), "屏幕设置", Glyph::Settings, palette, false).clicked() {
+                                if icon_button(
+                                    ui,
+                                    control_id("settings", ()),
+                                    "屏幕设置",
+                                    Glyph::Settings,
+                                    palette,
+                                    false,
+                                )
+                                .clicked()
+                                {
                                     action = Some(LibraryAction::Settings);
                                 }
                             });
@@ -1358,30 +1749,34 @@ impl MobileLibraryUi {
                 egui::Frame::default()
                     .fill(palette.bg)
                     .inner_margin(egui::Margin {
-                        left: 16,
-                        right: 16,
-                        top: if self.searching { 10 } else { 0 },
-                        bottom: 12,
+                        left: theme::tokens::PAGE_MARGIN as i8,
+                        right: theme::tokens::PAGE_MARGIN as i8,
+                        top: if self.searching {
+                            theme::tokens::SPACE_S as i8
+                        } else {
+                            0
+                        },
+                        bottom: theme::tokens::SPACE_M as i8,
                     }),
             )
             .show(ctx, |ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add_enabled_ui(!busy, |ui| {
-                    if let Some(notice) = &state.notice {
-                        notice_row(ui, notice, &mut action);
-                    }
                     if self.searching {
+                        if let Some(notice) = &state.notice {
+                            notice_row(ui, notice, &mut action);
+                        }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let width = (ui.available_width() - 52.0).max(0.0);
+                            let width = (ui.available_width() - TARGET - 48.0 - 4.0).max(0.0);
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(width, TARGET),
                                 egui::Sense::hover(),
                             );
                             ui.painter().rect_filled(
                                 rect.shrink2(egui::vec2(0.0, 4.0)),
-                                9.0,
-                                search_fill(palette),
+                                theme::tokens::CONTROL_RADIUS,
+                                palette.touch_fill,
                             );
                             paint_magnifier(
                                 ui,
@@ -1396,7 +1791,7 @@ impl MobileLibraryUi {
                                 edit,
                                 egui::TextEdit::singleline(&mut self.query)
                                     .desired_width(edit.width())
-                                    .font(egui::FontId::proportional(14.0))
+                                    .font(egui::FontId::proportional(theme::tokens::FONT_LABEL))
                                     .hint_text("搜索 App 或窗口")
                                     .frame(false)
                                     .min_size(egui::vec2(0.0, 24.0)),
@@ -1419,6 +1814,14 @@ impl MobileLibraryUi {
                                         "清除搜索",
                                     )
                                 });
+                                if response.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        clear,
+                                        theme::tokens::CONTROL_RADIUS,
+                                        theme::focus_stroke(palette),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                                 if response.clicked() {
                                     self.query.clear();
                                     self.confirming = None;
@@ -1433,10 +1836,10 @@ impl MobileLibraryUi {
                             }
                             if ui
                                 .add_sized(
-                                    [48.0, TARGET],
+                                    [TARGET, TARGET],
                                     egui::Button::new(
                                         egui::RichText::new("取消")
-                                            .size(14.0)
+                                            .size(theme::tokens::FONT_LABEL)
                                             .color(palette.accent),
                                     )
                                     .frame(false),
@@ -1462,26 +1865,67 @@ impl MobileLibraryUi {
                                     &mut action,
                                 );
                             });
-                    } else if ctx.screen_rect().width() > ctx.screen_rect().height() {
+                    } else if landscape {
                         self.landscape(ui, library, &apps, state, palette, &mut action);
                     } else {
-                        self.header(ui, palette, false);
-                        egui::ScrollArea::vertical()
+                        let mut pin_tabs = false;
+                        let scroll = egui::ScrollArea::vertical()
                             .id_salt(("library-content", self.tab == Tab::All))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                match self.tab {
-                                Tab::Running => self.running_page(
-                                    ui,
-                                    library,
-                                    &apps,
-                                    state,
-                                    palette,
-                                    &mut action,
-                                ),
-                                Tab::All => self.all_grid(ui, library, state, palette, &mut action),
+                                if let Some(notice) = &state.notice {
+                                    notice_row(ui, notice, &mut action);
                                 }
+                                self.header(ui, palette, false);
+                                ui.add_space(
+                                    theme::tokens::SPACE_M - theme::tokens::SPACE_XS,
+                                );
+                                let should_pin = ui.cursor().top()
+                                    <= ui.clip_rect().top() + theme::tokens::SPACE_M;
+                                pin_tabs = should_pin;
+                                let tabs = if should_pin {
+                                    ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), TARGET),
+                                        egui::Sense::hover(),
+                                    )
+                                    .0
+                                } else {
+                                    self.segments(ui, palette)
+                                };
+                                ui.add_space(theme::tokens::SPACE_M);
+                                match self.tab {
+                                    Tab::Running => self.running_page(
+                                        ui,
+                                        library,
+                                        &apps,
+                                        state,
+                                        palette,
+                                        &mut action,
+                                    ),
+                                    Tab::All => {
+                                        self.all_grid(ui, library, state, palette, &mut action)
+                                    }
+                                }
+                                tabs
                             });
+                        if pin_tabs {
+                            egui::Area::new(control_id("sticky-tabs", ()))
+                                .order(egui::Order::Foreground)
+                                .movable(false)
+                                .fixed_pos(scroll.inner_rect.left_top())
+                                .show(ctx, |ui| {
+                                    ui.set_width(scroll.inner_rect.width());
+                                    egui::Frame::new()
+                                        .fill(palette.bg)
+                                        .inner_margin(egui::Margin::symmetric(
+                                            0,
+                                            theme::tokens::SPACE_M as i8,
+                                        ))
+                                        .show(ui, |ui| {
+                                            self.segments(ui, palette);
+                                        });
+                                });
+                        }
                     }
                 });
             });
@@ -1522,10 +1966,12 @@ fn notice_row(ui: &mut egui::Ui, notice: &DeskNotice, action: &mut Option<Librar
             format!("{app} 的字号保留了 {steps:+} 级，可在应用中手动还原")
         }
         DeskNotice::ZoomUncertain { app } => {
-            format!("{app} 的字号操作已中断，结果不确定。请先在该应用中手动还原字号，再点击“已手动还原字号”以继续。")
+            format!(
+                "{app} 的字号操作已中断，结果不确定。请先在该应用中手动还原字号，再点击“已手动还原字号”以继续。"
+            )
         }
     };
-    ui.label(message);
+    ui.add(egui::Label::new(message).wrap());
     ui.horizontal_wrapped(|ui| {
         if matches!(notice, DeskNotice::ZoomUncertain { .. }) {
             if ui
@@ -1553,6 +1999,71 @@ fn notice_row(ui: &mut egui::Ui, notice: &DeskNotice, action: &mut Option<Librar
 mod tests {
     use super::*;
     use snug_core::windows::{AppInfo, WindowKey};
+
+    fn app_row_fill(selected: bool, hovered: bool) -> egui::Color32 {
+        let ctx = egui::Context::default();
+        let app = AppInfo {
+            app_id: "fixture.exe".into(),
+            name: "Fixture".into(),
+            executable_path: None,
+            launch_target: None,
+            arguments: None,
+            working_directory: None,
+        };
+        let draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240.0, 120.0),
+                )),
+                events,
+                ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app_button(
+                            ui,
+                            &app,
+                            "",
+                            None,
+                            200.0,
+                            selected,
+                            theme::palette(false),
+                        );
+                    });
+                },
+            )
+        };
+        if hovered {
+            let _ = draw(Vec::new());
+        }
+        let output = draw(if hovered {
+            vec![egui::Event::PointerMoved(egui::pos2(108.0, 36.0))]
+        } else {
+            Vec::new()
+        });
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.width() == 200.0 && rect.rect.height() == TARGET =>
+                {
+                    Some(rect.fill)
+                }
+                _ => None,
+            })
+            .expect("app row surface is rendered")
+    }
+
+    #[test]
+    fn selected_app_rows_have_a_distinct_fill_from_hovered_rows() {
+        let palette = theme::palette(false);
+        assert_eq!(app_row_fill(true, false), palette.selected_fill);
+        assert_eq!(app_row_fill(false, true), palette.card_hover);
+        assert_ne!(palette.selected_fill, palette.card_hover);
+    }
 
     fn fixture() -> Library {
         let app = AppInfo {
@@ -1696,19 +2207,33 @@ mod tests {
     #[test]
     fn pin_toggle_sits_on_the_running_app_and_emits_only_a_pin_action() {
         for dark in [false, true] {
-            for size in [egui::vec2(280.0, 800.0), egui::vec2(375.0, 812.0), egui::vec2(812.0, 375.0)] {
-            let ctx = egui::Context::default();
-            crate::theme::apply(&ctx, dark);
-            let mut view = MobileLibraryUi::default();
-            let mut library = fixture();
-            let state = DeskState::default();
-            assert_eq!(click("置顶", &ctx, &mut view, &mut library, &state, size),
-                Some(LibraryAction::TogglePin("snug-fixture.exe".into())));
-            assert!(!library.is_pinned("snug-fixture.exe"), "the app layer persists pin state");
-            library.toggle_pin("snug-fixture.exe");
-            let (output, action) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
-            assert!(action.is_none());
-            assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "已置顶").is_some()));
+            for size in [
+                egui::vec2(280.0, 800.0),
+                egui::vec2(375.0, 812.0),
+                egui::vec2(812.0, 375.0),
+            ] {
+                let ctx = egui::Context::default();
+                crate::theme::apply(&ctx, dark);
+                let mut view = MobileLibraryUi::default();
+                let mut library = fixture();
+                let state = DeskState::default();
+                assert_eq!(
+                    click("置顶", &ctx, &mut view, &mut library, &state, size),
+                    Some(LibraryAction::TogglePin("snug-fixture.exe".into()))
+                );
+                assert!(
+                    !library.is_pinned("snug-fixture.exe"),
+                    "the app layer persists pin state"
+                );
+                library.toggle_pin("snug-fixture.exe");
+                let (output, action) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+                assert!(action.is_none());
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .any(|shape| text_rect(&shape.shape, "已置顶").is_some())
+                );
             }
         }
     }
@@ -1718,18 +2243,32 @@ mod tests {
         for width in [280.0, 330.0, 408.0] {
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx, false);
-            let mut view = MobileLibraryUi { tab: Tab::All, ..Default::default() };
+            let mut view = MobileLibraryUi {
+                tab: Tab::All,
+                ..Default::default()
+            };
             let app = fixture().running()[0].app.clone();
             let mut library = Library::with_data(vec![app.clone()], Vec::new());
             library.toggle_pin(&app.app_id);
             let state = DeskState::default();
             let size = egui::vec2(width, 800.0);
             frame(&ctx, &mut view, &mut library, &state, size, vec![]);
-            let response = ctx.read_response(control_id("pinned", &app.app_id)).unwrap();
+            let response = ctx
+                .read_response(control_id("pinned", &app.app_id))
+                .unwrap();
             assert!(response.rect.width() >= TARGET && response.rect.height() >= TARGET);
             assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(response.rect));
-            assert!(matches!(click_at(response.rect.center(), &ctx, &mut view, &mut library, &state, size),
-                Some(LibraryAction::App(_))));
+            assert!(matches!(
+                click_at(
+                    response.rect.center(),
+                    &ctx,
+                    &mut view,
+                    &mut library,
+                    &state,
+                    size
+                ),
+                Some(LibraryAction::App(_))
+            ));
             assert!(library.is_pinned(&app.app_id));
         }
     }
@@ -1750,7 +2289,12 @@ mod tests {
             egui::vec2(375.0, 812.0),
             vec![],
         );
-        assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "置顶").is_some()));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| text_rect(&shape.shape, "置顶").is_some())
+        );
         assert!(action.is_none() && library.is_pinned("snug-fixture.exe"));
     }
 
@@ -1763,22 +2307,39 @@ mod tests {
                 let mut view = MobileLibraryUi::default();
                 let mut library = fixture();
                 let state = DeskState {
-                    notice: Some(DeskNotice::ZoomUncertain { app: "Fixture editor".into() }),
+                    notice: Some(DeskNotice::ZoomUncertain {
+                        app: "Fixture editor".into(),
+                    }),
                     ..Default::default()
                 };
                 frame(&ctx, &mut view, &mut library, &state, size, vec![]);
                 let (output, action) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
                 assert!(action.is_none());
-                assert!(output.shapes.iter().all(|shape| text_rect(&shape.shape, "稍后").is_none()));
+                assert!(
+                    output
+                        .shapes
+                        .iter()
+                        .all(|shape| text_rect(&shape.shape, "稍后").is_none())
+                );
                 assert!(output.shapes.iter().any(|shape| {
                     text_rect(
                         &shape.shape,
                         "Fixture editor 的字号操作已中断，结果不确定。请先在该应用中手动还原字号，再点击“已手动还原字号”以继续。",
                     )
                     .is_some()
-                }));
+                }), "notice text missing: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                }).collect::<Vec<_>>());
                 assert_eq!(
-                    click("已手动还原字号", &ctx, &mut view, &mut library, &state, size),
+                    click(
+                        "已手动还原字号",
+                        &ctx,
+                        &mut view,
+                        &mut library,
+                        &state,
+                        size
+                    ),
                     Some(LibraryAction::ConfirmManualZoomReset)
                 );
             }
@@ -1792,11 +2353,20 @@ mod tests {
         let mut view = MobileLibraryUi::default();
         let mut library = fixture();
         let state = DeskState {
-            notice: Some(DeskNotice::WindowGone { app: "Fixture editor".into() }),
+            notice: Some(DeskNotice::WindowGone {
+                app: "Fixture editor".into(),
+            }),
             ..Default::default()
         };
         assert_eq!(
-            click("稍后", &ctx, &mut view, &mut library, &state, egui::vec2(375.0, 812.0)),
+            click(
+                "稍后",
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                egui::vec2(375.0, 812.0)
+            ),
             Some(LibraryAction::DismissNotice)
         );
     }
@@ -1809,7 +2379,17 @@ mod tests {
         let mut library = fixture();
         let state = DeskState::default();
         let size = egui::vec2(320.0, 800.0);
-        assert_eq!(click_id(control_id("settings", ()), &ctx, &mut view, &mut library, &state, size), Some(LibraryAction::Settings));
+        assert_eq!(
+            click_id(
+                control_id("settings", ()),
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                size
+            ),
+            Some(LibraryAction::Settings)
+        );
         assert_eq!(
             click_id(
                 control_id("new-window", 991234),
@@ -2004,8 +2584,18 @@ mod tests {
         view.query.clear();
         let (output, action) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
         assert!(action.is_none());
-        assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "F").is_some()));
-        assert!(output.shapes.iter().any(|shape| text_rect(&shape.shape, "Fixture editor").is_some()));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| text_rect(&shape.shape, "F").is_some())
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| text_rect(&shape.shape, "Fixture editor").is_some())
+        );
     }
 
     #[test]
@@ -2060,6 +2650,283 @@ mod tests {
     }
 
     #[test]
+    fn empty_search_shows_loading_or_empty_state() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi {
+            searching: true,
+            ..Default::default()
+        };
+        let size = egui::vec2(375.0, 812.0);
+
+        let mut scanning = Library::default();
+        let (output, _) = frame(
+            &ctx,
+            &mut view,
+            &mut scanning,
+            &DeskState::default(),
+            size,
+            vec![],
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| { text_rect(&shape.shape, "正在读取应用…").is_some() })
+        );
+
+        let mut empty = Library::with_data(Vec::new(), Vec::new());
+        let (output, _) = frame(
+            &ctx,
+            &mut view,
+            &mut empty,
+            &DeskState::default(),
+            size,
+            vec![],
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|shape| { text_rect(&shape.shape, "没有可浏览的应用").is_some() })
+        );
+    }
+
+    #[test]
+    fn narrow_running_card_stacks_actions_and_preserves_a_readable_app_title() {
+        for width in [280.0, 320.0, 375.0] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, false);
+            let mut view = MobileLibraryUi::default();
+            let mut running = fixture().running().to_vec();
+            running[0].app.name = "A very long application name".into();
+            let mut library = Library::with_data(vec![running[0].app.clone()], running);
+            let state = DeskState::default();
+            let (output, _) = frame(
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                egui::vec2(width, 800.0),
+                vec![],
+            );
+            assert!(
+                app_card_stacks_actions(
+                    width
+                        - 2.0 * theme::tokens::PAGE_MARGIN
+                        - 2.0 * theme::tokens::CARD_PADDING,
+                    app_actions_width(
+                        false,
+                        false,
+                        width
+                            - 2.0 * theme::tokens::PAGE_MARGIN
+                            - 2.0 * theme::tokens::CARD_PADDING
+                            < 244.0,
+                    ),
+                ),
+                "narrow card should stack actions at {width}"
+            );
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("A very long application name"))
+            }), "app title missing: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().filter_map(|shape| match shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                }).next(),
+                _ => None,
+            }).collect::<Vec<_>>());
+            let mut actions: Vec<_> = [
+                control_id("pin-app", 991234),
+                control_id("new-window", 991234),
+                control_id("quit", 991234),
+            ]
+            .into_iter()
+            .map(|id| ctx.read_response(id).expect("App action remains reachable").rect)
+            .collect();
+            actions.sort_by(|left, right| left.left().total_cmp(&right.left()));
+            for rect in &actions {
+                assert!(rect.height() >= TARGET);
+                assert!(
+                    rect.left() >= theme::tokens::PAGE_MARGIN,
+                    "action extends left of card at {width}: {rect:?}"
+                );
+                assert!(
+                    rect.right() <= width - theme::tokens::PAGE_MARGIN,
+                    "action extends right of card at {width}: {rect:?}"
+                );
+            }
+            assert!(actions.windows(2).all(|pair| pair[0].right() <= pair[1].left()));
+        }
+    }
+
+    #[test]
+    fn portrait_header_scrolls_until_the_tab_picker_pins() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi::default();
+        let mut running = fixture().running()[0].clone();
+        running.windows = (0..24)
+            .map(|handle| WindowInfo {
+                key: WindowKey::new(running.pid, handle),
+                app_name: running.app.name.clone(),
+                app_id: Some(running.app.app_id.clone()),
+                title: format!("Document {handle}"),
+                minimized: false,
+            })
+            .collect();
+        let mut library = Library::with_data(vec![running.app.clone()], vec![running]);
+        let size = egui::vec2(375.0, 812.0);
+        let (output, _) = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![],
+        );
+        let find = |output: &egui::FullOutput, text: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| text_rect(&shape.shape, text))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected visible element {text}; rendered: {:?}",
+                        output
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    )
+                })
+        };
+        let title_before = find(&output, "App");
+        let search_before = find(&output, "搜索 App");
+        let tabs_before = ctx
+            .read_response(control_id("tab", 0))
+            .expect("running tab remains reachable")
+            .rect;
+        assert!(
+            title_before.top() < search_before.top() && search_before.bottom() < tabs_before.top(),
+            "the original portrait hierarchy is title, search, then tabs: title={title_before:?}, search={search_before:?}, tabs={tabs_before:?}"
+        );
+        let _ = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![egui::Event::PointerMoved(egui::pos2(180.0, 300.0))],
+        );
+        let _ = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    modifiers: egui::Modifiers::NONE,
+                }],
+        );
+        let _ = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![],
+        );
+        // The sticky Area asks egui for a repaint after its sizing pass; let that
+        // pass settle before reading the live segment target.
+        let mut after = None;
+        for _ in 0..4 {
+            let (output, _) = frame(
+                &ctx,
+                &mut view,
+                &mut library,
+                &DeskState::default(),
+                size,
+                vec![],
+            );
+            after = Some(output);
+        }
+        let after = after.expect("sticky tabs render after the scroll settles");
+        let tabs_after = ctx
+            .read_response(control_id("tab", 0))
+            .expect("pinned running tab remains reachable")
+            .rect;
+        let sticky_area = ctx
+            .memory(|memory| memory.area_rect(control_id("sticky-tabs", ())))
+            .expect("pinned tabs create their overlay area");
+        assert_eq!(sticky_area.min, egui::pos2(theme::tokens::PAGE_MARGIN, 64.0));
+        assert!(tabs_after.top() >= sticky_area.top() + theme::tokens::SPACE_M);
+        assert!(
+            tabs_after.top() < tabs_before.top() - 60.0,
+            "the tabs should pin at the scroll viewport after the header scrolls away: before={tabs_before:?}, after={tabs_after:?}"
+        );
+        assert!(
+            !after.shapes.iter().any(|shape| text_rect(&shape.shape, "App").is_some()),
+            "the title should have scrolled out before the tabs pin"
+        );
+        let _ = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(180.0, 300.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 1000.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut at_top = None;
+        for _ in 0..20 {
+            let (output, _) = frame(
+                &ctx,
+                &mut view,
+                &mut library,
+                &DeskState::default(),
+                size,
+                vec![],
+            );
+            let tabs_restored = ctx
+                .read_response(control_id("tab", 0))
+                .expect("running tab remains reachable while scrolling home")
+                .rect;
+            if tabs_restored.top() >= tabs_before.top() - 1.0 {
+                at_top = Some(output);
+                break;
+            }
+        }
+        let at_top = at_top.expect("scrolling back reaches the header");
+        let title_restored = find(&at_top, "App");
+        let search_restored = find(&at_top, "搜索 App");
+        let tabs_restored = ctx
+            .read_response(control_id("tab", 0))
+            .expect("running tab returns to the scroll content")
+            .rect;
+        assert!(
+            title_restored.top() < search_restored.top()
+                && search_restored.bottom() < tabs_restored.top(),
+            "scrolling to the top should restore the original hierarchy: title={title_restored:?}, search={search_restored:?}, tabs={tabs_restored:?}"
+        );
+        assert!(
+            tabs_restored.top() > tabs_after.top() + 60.0,
+            "scrolling to the top should unpin the tabs"
+        );
+    }
+
+    #[test]
     fn all_apps_appear_once_in_pinned_and_other_groups() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
@@ -2071,13 +2938,109 @@ mod tests {
         };
         let mut library = Library::with_data(vec![first.clone(), second.clone()], Vec::new());
         library.toggle_pin(&first.app_id);
-        let mut view = MobileLibraryUi { tab: Tab::All, ..Default::default() };
+        let mut view = MobileLibraryUi {
+            tab: Tab::All,
+            ..Default::default()
+        };
         let size = egui::vec2(400.0, 900.0);
-        let (output, _) = frame(&ctx, &mut view, &mut library, &DeskState::default(), size, vec![]);
-        assert!(ctx.read_response(control_id("pinned", &first.app_id)).is_some());
-        assert!(ctx.read_response(control_id("other", &second.app_id)).is_some());
-        assert_eq!(output.shapes.iter().filter(|shape| text_rect(&shape.shape, &first.name).is_some()).count(), 1);
-        assert_eq!(output.shapes.iter().filter(|shape| text_rect(&shape.shape, &second.name).is_some()).count(), 1);
+        let (output, _) = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            size,
+            vec![],
+        );
+        assert!(
+            ctx.read_response(control_id("pinned", &first.app_id))
+                .is_some()
+        );
+        assert!(
+            ctx.read_response(control_id("other", &second.app_id))
+                .is_some()
+        );
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| text_rect(&shape.shape, &first.name).is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| text_rect(&shape.shape, &second.name).is_some())
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn focused_segment_has_a_visible_focus_ring_in_light_and_dark_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, dark);
+            let mut view = MobileLibraryUi::default();
+            let mut library = fixture();
+            let size = egui::vec2(400.0, 800.0);
+            let id = control_id("tab", 0);
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let (output, _) = frame(
+                &ctx,
+                &mut view,
+                &mut library,
+                &DeskState::default(),
+                size,
+                vec![],
+            );
+            let response = ctx.read_response(id).expect("tab remains accessible");
+            assert!(response.has_focus());
+            let ring = response.rect.shrink2(egui::vec2(2.0, 7.0));
+            let color = theme::focus_stroke(theme::palette(dark)).color;
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(shape)
+                        if shape.rect == ring && shape.stroke.color == color
+                )
+            }), "focused tab needs a distinct focus outline in dark={dark}");
+        }
+    }
+
+    #[test]
+    fn focused_search_entry_has_a_visible_focus_ring_in_light_and_dark_themes() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, dark);
+            let mut view = MobileLibraryUi::default();
+            let mut library = fixture();
+            let size = egui::vec2(400.0, 800.0);
+            let id = control_id("search-entry", ());
+            ctx.memory_mut(|memory| memory.request_focus(id));
+            let (output, _) = frame(
+                &ctx,
+                &mut view,
+                &mut library,
+                &DeskState::default(),
+                size,
+                vec![],
+            );
+            let response = ctx
+                .read_response(id)
+                .expect("search entry remains accessible");
+            assert!(response.has_focus());
+            let ring = response.rect.shrink2(egui::vec2(0.0, 4.0));
+            let color = theme::focus_stroke(theme::palette(dark)).color;
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(shape)
+                        if shape.rect == ring && shape.stroke.color == color
+                )
+            }), "focused search entry needs a visible outline in dark={dark}");
+        }
     }
 
     #[test]
