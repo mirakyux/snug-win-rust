@@ -32,9 +32,16 @@ pub enum LibraryAction {
 const TARGET: f32 = theme::tokens::TOUCH_TARGET;
 const APP_ACTION_GAP: f32 = theme::tokens::SPACE_S;
 const APP_HEADER_MIN_WIDTH: f32 = 136.0;
-const ICON_ACTION_WIDTH: f32 = theme::tokens::ICON_CONTROL_TARGET;
-const CANCEL_ACTION_WIDTH: f32 = 64.0;
-const CONFIRM_QUIT_ACTION_WIDTH: f32 = 96.0;
+const APP_ACTION_PADDING: f32 = 20.0;
+const PIN_ACTION_ICON_SIZE: f32 = 18.0;
+const PIN_ACTION_WIDTH: f32 = 3.0 * theme::tokens::FONT_BODY
+    + PIN_ACTION_ICON_SIZE
+    + theme::tokens::SPACE_XS
+    + APP_ACTION_PADDING * 2.0;
+const NEW_WINDOW_ACTION_WIDTH: f32 = 3.0 * theme::tokens::FONT_BODY + APP_ACTION_PADDING * 2.0;
+const QUIT_ACTION_WIDTH: f32 = 2.0 * theme::tokens::FONT_BODY + APP_ACTION_PADDING * 2.0;
+const CANCEL_ACTION_WIDTH: f32 = 2.0 * theme::tokens::FONT_BODY + APP_ACTION_PADDING * 2.0;
+const CONFIRM_QUIT_ACTION_WIDTH: f32 = 2.0 * theme::tokens::FONT_BODY + APP_ACTION_PADDING * 2.0;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Glyph {
@@ -47,7 +54,6 @@ pub(crate) enum Glyph {
     Settings,
     Pin,
     PinFilled,
-    NewWindow,
     Minus,
     Plus,
     ArrowLeft,
@@ -113,9 +119,16 @@ pub(crate) fn paint_glyph(
             }
         }
         Glyph::Close => {
-            painter.circle_stroke(center, 9.0 * scale, stroke);
-            line(egui::vec2(-3.0, -3.0), egui::vec2(3.0, 3.0));
-            line(egui::vec2(-3.0, 3.0), egui::vec2(3.0, -3.0));
+            painter.circle_filled(center, 11.0 * scale, color);
+            let mark = egui::Stroke::new(1.8 * scale, egui::Color32::WHITE);
+            painter.line_segment(
+                [point(egui::vec2(-4.0, -4.0)), point(egui::vec2(4.0, 4.0))],
+                mark,
+            );
+            painter.line_segment(
+                [point(egui::vec2(-4.0, 4.0)), point(egui::vec2(4.0, -4.0))],
+                mark,
+            );
         }
         Glyph::Clear => {
             line(egui::vec2(-4.5, -4.5), egui::vec2(4.5, 4.5));
@@ -147,35 +160,26 @@ pub(crate) fn paint_glyph(
         }
         Glyph::Pin | Glyph::PinFilled => {
             let filled = matches!(glyph, Glyph::PinFilled);
-            let head = egui::Rect::from_center_size(
-                point(egui::vec2(0.0, -6.0)),
-                egui::vec2(15.0, 7.0) * scale,
-            );
+            let head = [(-10.5, -1.0), (-1.0, -10.5), (2.5, -7.0), (-7.0, 2.5)]
+                .into_iter()
+                .map(|(x, y)| point(egui::vec2(x, y)))
+                .collect();
             if filled {
-                painter.rect_filled(head, 3.0 * scale, color);
+                painter.add(egui::Shape::convex_polygon(head, color, stroke));
+            } else {
+                painter.add(egui::Shape::closed_line(head, stroke));
             }
-            painter.rect_stroke(head, 3.0 * scale, stroke, egui::StrokeKind::Inside);
-            // A broad rounded tack head and centered long needle stay distinct
-            // from a magnifier without the abstract round-head silhouette.
-            line(egui::vec2(0.0, -2.0), egui::vec2(0.0, 6.0));
+            // The broad cap crosses the needle at an angle, making this read as
+            // a pushpin rather than the magnifier-like round head used before.
+            line(egui::vec2(-4.0, -4.0), egui::vec2(6.5, 6.5));
             painter.add(egui::Shape::convex_polygon(
-                [(-2.0, 5.5), (2.0, 5.5), (0.0, 10.0)]
+                [(5.0, 5.0), (9.0, 9.0), (7.0, 10.5)]
                     .into_iter()
                     .map(|(x, y)| point(egui::vec2(x, y)))
                     .collect(),
                 color,
                 egui::Stroke::NONE,
             ));
-        }
-        Glyph::NewWindow => {
-            let window = egui::Rect::from_center_size(
-                point(egui::vec2(-1.5, 2.5)),
-                egui::vec2(17.0, 14.0) * scale,
-            );
-            painter.rect_stroke(window, 2.0 * scale, stroke, egui::StrokeKind::Inside);
-            line(egui::vec2(-10.0, -1.5), egui::vec2(6.5, -1.5));
-            line(egui::vec2(7.0, -7.0), egui::vec2(11.0, -7.0));
-            line(egui::vec2(9.0, -9.0), egui::vec2(9.0, -5.0));
         }
         Glyph::Minus => line(egui::vec2(-6.0, 0.0), egui::vec2(6.0, 0.0)),
         Glyph::Plus => {
@@ -239,7 +243,7 @@ pub(crate) fn library_icon_control(
     } else {
         palette.field
     };
-    if touch_control || selected || active {
+    if (touch_control && !destructive) || selected || active {
         ui.painter().rect_filled(
             surface,
             theme::tokens::ICON_RADIUS,
@@ -392,7 +396,7 @@ fn app_actions_width(confirming: bool, quitting: bool) -> f32 {
     } else if quitting {
         92.0
     } else {
-        ICON_ACTION_WIDTH * 3.0 + APP_ACTION_GAP * 2.0
+        PIN_ACTION_WIDTH + NEW_WINDOW_ACTION_WIDTH + QUIT_ACTION_WIDTH + APP_ACTION_GAP * 2.0
     }
 }
 
@@ -404,6 +408,7 @@ fn action_pill(
     ui: &mut egui::Ui,
     id: egui::Id,
     label: &str,
+    glyph: Option<Glyph>,
     width: f32,
     selected: bool,
     destructive: bool,
@@ -414,13 +419,12 @@ fn action_pill(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
     });
-    let capsule = rect.shrink2(egui::vec2(0.0, theme::tokens::SPACE_XS + 2.0));
+    let capsule = rect.shrink2(egui::vec2(
+        0.0,
+        (TARGET - theme::tokens::TOUCH_ACTION_SURFACE) / 2.0,
+    ));
     let fill = if destructive {
-        if response.is_pointer_button_down_on() || response.hovered() {
-            palette.card_hover
-        } else {
-            palette.bg
-        }
+        ui.visuals().error_fg_color
     } else if selected {
         palette.selected_fill
     } else if response.is_pointer_button_down_on() || response.hovered() {
@@ -429,7 +433,7 @@ fn action_pill(
         palette.bg
     };
     let color = if destructive {
-        ui.visuals().error_fg_color
+        egui::Color32::WHITE
     } else if selected {
         palette.accent
     } else {
@@ -445,14 +449,48 @@ fn action_pill(
             egui::StrokeKind::Inside,
         );
     }
+    let font = egui::FontId::proportional(theme::tokens::FONT_BODY);
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
-        egui::FontId::proportional(theme::tokens::FONT_TOUCH_LABEL),
+        font.clone(),
         color,
     );
-    ui.painter()
-        .galley(capsule.center() - galley.size() / 2.0, galley, color);
-    response.on_hover_text(label)
+    let icon_width = glyph.map_or(0.0, |_| PIN_ACTION_ICON_SIZE);
+    let icon_gap = if glyph.is_some() {
+        theme::tokens::SPACE_XS
+    } else {
+        0.0
+    };
+    let content_width = icon_width + icon_gap + galley.size().x;
+    let mut content_left = capsule.center().x - content_width / 2.0;
+    if let Some(glyph) = glyph {
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(content_left + icon_width / 2.0, capsule.center().y),
+            egui::Vec2::splat(PIN_ACTION_ICON_SIZE),
+        );
+        let icon_color = if selected {
+            palette.accent
+        } else {
+            palette.text_weak
+        };
+        paint_glyph(
+            ui.painter(),
+            icon_rect,
+            if selected && matches!(glyph, Glyph::Pin) {
+                Glyph::PinFilled
+            } else {
+                glyph
+            },
+            icon_color,
+        );
+        content_left += icon_width + icon_gap;
+    }
+    ui.painter().galley(
+        egui::pos2(content_left, capsule.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    response
 }
 
 struct AppActionContext<'a> {
@@ -699,6 +737,7 @@ impl MobileLibraryUi {
                 ui,
                 control_id("cancel-quit", app.pid),
                 "取消",
+                None,
                 CANCEL_ACTION_WIDTH,
                 false,
                 false,
@@ -711,7 +750,8 @@ impl MobileLibraryUi {
             if action_pill(
                 ui,
                 control_id("confirm-quit", app.pid),
-                "确认退出",
+                "退出",
+                None,
                 CONFIRM_QUIT_ACTION_WIDTH,
                 false,
                 true,
@@ -723,48 +763,44 @@ impl MobileLibraryUi {
             }
         } else {
             let pinned = library.is_pinned(&app.app.app_id);
-            let pin_label = format!(
-                "{}：{}",
-                if pinned { "取消置顶" } else { "置顶" },
-                app.app.name
-            );
-            if library_icon_control(
+            let pin_label = if pinned { "已置顶" } else { "置顶" };
+            if action_pill(
                 ui,
                 control_id("pin-app", app.pid),
                 &pin_label,
-                Glyph::Pin,
-                palette,
-                egui::vec2(ICON_ACTION_WIDTH, TARGET),
+                Some(Glyph::Pin),
+                PIN_ACTION_WIDTH,
                 pinned,
                 false,
+                palette,
             )
             .clicked()
             {
                 *action = Some(LibraryAction::TogglePin(app.app.app_id.clone()));
             }
-            if library_icon_control(
+            if action_pill(
                 ui,
                 control_id("new-window", app.pid),
-                &format!("为 {} 新建窗口", app.app.name),
-                Glyph::NewWindow,
+                "新窗口",
+                None,
+                NEW_WINDOW_ACTION_WIDTH,
+                false,
+                false,
                 palette,
-                egui::vec2(ICON_ACTION_WIDTH, TARGET),
-                false,
-                false,
             )
             .clicked()
             {
                 *action = Some(LibraryAction::NewWindow(app.clone()));
             }
-            if library_icon_control(
+            if action_pill(
                 ui,
                 control_id("quit", app.pid),
-                &format!("退出应用：{}", app.app.name),
-                Glyph::Close,
-                palette,
-                egui::vec2(ICON_ACTION_WIDTH, TARGET),
+                "退出",
+                None,
+                QUIT_ACTION_WIDTH,
                 false,
-                true,
+                false,
+                palette,
             )
             .clicked()
             {
@@ -830,7 +866,7 @@ impl MobileLibraryUi {
                     if app_clicked {
                         *action = Some(app_action(library, state, &app.app));
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add_space((content_width - actions_width - APP_ACTION_GAP).max(0.0));
                         self.app_actions(
                             ui,
@@ -2241,19 +2277,30 @@ mod tests {
                 let pin = ctx
                     .read_response(control_id("pin-app", 991234))
                     .expect("pinned control remains keyboard- and pointer-reachable");
-                assert_eq!(pin.rect.size(), egui::vec2(ICON_ACTION_WIDTH, TARGET));
-                for id in ["new-window", "quit"] {
-                    let response = ctx
-                        .read_response(control_id(id, 991234))
-                        .expect("each running-app action remains individually reachable");
-                    assert_eq!(response.rect.size(), pin.rect.size());
-                }
-                assert!(
-                    output
-                        .shapes
-                        .iter()
-                        .all(|shape| text_rect(&shape.shape, "已置顶").is_none())
+                assert_eq!(pin.rect.size(), egui::vec2(PIN_ACTION_WIDTH, TARGET));
+                let new_window = ctx
+                    .read_response(control_id("new-window", 991234))
+                    .expect("the original text-pilled new-window action remains reachable");
+                assert_eq!(
+                    new_window.rect.size(),
+                    egui::vec2(NEW_WINDOW_ACTION_WIDTH, TARGET)
                 );
+                assert!(output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, "新窗口").is_some()));
+                let quit = ctx
+                    .read_response(control_id("quit", 991234))
+                    .expect("the original text-pilled quit action remains reachable");
+                assert_eq!(quit.rect.size(), egui::vec2(QUIT_ACTION_WIDTH, TARGET));
+                assert!(output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, "已置顶").is_some()));
+                assert!(output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, "退出").is_some()));
             }
         }
     }
@@ -2547,7 +2594,7 @@ mod tests {
             None
         );
         assert_eq!(
-            click("确认退出", &ctx, &mut view, &mut library, &state, size),
+            click("退出", &ctx, &mut view, &mut library, &state, size),
             Some(LibraryAction::QuitApp(library.running()[0].clone()))
         );
     }
@@ -2771,16 +2818,24 @@ mod tests {
                     "action extends right of card at {width}: {rect:?}"
                 );
             }
-            assert!(
-                actions
-                    .windows(2)
-                    .all(|pair| pair[0].right() <= pair[1].left())
-            );
+            for (index, left) in actions.iter().enumerate() {
+                assert!(
+                    actions[index + 1..]
+                        .iter()
+                        .all(|right| {
+                            left.right() <= right.left()
+                                || right.right() <= left.left()
+                                || left.bottom() <= right.top()
+                                || right.bottom() <= left.top()
+                        }),
+                    "action hit targets overlap at {width}: {actions:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn compact_portrait_running_card_keeps_actions_on_the_app_header_row() {
+    fn compact_portrait_running_card_stacks_readable_pills_below_the_app_header() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
         let mut view = MobileLibraryUi::default();
@@ -2807,8 +2862,8 @@ mod tests {
         assert!(
             action_rows
                 .iter()
-                .all(|rect| (rect.center().y - app_title.center().y).abs() < TARGET / 2.0),
-            "header and actions should share one compact row: {app_title:?} {action_rows:?}"
+                .all(|rect| rect.top() >= app_title.top() + TARGET / 2.0),
+            "narrow cards stack all action pills below the readable app title: {app_title:?} {action_rows:?}"
         );
     }
 
