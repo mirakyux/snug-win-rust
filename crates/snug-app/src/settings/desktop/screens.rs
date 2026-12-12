@@ -97,7 +97,7 @@ impl SettingsWindow {
                 ui,
                 egui::Id::new(("settings", "desktop", "preview-screen")),
                 "预览界面",
-                crate::mobile_library::Glyph::Window,
+                crate::mobile_library::Glyph::Eye,
                 palette,
                 egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
                 false,

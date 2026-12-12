@@ -103,19 +103,25 @@ pub(crate) mod tokens {
     pub const ICON_RADIUS: u8 = 13;
     pub const FOCUS_RING_WIDTH: f32 = 1.5;
     pub const TOUCH_TARGET: f32 = 56.0;
+    pub const ICON_CONTROL_TARGET: f32 = TOUCH_TARGET;
+    pub const SEGMENTED_HEIGHT: f32 = TOUCH_TARGET;
     pub const FIELD_HEIGHT: f32 = 48.0;
     pub const SETTINGS_ROW_TARGET: f32 = 48.0;
     pub const DESKTOP_TARGET: f32 = 44.0;
-    pub const FONT_BODY: f32 = 16.0;
-    pub const FONT_LABEL: f32 = 14.0;
+    pub const FONT_BODY: f32 = 18.0;
+    pub const FONT_LABEL: f32 = 15.0;
     pub const FONT_CAPTION: f32 = 12.0;
     pub const FONT_SMALL: f32 = 12.0;
     pub const FONT_SECTION: f32 = 17.0;
-    pub const FONT_TITLE_LARGE: f32 = 28.0;
-    pub const FONT_TITLE_COMPACT: f32 = 20.0;
-    pub const FONT_TOUCH_APP_TITLE: f32 = 18.0;
-    pub const FONT_TOUCH_APP_SUBTITLE: f32 = 14.0;
-    pub const FONT_TOUCH_WINDOW: f32 = 16.0;
+    pub const FONT_TITLE_LARGE: f32 = 40.0;
+    pub const FONT_TITLE_COMPACT: f32 = 22.0;
+    // Match the original touch hierarchy: large title, app headline, body and label.
+    pub const FONT_TOUCH_APP_TITLE: f32 = 22.0;
+    pub const FONT_TOUCH_APP_SUBTITLE: f32 = 18.0;
+    pub const FONT_TOUCH_WINDOW: f32 = 18.0;
+    pub const FONT_TOUCH_LABEL: f32 = 15.0;
+    pub const TOUCH_ACTION_ICON: f32 = 24.0;
+    pub const TOUCH_ACTION_SURFACE: f32 = 44.0;
     pub const TOUCH_APP_ICON: f32 = 40.0;
     pub const FONT_DESKTOP: f32 = 14.0;
     pub const FONT_DESKTOP_SMALL: f32 = 12.0;
@@ -131,10 +137,94 @@ pub(crate) fn card_frame(palette: Palette, padding: f32) -> egui::Frame {
 
 /// Shared surface geometry for the compact return bar shown on each screen.
 pub(crate) fn home_bar_frame(palette: Palette) -> egui::Frame {
-    egui::Frame::default().fill(palette.home_bar).inner_margin(egui::Margin::symmetric(
-        tokens::SPACE_S as i8,
-        tokens::HOME_BAR_PADDING_Y as i8,
-    ))
+    egui::Frame::default()
+        .fill(palette.home_bar)
+        .inner_margin(egui::Margin::symmetric(
+            tokens::SPACE_S as i8,
+            tokens::HOME_BAR_PADDING_Y as i8,
+        ))
+}
+
+/// Draw the shared compact segmented control used for touch navigation and
+/// mutually exclusive settings choices. Text stays visible; selection is shown
+/// by the raised segment rather than by changing label color alone.
+pub(crate) fn segmented_control(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    labels: &[&str],
+    selected: usize,
+    accented: Option<usize>,
+    palette: Palette,
+) -> (egui::Rect, Option<usize>) {
+    let height = tokens::SEGMENTED_HEIGHT;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let track = rect.shrink2(egui::vec2(0.0, 3.0));
+    ui.painter()
+        .rect_filled(track, tokens::PILL_RADIUS, palette.touch_fill);
+
+    let width = rect.width() / labels.len() as f32;
+    let mut clicked = None;
+    for (index, label) in labels.iter().enumerate() {
+        let segment = egui::Rect::from_min_size(
+            rect.min + egui::vec2(index as f32 * width, 0.0),
+            egui::vec2(width, height),
+        );
+        let response = ui.interact(segment, id.with(index), egui::Sense::click());
+        let is_selected = selected == index;
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                is_selected,
+                *label,
+            )
+        });
+
+        if is_selected || response.hovered() || response.has_focus() {
+            let surface = segment.shrink2(egui::vec2(2.0, 3.0));
+            let fill = if is_selected {
+                palette.segment
+            } else {
+                palette.card_hover
+            };
+            ui.painter()
+                .rect_filled(surface, tokens::CONTROL_RADIUS, fill);
+            if is_selected {
+                ui.painter().rect_stroke(
+                    surface,
+                    tokens::CONTROL_RADIUS,
+                    egui::Stroke::new(1.0_f32, palette.separator),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                segment.shrink2(egui::vec2(2.0, 3.0)),
+                tokens::CONTROL_RADIUS,
+                focus_stroke(palette),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            segment.center(),
+            egui::Align2::CENTER_CENTER,
+            *label,
+            egui::FontId::proportional(tokens::FONT_TOUCH_LABEL),
+            if accented == Some(index) {
+                palette.accent
+            } else {
+                palette.text
+            },
+        );
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    (rect, clicked)
 }
 
 /// Visible focus treatment shared by custom-drawn controls.
@@ -154,7 +244,9 @@ pub(crate) fn compact_controls(ui: &mut egui::Ui) {
         (egui::TextStyle::Button, tokens::FONT_DESKTOP),
         (egui::TextStyle::Small, tokens::FONT_DESKTOP_SMALL),
     ] {
-        style.text_styles.insert(kind, egui::FontId::proportional(size));
+        style
+            .text_styles
+            .insert(kind, egui::FontId::proportional(size));
     }
     for widget in [
         &mut style.visuals.widgets.noninteractive,
@@ -182,8 +274,16 @@ pub fn palette(dark: bool) -> Palette {
 
 /// 把这一档主题应用到 egui（控件默认外观 + 共享触控圆角与间距）。
 pub fn apply(ctx: &egui::Context, dark: bool) {
-    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-    let mut visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    ctx.set_theme(if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     let p = palette(dark);
     visuals.panel_fill = p.bg;
     visuals.window_fill = p.bg;
@@ -218,14 +318,24 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.item_spacing = egui::vec2(tokens::SPACE_S, tokens::SPACE_S);
     style.spacing.icon_width = 22.0;
     style.spacing.icon_width_inner = 14.0;
-    style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(tokens::FONT_BODY));
-    style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(tokens::FONT_LABEL));
-    style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(tokens::FONT_CAPTION));
+    style.text_styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::proportional(tokens::FONT_BODY),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::proportional(tokens::FONT_LABEL),
+    );
+    style.text_styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::proportional(tokens::FONT_CAPTION),
+    );
     style.text_styles.insert(
         egui::TextStyle::Heading,
         egui::FontId::proportional(tokens::FONT_TITLE_COMPACT),
     );
-    style.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
+    style.visuals.widgets.noninteractive.corner_radius =
+        egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
@@ -266,6 +376,8 @@ mod tests {
     #[test]
     fn touch_targets_keep_upstream_geometry_with_a_compact_type_scale() {
         assert_eq!(tokens::TOUCH_TARGET, 56.0);
+        assert_eq!(tokens::ICON_CONTROL_TARGET, 56.0);
+        assert_eq!(tokens::SEGMENTED_HEIGHT, 56.0);
         assert_eq!(tokens::PAGE_MARGIN, 20.0);
         assert_eq!(tokens::CARD_PADDING, 12.0);
         assert_eq!(tokens::CARD_RADIUS, 12);
@@ -275,17 +387,86 @@ mod tests {
         assert_eq!(tokens::ICON_RADIUS, 13);
         assert_eq!(tokens::FIELD_HEIGHT, 48.0);
         assert_eq!(tokens::SETTINGS_ROW_TARGET, 48.0);
-        assert_eq!(tokens::FONT_BODY, 16.0);
-        assert_eq!(tokens::FONT_LABEL, 14.0);
+        assert_eq!(tokens::FONT_BODY, 18.0);
+        assert_eq!(tokens::FONT_LABEL, 15.0);
         assert_eq!(tokens::FONT_CAPTION, 12.0);
         assert_eq!(tokens::FONT_SMALL, 12.0);
         assert_eq!(tokens::FONT_SECTION, 17.0);
-        assert_eq!(tokens::FONT_TITLE_LARGE, 28.0);
-        assert_eq!(tokens::FONT_TITLE_COMPACT, 20.0);
-        assert_eq!(tokens::FONT_TOUCH_APP_TITLE, 18.0);
-        assert_eq!(tokens::FONT_TOUCH_APP_SUBTITLE, 14.0);
-        assert_eq!(tokens::FONT_TOUCH_WINDOW, 16.0);
+        assert_eq!(tokens::FONT_TITLE_LARGE, 40.0);
+        assert_eq!(tokens::FONT_TITLE_COMPACT, 22.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_TITLE, 22.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_SUBTITLE, 18.0);
+        assert_eq!(tokens::FONT_TOUCH_WINDOW, 18.0);
+        assert_eq!(tokens::FONT_TOUCH_LABEL, 15.0);
+        assert_eq!(tokens::TOUCH_ACTION_ICON, 24.0);
+        assert_eq!(tokens::TOUCH_ACTION_SURFACE, 44.0);
+        assert!((tokens::FONT_TITLE_LARGE / tokens::FONT_TOUCH_APP_TITLE - 40.0 / 22.0).abs() < 0.01);
+        assert!((tokens::FONT_TOUCH_APP_TITLE / tokens::FONT_TOUCH_APP_SUBTITLE - 22.0 / 18.0).abs() < 0.01);
         assert_eq!(tokens::TOUCH_APP_ICON, 40.0);
+    }
+
+    #[test]
+    fn shared_segments_keep_a_56_point_hit_area_and_switch_on_tap() {
+        let ctx = egui::Context::default();
+        apply(&ctx, false);
+        let id = egui::Id::new(("test", "segments"));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 120.0));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, clicked) = segmented_control(
+                        ui,
+                        id,
+                        &["屏幕", "交互", "通用"],
+                        0,
+                        None,
+                        Palette::LIGHT,
+                    );
+                    assert_eq!(rect.height(), tokens::SEGMENTED_HEIGHT);
+                    assert_eq!(clicked, None);
+                });
+            },
+        );
+        let target = ctx.read_response(id.with(1)).unwrap().rect;
+        assert!(target.width() >= tokens::ICON_CONTROL_TARGET);
+        assert_eq!(target.height(), tokens::SEGMENTED_HEIGHT);
+
+        let mut clicked = None;
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(target.center()),
+                        egui::Event::PointerButton {
+                            pos: target.center(),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, selected) = segmented_control(
+                            ui,
+                            id,
+                            &["屏幕", "交互", "通用"],
+                            0,
+                            None,
+                            Palette::LIGHT,
+                        );
+                        clicked = selected;
+                    });
+                },
+            );
+        }
+        assert_eq!(clicked, Some(1));
     }
 
     #[test]
@@ -309,7 +490,11 @@ mod tests {
     fn luminance(color: egui::Color32) -> f64 {
         let channel = |value: u8| {
             let value = f64::from(value) / 255.0;
-            if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) }
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * channel(color.r()) + 0.7152 * channel(color.g()) + 0.0722 * channel(color.b())
     }
@@ -317,7 +502,12 @@ mod tests {
     #[test]
     fn both_themes_keep_body_and_secondary_text_readable_on_their_surfaces() {
         for palette in [Palette::LIGHT, Palette::DARK] {
-            for foreground in [palette.text, palette.text_weak, palette.accent, palette.warn] {
+            for foreground in [
+                palette.text,
+                palette.text_weak,
+                palette.accent,
+                palette.warn,
+            ] {
                 for background in [
                     palette.bg,
                     palette.card,
@@ -335,7 +525,11 @@ mod tests {
             let text = luminance(palette.text);
             let segment = luminance(palette.segment);
             let ratio = (text.max(segment) + 0.05) / (text.min(segment) + 0.05);
-            assert!(ratio >= 4.5, "selected segment text on {:?}: {ratio:.2}", palette.segment);
+            assert!(
+                ratio >= 4.5,
+                "selected segment text on {:?}: {ratio:.2}",
+                palette.segment
+            );
 
             let tint = luminance(palette.tint);
             for background in [
@@ -394,7 +588,11 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let mut checked = false;
                 for response in [ui.button("设置"), ui.checkbox(&mut checked, "自动开屏")] {
-                    assert!(response.rect.height() >= tokens::TOUCH_TARGET, "{:?}", response.rect);
+                    assert!(
+                        response.rect.height() >= tokens::TOUCH_TARGET,
+                        "{:?}",
+                        response.rect
+                    );
                 }
                 assert_eq!(ui.visuals().weak_text_color(), Palette::LIGHT.text_weak);
             });

@@ -180,7 +180,7 @@ fn primary_row_action(
             label_rect.left_center(),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(crate::theme::tokens::FONT_LABEL),
+            egui::FontId::proportional(crate::theme::tokens::FONT_DESKTOP),
             palette.text,
         );
     ui.painter().text(

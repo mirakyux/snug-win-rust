@@ -38,15 +38,28 @@ fn screen_spec_text(screen: &ScreenConfig) -> String {
 fn screen_behavior_controls(ui: &mut egui::Ui, screen: &mut ScreenConfig) -> bool {
     use snug_core::ScreenBehavior::{Computer, TouchScreen};
     let previous = screen.behavior;
+    let palette = crate::theme::palette(ui.visuals().dark_mode);
     ui.label("屏幕模式");
-    ui.horizontal_wrapped(|ui| {
-        for (value, label) in [(None, "按设备"), (Some(TouchScreen), "触摸"), (Some(Computer), "桌面")] {
-            if ui.add(egui::Button::new(label).selected(screen.behavior == value)
-                .min_size(egui::vec2(60.0, crate::theme::tokens::TOUCH_TARGET))).clicked() {
-                screen.behavior = value;
-            }
-        }
-    });
+    let selected = match screen.behavior {
+        None => 0,
+        Some(TouchScreen) => 1,
+        Some(Computer) => 2,
+    };
+    let (_, clicked) = crate::theme::segmented_control(
+        ui,
+        egui::Id::new(("settings", "screen-behavior")),
+        &["按设备", "触摸", "桌面"],
+        selected,
+        None,
+        palette,
+    );
+    if let Some(index) = clicked {
+        screen.behavior = match index {
+            0 => None,
+            1 => Some(TouchScreen),
+            _ => Some(Computer),
+        };
+    }
     let mode = match screen.effective_behavior() { Computer => "桌面", TouchScreen => "触摸" };
     ui.weak(format!("已选{mode}模式。切换前会先归还窗口。"));
     ui.collapsing("两种模式有什么不同？", |ui| {
@@ -76,26 +89,24 @@ pub(crate) fn phone_screen_mode_label(mode: PhoneScreenMode) -> &'static str {
 
 fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
     ui.strong("手机屏显示");
+    let palette = crate::theme::palette(ui.visuals().dark_mode);
     let mode = cfg.phone_screen_mode();
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(
-            crate::theme::tokens::SPACE_S,
-            crate::theme::tokens::SPACE_S,
-        );
-        for option in PHONE_SCREEN_MODES {
-            if ui
-                .add(
-                    egui::Button::new(phone_screen_mode_label(option))
-                        .selected(mode == option)
-                        .min_size(egui::vec2(72.0, crate::theme::tokens::TOUCH_TARGET)),
-                )
-                .clicked()
-                && mode != option
-            {
-                cfg.set_phone_screen_mode(option);
-            }
-        }
-    });
+    let selected = PHONE_SCREEN_MODES
+        .iter()
+        .position(|&option| option == mode)
+        .expect("every phone-screen mode has a visible option");
+    let labels = PHONE_SCREEN_MODES.map(phone_screen_mode_label);
+    let (_, clicked) = crate::theme::segmented_control(
+        ui,
+        egui::Id::new(("settings", "phone-screen-mode")),
+        &labels,
+        selected,
+        None,
+        palette,
+    );
+    if let Some(index) = clicked {
+        cfg.set_phone_screen_mode(PHONE_SCREEN_MODES[index]);
+    }
 }
 
 /// 保留旧五种入口及索引；界面只呈现屏幕、交互、通用三类。
@@ -676,7 +687,7 @@ pub(super) fn screen_list_row(
         egui::pos2(left, center_y - 8.0),
         egui::Align2::LEFT_CENTER,
         &screen.name,
-        egui::FontId::proportional(tokens::FONT_LABEL),
+        egui::FontId::proportional(tokens::FONT_TOUCH_LABEL),
         palette.text,
     );
     painter.text(
@@ -1303,26 +1314,28 @@ impl SettingsWindow {
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let width = ((ui.available_width() - ui.spacing().item_spacing.x * 2.0) / 3.0).max(48.0);
-        ui.horizontal(|ui| {
-            for tab in SettingsTab::ALL {
-                let text = if tab == SettingsTab::Home && self.update.has_update_dot() {
-                    egui::RichText::new(tab.nav_title())
-                        .color(crate::theme::palette(ui.visuals().dark_mode).accent)
-                } else {
-                    egui::RichText::new(tab.nav_title())
-                };
-                if ui
-                    .add_sized(
-                        [width, tokens::TOUCH_TARGET],
-                        egui::Button::new(text).selected(self.tab == tab),
-                    )
-                    .clicked()
-                {
-                    self.select_tab(tab);
-                }
-            }
-        });
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        let labels = SettingsTab::ALL.map(SettingsTab::nav_title);
+        let active_tab = match self.tab {
+            SettingsTab::Diagnostics | SettingsTab::About => SettingsTab::Home,
+            tab => tab,
+        };
+        let selected = SettingsTab::ALL
+            .iter()
+            .position(|&tab| tab == active_tab)
+            .expect("the visible settings tab is in the navigation");
+        let accented = self.update.has_update_dot().then_some(2);
+        let (_, clicked) = crate::theme::segmented_control(
+            ui,
+            egui::Id::new(("settings", "navigation")),
+            &labels,
+            selected,
+            accented,
+            palette,
+        );
+        if let Some(index) = clicked {
+            self.select_tab(SettingsTab::ALL[index]);
+        }
     }
 
     fn scroll_page(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
@@ -1358,7 +1371,9 @@ impl SettingsWindow {
             ui.add_space(10.0);
             ui.label(egui::RichText::new(hint).small().color(palette.accent));
         }
-        if let Some(hint) = self.status.autostart.and_then(|enabled| both_off_hint(cfg, enabled)) {
+        if matches!(self.tab, SettingsTab::Home | SettingsTab::Diagnostics | SettingsTab::About)
+            && let Some(hint) = self.status.autostart.and_then(|enabled| both_off_hint(cfg, enabled))
+        {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(hint).small().color(palette.warn));
         }
@@ -1435,25 +1450,24 @@ impl SettingsWindow {
 
     /// 通用：常用设置在前，更新与驱动诊断按需展开。
     fn page_home(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
         Self::card(ui, "外观", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (mode, label) in [
-                    (AppThemeMode::Light, "浅色"),
-                    (AppThemeMode::Dark, "深色"),
-                    (AppThemeMode::Auto, "跟随系统"),
-                ] {
-                    if ui
-                        .add(
-                            egui::Button::new(label)
-                                .selected(cfg.theme == mode)
-                                .min_size(egui::vec2(64.0, tokens::TOUCH_TARGET)),
-                        )
-                        .clicked()
-                    {
-                        cfg.theme = mode;
-                    }
-                }
-            });
+            let modes = [AppThemeMode::Light, AppThemeMode::Dark, AppThemeMode::Auto];
+            let selected = modes
+                .iter()
+                .position(|&mode| mode == cfg.theme)
+                .expect("every theme mode has a visible option");
+            let (_, clicked) = crate::theme::segmented_control(
+                ui,
+                egui::Id::new(("settings", "theme")),
+                &["浅色", "深色", "跟随系统"],
+                selected,
+                None,
+                palette,
+            );
+            if let Some(index) = clicked {
+                cfg.theme = modes[index];
+            }
         });
         ui.add_space(8.0);
         Self::card(ui, "启动与字号", |ui| {
@@ -1605,7 +1619,7 @@ impl SettingsWindow {
                     "添加屏幕",
                     crate::mobile_library::Glyph::Plus,
                     palette,
-                    egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET),
+                    egui::vec2(tokens::ICON_CONTROL_TARGET, tokens::ICON_CONTROL_TARGET),
                     false,
                     false,
                 )
@@ -1617,9 +1631,9 @@ impl SettingsWindow {
                 ui,
                 egui::Id::new(("settings", "mobile", "preview-screen")),
                 "预览界面",
-                crate::mobile_library::Glyph::Window,
+                crate::mobile_library::Glyph::Eye,
                 palette,
-                egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET),
+                egui::vec2(tokens::ICON_CONTROL_TARGET, tokens::ICON_CONTROL_TARGET),
                 false,
                 false,
             )
@@ -1943,24 +1957,27 @@ impl SettingsWindow {
         ui.add_space(12.0);
         let previous_kind = self.new_screen_kind;
         ui.label("设备");
-        ui.horizontal_wrapped(|ui| {
-            for (kind, label) in [
-                (snug_core::DeviceKind::Phone, "手机"),
-                (snug_core::DeviceKind::Tablet, "平板"),
-                (snug_core::DeviceKind::Computer, "电脑"),
-            ] {
-                if ui
-                    .add(
-                        egui::Button::new(label)
-                            .selected(self.new_screen_kind == kind)
-                            .min_size(egui::vec2(64.0, tokens::TOUCH_TARGET)),
-                    )
-                    .clicked()
-                {
-                    self.new_screen_kind = kind;
-                }
-            }
-        });
+        let kinds = [
+            snug_core::DeviceKind::Phone,
+            snug_core::DeviceKind::Tablet,
+            snug_core::DeviceKind::Computer,
+        ];
+        let selected = kinds
+            .iter()
+            .position(|&kind| kind == self.new_screen_kind)
+            .expect("every screen device kind has a visible option");
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        let (_, clicked) = crate::theme::segmented_control(
+            ui,
+            egui::Id::new(("settings", "new-screen-kind")),
+            &["手机", "平板", "电脑"],
+            selected,
+            None,
+            palette,
+        );
+        if let Some(index) = clicked {
+            self.new_screen_kind = kinds[index];
+        }
         if previous_kind != self.new_screen_kind && self.new_screen_model.take().is_some() {
             self.new_screen_resolution = ResolutionDraft::from_resolution(ScreenResolution::default_for(self.new_screen_kind.usual_orientation()));
         }
