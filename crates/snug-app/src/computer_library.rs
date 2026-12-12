@@ -209,28 +209,90 @@ pub(crate) enum ComputerAction {
 fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
     for preview in [false, true] {
         let ctx = egui::Context::default();
-        let mut dock = ComputerLibrary { expanded: true, screen_name: "书桌平板".into(), ..Default::default() };
+        let mut dock = ComputerLibrary {
+            expanded: true,
+            screen_name: "书桌平板".into(),
+            ..Default::default()
+        };
         let mut library = Library::default();
-        let mut request = None;
-        let mut frame = |events| ctx.run(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 600.0))),
-            events, ..Default::default()
-        }, |ctx| {
-            request = dock.show(ctx, &mut library, Rect::new(0.0, 0.0, 320.0, 600.0), None, &HashSet::new(), preview);
-        });
-        let output = frame(Vec::new());
-        let center = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == label => Some(text.galley.rect.translate(text.pos.to_vec2()).center()),
-            _ => None,
-        }).unwrap();
+        let mut frame = |events| {
+            let mut request = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    request = dock.show(
+                        ctx,
+                        &mut library,
+                        Rect::new(0.0, 0.0, 320.0, 600.0),
+                        None,
+                        &HashSet::new(),
+                        preview,
+                    );
+                },
+            );
+            (request, output)
+        };
+        let (_, output) = frame(Vec::new());
+        let center = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
         assert!(center("书桌平板 · 桌面模式").x < 320.0);
         let pos = center("切换到触摸模式");
         for pressed in [true, false] {
-            frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-            }]);
+            let (request, _) = frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            if !pressed {
+                assert_eq!(
+                    matches!(
+                        request,
+                        Some(ComputerAction::Library(LibraryAction::SwitchToTouch))
+                    ),
+                    !preview
+                );
+            }
         }
-        assert_eq!(matches!(request, Some(ComputerAction::Library(LibraryAction::SwitchToTouch))), !preview);
+        if preview {
+            let header = center("书桌平板 · 桌面模式");
+            let _ = frame(vec![
+                egui::Event::PointerMoved(header),
+                egui::Event::PointerButton {
+                    pos: header,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let (request, _) = frame(vec![egui::Event::PointerMoved(
+                header + egui::vec2(24.0, 0.0),
+            )]);
+            assert!(matches!(
+                request,
+                Some(ComputerAction::Library(LibraryAction::MovePreview))
+            ));
+        }
     }
 }
 
@@ -1082,7 +1144,24 @@ impl ComputerLibrary {
             }
             let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
             let mut close = escape;
-            ui.strong(format!("{} · 桌面模式", self.screen_name));
+            let screen_heading = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} · 桌面模式", self.screen_name)).strong(),
+                )
+                .sense(if preview {
+                    egui::Sense::click_and_drag()
+                } else {
+                    egui::Sense::hover()
+                }),
+            );
+            if preview {
+                if screen_heading.drag_started() {
+                    action = Some(ComputerAction::Library(LibraryAction::MovePreview));
+                }
+                screen_heading
+                    .on_hover_text("拖动此处移动预览")
+                    .on_hover_cursor(egui::CursorIcon::Grab);
+            }
             if ui.add_enabled(!busy && !preview, egui::Button::new("切换到触摸模式"))
                 .on_hover_text("先归还此屏上的窗口，再切换到触摸模式。").clicked() {
                 action = Some(ComputerAction::Library(LibraryAction::SwitchToTouch));

@@ -136,6 +136,8 @@ pub struct PhoneHomeApp {
     /// 按机型比例缩放到工作区里，并且只读——C# 预览模式下所有会动手机屏的动作
     /// 都只弹一条"预览模式只读"提示。
     pub preview: Option<PreviewState>,
+    /// 记住用户拖动后的预览位置，关闭并重开预览时沿用。
+    last_preview_position: Option<(f64, f64)>,
     /// 当前生效的是不是深色主题（`Auto` 时由系统决定）。
     pub dark: bool,
     /// 界面里手写颜色用的调色板（随主题切换）。
@@ -154,6 +156,8 @@ pub struct PhoneHomeApp {
 #[derive(Debug, Clone)]
 pub struct PreviewState {
     active_screen: Option<String>,
+    position: Option<(f64, f64)>,
+    dragging: bool,
     capture: Option<PreviewCapture>,
 }
 
@@ -326,6 +330,7 @@ impl PhoneHomeApp {
             finished: false,
             last_offscreen: None,
             preview: None,
+            last_preview_position: None,
             // 真正的应用发生在 `update()` 第一帧（那里才拿得到 `Context`）。
             dark: false,
             palette: crate::theme::Palette::DARK,
@@ -516,6 +521,7 @@ impl PhoneHomeApp {
         phone_layout: Option<(snug_core::Rect, snug_core::Rect)>,
         computer_screen: bool,
     ) -> bool {
+        self.poll_preview_drag(ctx);
         let state = self.state();
         let ready = state.screen_phase == PhoneScreenPhase::Ready;
         // 有窗口铺在手机屏上时，我们只留底部那条指示条（C# 里 `PhoneHomeWindow` 隐、
@@ -532,8 +538,8 @@ impl PhoneHomeApp {
                 && !self.shots.is_open() && self.mobile_sheet.is_none()
                 && state.screen_phase == PhoneScreenPhase::Ready;
         // 手机屏起来了就把预览让掉：我们只有一个窗口，C# 那边预览窗和手机屏窗是两个。
-        if ready && self.preview.is_some() {
-            self.preview = None;
+        if ready && let Some(preview) = self.preview.take() {
+            self.last_preview_position = preview.position;
             self.mobile_sheet = None;
             crate::info!("预览：手机屏已就绪，预览窗口让位");
         }
@@ -684,7 +690,49 @@ impl PhoneHomeApp {
             width,
             height,
         );
+        let position = self.preview.as_ref().and_then(|preview| preview.position);
+        let rect = preview_bounds(rect, area, position);
         Some((rect, touch_zoom(width as f32, height as f32, native as f32)))
+    }
+
+    fn poll_preview_drag(&mut self, ctx: &egui::Context) {
+        if !self.preview.as_ref().is_some_and(|preview| preview.dragging) {
+            return;
+        }
+        let Some(hwnd) = self
+            .phone_window
+            .or_else(|| snug_win::find_own_window(WINDOW_TITLE))
+        else {
+            return;
+        };
+        self.phone_window = Some(hwnd);
+
+        if let (Some(actual), Some(previous)) = (
+            snug_win::window::own_window_rect(hwnd),
+            self.last_phone_rect,
+        ) {
+            let moved = (actual.x - previous.x).abs() > 2.0 || (actual.y - previous.y).abs() > 2.0;
+            if moved {
+                let position = (actual.x, actual.y);
+                if let Some(preview) = &mut self.preview {
+                    preview.position = Some(position);
+                }
+                self.last_preview_position = Some(position);
+                self.last_phone_rect = Some(actual);
+            }
+        }
+
+        if !ctx.input(|input| input.pointer.any_down())
+            && let Some(preview) = &mut self.preview
+        {
+            preview.dragging = false;
+        }
+    }
+
+    fn remember_preview_position(&mut self) {
+        if let Some(preview) = &self.preview {
+            self.last_preview_position = preview.position;
+        }
     }
 
     /// 在下一帧更新触控界面的缩放。桌面设置继续按所在显示器的 DPI 绘制。
@@ -725,6 +773,8 @@ impl PhoneHomeApp {
         self.last_offscreen = None;
         self.preview = Some(PreviewState {
             active_screen: self.active_screen.clone(),
+            position: self.last_preview_position,
+            dragging: false,
             capture: None,
         });
         self.computer_library.expanded = self.selected_computer_screen();
@@ -799,7 +849,9 @@ impl PhoneHomeApp {
 
     /// 关掉桌面预览，界面窗口回到屏幕外待命。
     fn close_preview(&mut self, ctx: &egui::Context) {
-        if self.preview.take().is_some() {
+        if self.preview.is_some() {
+            self.remember_preview_position();
+            self.preview = None;
             self.mobile_sheet = None;
             crate::info!("预览：关闭");
             self.apply_ui_scale(ctx, 1.0, "屏幕界面");
@@ -1677,6 +1729,12 @@ impl PhoneHomeApp {
                 self.mobile_sheet = Some(MobileSheet::Screens);
                 self.last_phone_rect = None;
             }
+            LibraryAction::MovePreview => {
+                if let Some(preview) = &mut self.preview {
+                    preview.dragging = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
             LibraryAction::Dismiss => self.dismiss_displayed_screen(screen, ctx),
             LibraryAction::ClosePreview => self.close_preview(ctx),
         }
@@ -1732,6 +1790,40 @@ fn touch_zoom(width: f32, height: f32, native_dpi: f32) -> f32 {
         .clamp(0.35, 8.0)
 }
 
+fn preview_bounds(
+    centered: snug_core::Rect,
+    work_area: snug_core::Rect,
+    position: Option<(f64, f64)>,
+) -> snug_core::Rect {
+    let (x, y) = position.unwrap_or((centered.x, centered.y));
+    let max_x = (work_area.max_x() - centered.width).max(work_area.x);
+    let max_y = (work_area.max_y() - centered.height).max(work_area.y);
+    snug_core::Rect::new(
+        x.clamp(work_area.x, max_x),
+        y.clamp(work_area.y, max_y),
+        centered.width,
+        centered.height,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn preview_bounds_retains_a_dragged_location_and_keeps_the_window_reachable() {
+    let area = snug_core::Rect::new(-1920.0, 0.0, 1920.0, 1040.0);
+    let centered = snug_core::Rect::new(-1200.0, 170.0, 480.0, 700.0);
+    assert_eq!(preview_bounds(centered, area, None), centered);
+    assert_eq!(
+        preview_bounds(centered, area, Some((-1500.0, 400.0))),
+        snug_core::Rect::new(-1500.0, 340.0, 480.0, 700.0),
+    );
+
+    let resized = snug_core::Rect::new(-1200.0, 170.0, 1000.0, 600.0);
+    assert_eq!(
+        preview_bounds(resized, area, Some((-2000.0, 800.0))),
+        snug_core::Rect::new(-1920.0, 440.0, 1000.0, 600.0),
+    );
+}
+
 fn touch_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add_sized(
         [ui.available_width(), 52.0],
@@ -1742,7 +1834,10 @@ fn touch_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 fn library_action_changes_desktop(action: &LibraryAction) -> bool {
     !matches!(
         action,
-        LibraryAction::Settings | LibraryAction::Screens | LibraryAction::ClosePreview
+        LibraryAction::Settings
+            | LibraryAction::Screens
+            | LibraryAction::MovePreview
+            | LibraryAction::ClosePreview
     )
 }
 
@@ -1992,6 +2087,8 @@ mod mobile_layout_tests {
             let mut active = original.clone();
             let mut preview = Some(PreviewState {
                 active_screen: active.clone(),
+                position: Some((-40.0, 80.0)),
+                dragging: false,
                 capture: None,
             });
             assert_eq!(
@@ -2119,6 +2216,7 @@ mod mobile_layout_tests {
         for action in [
             LibraryAction::Settings,
             LibraryAction::Screens,
+            LibraryAction::MovePreview,
             LibraryAction::ClosePreview,
         ] {
             assert!(!library_action_changes_desktop(&action));

@@ -23,6 +23,7 @@ pub enum LibraryAction {
     Screens,
     Dismiss,
     ClosePreview,
+    MovePreview,
     ForceQuit { pid: i32, app: String },
     DismissNotice,
     ConfirmManualZoomReset,
@@ -1675,7 +1676,11 @@ impl MobileLibraryUi {
                                 let response = ui.interact(
                                     rect,
                                     control_id("screens", ()),
-                                    egui::Sense::click(),
+                                    if preview {
+                                        egui::Sense::click_and_drag()
+                                    } else {
+                                        egui::Sense::click()
+                                    },
                                 );
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
@@ -1718,7 +1723,17 @@ impl MobileLibraryUi {
                                     14.0,
                                     palette.text,
                                 );
-                                if response.on_hover_text("切换屏幕").clicked() {
+                                if preview && response.drag_started() {
+                                    action = Some(LibraryAction::MovePreview);
+                                }
+                                let response = if preview {
+                                    response
+                                        .on_hover_text("点击切换屏幕；拖动此处移动预览")
+                                        .on_hover_cursor(egui::CursorIcon::Grab)
+                                } else {
+                                    response.on_hover_text("切换屏幕")
+                                };
+                                if response.clicked() {
                                     action = Some(LibraryAction::Screens);
                                 }
                                 if preview {
@@ -2241,6 +2256,80 @@ mod tests {
             }],
         )
         .1
+    }
+
+    #[test]
+    fn preview_screen_header_starts_drag_without_opening_the_screen_picker() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi::default();
+        let mut library = fixture();
+        let state = DeskState::default();
+        let size = egui::vec2(375.0, 812.0);
+        let mut frame_preview = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    action = view.show(
+                        ctx,
+                        &mut library,
+                        &state,
+                        crate::theme::palette(ctx.style().visuals.dark_mode),
+                        true,
+                        "Test screen",
+                    );
+                },
+            );
+            (output, action)
+        };
+
+        let _ = frame_preview(Vec::new());
+        let header = ctx
+            .read_response(control_id("screens", ()))
+            .expect("preview screen header is interactive")
+            .rect
+            .center();
+        let _ = frame_preview(vec![
+            egui::Event::PointerMoved(header),
+            egui::Event::PointerButton {
+                pos: header,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, action) = frame_preview(vec![egui::Event::PointerMoved(
+            header + egui::vec2(24.0, 0.0),
+        )]);
+        assert_eq!(action, Some(LibraryAction::MovePreview));
+
+        let _ = frame_preview(vec![egui::Event::PointerButton {
+            pos: header + egui::vec2(24.0, 0.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let _ = frame_preview(vec![
+            egui::Event::PointerMoved(header),
+            egui::Event::PointerButton {
+                pos: header,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, action) = frame_preview(vec![egui::Event::PointerButton {
+            pos: header,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(action, Some(LibraryAction::Screens));
     }
 
     #[test]
