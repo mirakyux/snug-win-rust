@@ -57,6 +57,13 @@ fn main() -> eframe::Result<()> {
     let preview_requested = phone_preview_requested || preview_desktop_settings;
     let start_minimized = startup::has_minimized_flag(arguments.iter().cloned());
     let update_mode = arguments.as_slice() == [snug_win::apps::UPDATE_MODE_ARG];
+    let launch_mode = if preview_requested {
+        ui::LaunchMode::Preview
+    } else if update_mode {
+        ui::LaunchMode::Update
+    } else {
+        ui::LaunchMode::Normal
+    };
     let isolated = std::env::var_os("SNUGWIN_HOME").is_some();
     match privileged::dispatch(&arguments) {
         Ok(true) => return Ok(()),
@@ -133,7 +140,7 @@ fn main() -> eframe::Result<()> {
     }
 
     // Global startup tasks must not be rewritten by an isolated test instance.
-    if elevated && !isolated && !start_minimized && !preview_requested && !update_mode
+    if elevated && !isolated && !start_minimized && launch_mode == ui::LaunchMode::Normal
         && let Err(error) = std::thread::Builder::new()
             .name("snug-startup-refresh".into())
             .spawn(|| {
@@ -158,7 +165,7 @@ fn main() -> eframe::Result<()> {
 
     crate::debug!("数据目录 {}", paths.data_dir().display());
 
-    let mut config = startup::load_config(&paths, !preview_requested && !update_mode);
+    let mut config = startup::load_config(&paths, launch_mode == ui::LaunchMode::Normal);
     if arguments.iter().any(|arg| arg == "--uu-super-screen") {
         config.use_uu_super_screen = true;
         config.windows_primary_screen = None;
@@ -219,8 +226,7 @@ fn main() -> eframe::Result<()> {
             let controller = controller::Controller::start(
                 &config,
                 &paths,
-                (!preview_requested || update_mode) && needs_snug_driver,
-                !preview_requested && !update_mode,
+                launch_mode,
                 move || repaint_ctx.request_repaint(),
                 |line: &str| crate::info!("desk: {line}"),
             )?;
@@ -235,9 +241,9 @@ fn main() -> eframe::Result<()> {
                 controller,
                 ui_heartbeat,
                 display_layout,
-                update_mode,
+                launch_mode,
             );
-            if !preview_requested && !update_mode {
+            if launch_mode == ui::LaunchMode::Normal {
                 if needs_snug_driver {
                     app.prepare_driver_at_startup(&cc.egui_ctx, elevated && !start_minimized && !isolated);
                 }

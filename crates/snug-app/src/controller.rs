@@ -18,6 +18,7 @@ use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
 use snug_core::{AppConfig, Paths, PhoneScreenMode, Rect};
 use snug_win::WinPhoneDisplays;
 use snug_win::crossdesk::CrossDeskActivity;
+use crate::ui::LaunchMode;
 
 /// `snug-win` 的 `WinApps` 已经实现了 core 的 [`AppControl`]
 /// （`apps.rs` 的 `impl<S: AppSystem> AppControl for Apps<S>`），控制器直接用真机实现。
@@ -184,8 +185,7 @@ impl TouchPane {
     }
 }
 
-/// 控制器：持有状态机与后台线程，界面只读它。
-pub struct Controller {
+struct DeskWorker {
     /// 多屏管理器（对应 C# `DeskSet`）：一块屏一个 desk，共用一条串行队列。
     ///
     /// `DeskSet` 的写操作（`set_wishes`/`set_remote`/`shutdown`）要 `&mut self`，
@@ -194,10 +194,16 @@ pub struct Controller {
     /// **锁的纪律**（很重要，别破坏）：
     /// - 后台线程在 `idle()` 里会**执行队列里的慢操作**（建屏最长 8 秒 × 4 个候选），
     ///   这段期间锁是被它占着的；
-    /// - 所以界面线程**绝不能**在锁上等：读走 [`Self::snapshots`]（后台每拍刷新），
-    ///   写走 [`Self::pending`] 队列由后台线程代劳。
+    /// - 所以界面线程**绝不能**在锁上等：读走 [`Controller::snapshots`]（后台每拍刷新），
+    ///   写走 [`Controller::pending`] 队列由后台线程代劳。
     ///   之前直接在界面线程 `lock()` 过一次，结果是建屏期间界面整块卡死。
-    desks: Arc<std::sync::Mutex<snug_core::desk::DeskSet>>,
+    desks: Arc<std::sync::Mutex<DeskSet>>,
+    retain_primary_on_exit: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+/// 控制器：界面读取状态快照。命令行预览只使用配置和显示器查询，不启动后台控制。
+pub struct Controller {
     /// 后台线程每拍刷新的状态快照（屏 id → 状态），界面读它就不必碰 `desks` 的锁。
     snapshots: Arc<std::sync::Mutex<std::collections::HashMap<String, DeskState>>>,
     /// 界面线程排给后台线程的 desk 操作（`pull`/`open`/`set_wishes` …）。
@@ -234,7 +240,6 @@ pub struct Controller {
     keep_screen_on_dismiss: Arc<AtomicBool>,
     asklink_new_screen: Arc<AtomicBool>,
     windows_primary_status: Arc<std::sync::Mutex<Option<String>>>,
-    retain_primary_on_exit: Arc<AtomicBool>,
     /// 上一次真的装到钩子上的区域；`set_region` 会起线程，不能每帧重复装。
     touch_region: Arc<std::sync::Mutex<Vec<(u32, TouchRegion)>>>,
     /// 钩子抛出的事件队列（关闭窗口 / 选区结束 / 选区取消）。
@@ -242,7 +247,7 @@ pub struct Controller {
     /// "选后复制"真正按快捷键的那一层（C# `WindowService.PerformSelectionActionAsync`）。
     selection_actions: Arc<snug_win::WinSelectionActions>,
     running: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<DeskWorker>,
 }
 
 impl Controller {
@@ -252,8 +257,7 @@ impl Controller {
     pub fn start(
         config: &AppConfig,
         paths: &Paths,
-        driver_startup_pending: bool,
-        manage_system_primary: bool,
+        launch_mode: LaunchMode,
         on_change: impl Fn() + Send + Sync + 'static,
         log: impl Fn(&str) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
@@ -262,24 +266,55 @@ impl Controller {
         // orchestrates their lifetimes and preserves the existing worker ordering.
         let touch_events = Arc::new(TouchEventQueue::default());
         let platform = PlatformServices::from_windows(paths, config, touch_events.clone());
-        let displays = platform.displays.clone();
-        let touch = platform.touch.clone();
+        let clock = std::time::Instant::now();
+        let mut controller = Self {
+            snapshots: Arc::default(),
+            pending: Arc::default(),
+            config: Arc::new(std::sync::Mutex::new(config.clone())),
+            screen_policy_changed: Arc::new(AtomicBool::new(true)),
+            dismissals: Arc::default(),
+            driver_startup_pending: Arc::new(AtomicBool::new(!borrow_uu)),
+            active_screen: Arc::default(),
+            displays: platform.displays,
+            windows: platform.windows,
+            touch: platform.touch,
+            session: Arc::default(),
+            observed_uu_device: Arc::default(),
+            uu_panel_target: Arc::default(),
+            other_remote_in_episode: Arc::default(),
+            sunlogin: Arc::default(),
+            rustdesk: Arc::default(),
+            clock,
+            reconnect: Arc::default(),
+            crossdesk_new_screen: Arc::default(),
+            crossdesk_restart: Arc::default(),
+            keep_screen_on_dismiss: Arc::default(),
+            asklink_new_screen: Arc::default(),
+            windows_primary_status: Arc::default(),
+            touch_region: Arc::default(),
+            touch_events,
+            selection_actions: platform.selection_actions,
+            running: Arc::new(AtomicBool::new(launch_mode != LaunchMode::Preview)),
+            worker: None,
+        };
+        // 即使屏幕列表为空，DeskSet 也会发现并处理上次会话的恢复记录。
+        // 在创建它和启动任何远控探测线程之前就结束预览初始化。
+        if launch_mode == LaunchMode::Preview {
+            log("只读预览，跳过桌面恢复和远控探测");
+            return Ok(controller);
+        }
+        let manage_system_primary = launch_mode == LaunchMode::Normal;
 
         // 会话状态机与它用的时钟：`DeskSetEvents::topology_changing` 回调也要用到
         // （C# `_desks.TopologyChanging += () => _session.NoteSelfInducedChange(now)`），
         // 所以两边必须是同一个 `RemoteSession`、同一根时间轴。
-        let clock = std::time::Instant::now();
-        let session = Arc::new(std::sync::Mutex::new(
-            snug_core::session::RemoteSession::new(),
-        ));
-
         let on_change = Arc::new(on_change);
         let ui_changed = on_change.clone();
         let events = DeskSetEvents {
             state_changed: Some(Arc::new(move || ui_changed())),
             gone: None,
             topology_changing: Some(Arc::new({
-                let session = session.clone();
+                let session = controller.session.clone();
                 move || {
                     if let Ok(mut session) = session.lock() {
                         session.note_self_induced_change(clock.elapsed().as_secs_f64());
@@ -296,33 +331,26 @@ impl Controller {
         };
 
         let desks = Arc::new(std::sync::Mutex::new(DeskSet::new(
-            displays.clone(),
-            platform.windows.clone(),
-            platform.apps.clone(),
+            controller.displays.clone(),
+            controller.windows.clone(),
+            platform.apps,
             paths,
             options,
         )));
-        let snapshots: Arc<std::sync::Mutex<std::collections::HashMap<String, DeskState>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let pending: Arc<std::sync::Mutex<Vec<DeskAction>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-        let startup_displays = displays.clone();
-        let mut primary = crate::primary_session::PrimarySession::new(paths, displays.clone());
-        let windows_primary_status = primary.status.clone();
+        let startup_displays = controller.displays.clone();
+        let mut primary = crate::primary_session::PrimarySession::new(paths, startup_displays.clone());
+        controller.windows_primary_status = primary.status.clone();
         let retain_primary_on_exit = Arc::new(AtomicBool::new(false));
         let retain_on_exit = retain_primary_on_exit.clone();
-        let driver_startup_pending = Arc::new(AtomicBool::new(driver_startup_pending));
-        let driver_startup_worker = driver_startup_pending.clone();
-        let running = Arc::new(AtomicBool::new(true));
+        let driver_startup_worker = controller.driver_startup_pending.clone();
+        let running = controller.running.clone();
         let stop = running.clone();
         let desks_worker = desks.clone();
         let latest_uu: LatestUuSample = Arc::new(std::sync::Mutex::new(None));
-        let uu_panel_target = Arc::new(std::sync::Mutex::new(None));
-        let target_worker = uu_panel_target.clone();
-        let observed_uu_device = Arc::new(std::sync::Mutex::new(None));
+        let target_worker = controller.uu_panel_target.clone();
         let uu_sensor_factory = platform.uu_sensor_factory;
         {
-            let observed_device = observed_uu_device.clone();
+            let observed_device = controller.observed_uu_device.clone();
             let capture_paths = paths.clone();
             let latest = latest_uu.clone();
             let stop = running.clone();
@@ -364,49 +392,26 @@ impl Controller {
                     std::io::Error::new(error.kind(), format!("无法启动 UU 探测线程：{error}"))
                 })?;
         }
-        let session_worker = session.clone();
+        let session_worker = controller.session.clone();
         let initial_mode = config.phone_screen_mode();
-        let config = Arc::new(std::sync::Mutex::new(config.clone()));
-        let config_worker = config.clone();
-        let screen_policy_changed = Arc::new(AtomicBool::new(true));
-        let dismissals = Arc::new(std::sync::Mutex::new(PendingDismissals::default()));
-        let dismissals_worker = dismissals.clone();
-        let screen_policy_worker = screen_policy_changed.clone();
-        let other_remote_in_episode = Arc::new(AtomicBool::new(false));
-        let other_remote_worker = other_remote_in_episode.clone();
-        let sunlogin = crate::sunlogin_session::start(
-            config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sunlogin_enabled,
-            clock,
-            running.clone(),
-        );
-        let sunlogin_worker = sunlogin.clone();
-        let rustdesk = crate::rustdesk_session::start(
-            config
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .rustdesk_enabled,
-            clock,
-            running.clone(),
-        );
-        let rustdesk_worker = rustdesk.clone();
-        let reconnect = Arc::new(std::sync::Mutex::new(ReconnectControl::default()));
-        let reconnect_worker = reconnect.clone();
-        let crossdesk_new_screen = Arc::new(AtomicBool::new(false));
-        let crossdesk_new_screen_worker = crossdesk_new_screen.clone();
-        let crossdesk_restart = Arc::new(std::sync::Mutex::new(restart::Restart::default()));
-        let restart_worker = crossdesk_restart.clone();
-        let keep_screen_on_dismiss = Arc::new(AtomicBool::new(false));
-        let keep_on_dismiss_worker = keep_screen_on_dismiss.clone();
-        let asklink_new_screen = Arc::new(AtomicBool::new(false));
-        let asklink_new_worker = asklink_new_screen.clone();
+        let config_worker = controller.config.clone();
+        let dismissals_worker = controller.dismissals.clone();
+        let screen_policy_worker = controller.screen_policy_changed.clone();
+        let other_remote_worker = controller.other_remote_in_episode.clone();
+        controller.sunlogin = crate::sunlogin_session::start(config.sunlogin_enabled, clock, running.clone());
+        let sunlogin_worker = controller.sunlogin.clone();
+        controller.rustdesk = crate::rustdesk_session::start(config.rustdesk_enabled, clock, running.clone());
+        let rustdesk_worker = controller.rustdesk.clone();
+        let reconnect_worker = controller.reconnect.clone();
+        let crossdesk_new_screen_worker = controller.crossdesk_new_screen.clone();
+        let restart_worker = controller.crossdesk_restart.clone();
+        let keep_on_dismiss_worker = controller.keep_screen_on_dismiss.clone();
+        let asklink_new_worker = controller.asklink_new_screen.clone();
         let latest_crossdesk = Arc::new(std::sync::Mutex::new(None));
         let crossdesk_sensor_factory = platform.crossdesk_sensor_factory;
         {
             let latest = latest_crossdesk.clone();
-            let config = config.clone();
+            let config = controller.config.clone();
             let stop = running.clone();
             let sampler = std::thread::Builder::new()
                 .name("snug-crossdesk-sampler".into())
@@ -428,16 +433,12 @@ impl Controller {
                 crate::warn!("无法启动 CrossDesk 探测线程：{error}");
             }
         }
-        let active_screen: Arc<std::sync::Mutex<Option<String>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let active_screen_worker = active_screen.clone();
-        let snapshots_worker = snapshots.clone();
-        let pending_worker = pending.clone();
-        // 钩子已由平台组合根创建；线程启动前只建立其共享状态快照。
-        let touch_region = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let touch_region_worker = touch_region.clone();
-        let touch_worker = touch.clone();
-        let touch_events_worker = touch_events.clone();
+        let active_screen_worker = controller.active_screen.clone();
+        let snapshots_worker = controller.snapshots.clone();
+        let pending_worker = controller.pending.clone();
+        let touch_region_worker = controller.touch_region.clone();
+        let touch_worker = controller.touch.clone();
+        let touch_events_worker = controller.touch_events.clone();
         let worker = match std::thread::Builder::new()
             .name("snug-desk-idle".to_string())
             .spawn(move || {
@@ -943,38 +944,12 @@ impl Controller {
             }
         };
 
-        Ok(Self {
+        controller.worker = Some(DeskWorker {
             desks,
-            snapshots,
-            pending,
-            config,
-            screen_policy_changed,
-            dismissals,
-            driver_startup_pending,
-            active_screen,
-            displays,
-            windows: platform.windows,
-            touch,
-            session,
-            observed_uu_device,
-            uu_panel_target,
-            other_remote_in_episode,
-            sunlogin,
-            rustdesk,
-            clock,
-            reconnect,
-            crossdesk_new_screen,
-            crossdesk_restart,
-            keep_screen_on_dismiss,
-            asklink_new_screen,
-            windows_primary_status,
             retain_primary_on_exit,
-            touch_region,
-            touch_events,
-            selection_actions: platform.selection_actions.clone(),
-            running,
-            worker: Some(worker),
-        })
+            handle: worker,
+        });
+        Ok(controller)
     }
 
     /// 主触控屏的 id（单屏界面默认操作的那块）。
@@ -999,7 +974,7 @@ impl Controller {
         match_uu_device_screen(&self.config.lock().ok()?.effective_screens(), &device.1)
     }
 
-    /// 所有已启用屏幕的 `(id, 界面名 · Windows/UU 显示名)`，按配置顺序。
+    /// 所有已启用屏幕的 `(id, Windows/UU 短名 · 界面名)`，按配置顺序。
     pub fn enabled_screens(&self) -> Vec<(String, String)> {
         let Ok(config) = self.config.lock() else {
             return Vec::new();
@@ -1012,6 +987,15 @@ impl Controller {
                 let label = screen_label(&screen);
                 (screen.id, label)
             })
+            .collect()
+    }
+
+    /// Read all desks from one snapshot so a second failure cannot hide the first.
+    pub fn failed_resolution_screens(&self) -> Vec<String> {
+        let states = self.snapshots.lock().unwrap_or_else(|e| e.into_inner());
+        states.iter()
+            .filter(|(_, state)| state.notice == Some(snug_core::desk::DeskNotice::ReshapeFailed))
+            .map(|(id, _)| id.clone())
             .collect()
     }
 
@@ -1326,6 +1310,9 @@ impl Controller {
 
     /// 把一个 desk 操作排给后台线程（界面线程不在这把锁上等）。
     fn enqueue(&self, action: impl FnOnce(&mut DeskSet) + Send + 'static) {
+        if self.worker.is_none() {
+            return;
+        }
         match self.pending.lock() {
             Ok(mut queue) => queue.push(Box::new(action)),
             Err(poisoned) => poisoned.into_inner().push(Box::new(action)),
@@ -1393,6 +1380,9 @@ impl Controller {
         point: snug_core::Point,
         expected: snug_core::windows::WindowKey,
     ) -> bool {
+        if self.worker.is_none() {
+            return false;
+        }
         self.selection_actions.perform_selection_action_for(
             point,
             snug_core::selection::SelectionBubbleAction::Copy,
@@ -1485,6 +1475,9 @@ impl Controller {
         panes: &[TouchPane],
         copy_bubble: Option<Rect>,
     ) {
+        if self.worker.is_none() {
+            return;
+        }
         let mut passthrough = Vec::new();
         let mut regions = Vec::new();
         for pane in panes.iter().filter(|_| config.gestures) {
@@ -1525,11 +1518,10 @@ impl Controller {
     /// 撤屏并停掉后台线程；返回前会把状态机收干净。
     pub fn shutdown(&mut self) {
         self.running.store(false, Ordering::Relaxed);
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
-        if !self.retain_primary_on_exit.load(Ordering::Acquire)
-            && let Ok(mut desks) = self.desks.lock()
+        let Some(worker) = self.worker.take() else { return };
+        let _ = worker.handle.join();
+        if !worker.retain_primary_on_exit.load(Ordering::Acquire)
+            && let Ok(mut desks) = worker.desks.lock()
         {
             desks.shutdown();
         }
@@ -1546,8 +1538,8 @@ fn panel_recovery_bounds(state: &DeskState, frame: Rect, screen: Rect) -> Option
         .then_some(screen)
 }
 
-fn screen_label(screen: &snug_core::ScreenConfig) -> String {
-    format!("{} · {}", screen.name, screen.effective_display_name())
+pub(crate) fn screen_label(screen: &snug_core::ScreenConfig) -> String {
+    format!("{} · {}", screen.effective_display_name(), screen.name)
 }
 
 fn should_apply_screen_policy(
@@ -1692,6 +1684,59 @@ mod tests {
     use super::{UuReading, fresh_uu_panel_target, panel_recovery_bounds, read_uu_sample};
 
     #[test]
+    fn cli_preview_lists_screens_without_starting_desktop_or_remote_workers() {
+        let dir = std::env::temp_dir().join(format!("snug-preview-{}", snug_core::config::new_guid()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = snug_core::Paths::with_data_dir(&dir);
+        let record = dir.join("borrowed-removed.json");
+        std::fs::write(&record, b"[]").unwrap();
+        let mut config = snug_core::AppConfig::default();
+        config.crossdesk_enabled = true;
+        config.sunlogin_enabled = true;
+        config.rustdesk_enabled = true;
+        let mut controller = super::Controller::start(
+            &config,
+            &paths,
+            super::LaunchMode::Preview,
+            || {},
+            |_| {},
+        ).unwrap();
+        assert!(controller.worker.is_none());
+        assert!(!controller.running.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(controller.enabled_screens().len(), 1);
+        controller.show_list_of(None);
+        assert!(controller.pending.lock().unwrap().is_empty());
+        controller.shutdown();
+        assert_eq!(std::fs::read(&record).unwrap(), b"[]");
+        std::fs::remove_file(record).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn resolution_failures_stay_attached_to_each_desk_until_its_own_recovery() {
+        let paths = snug_core::Paths::with_data_dir(std::env::temp_dir());
+        let mut controller = super::Controller::start(
+            &snug_core::AppConfig::default(), &paths, super::LaunchMode::Preview, || {}, |_| {},
+        ).unwrap();
+        {
+            let mut snapshots = controller.snapshots.lock().unwrap();
+            for id in ["phone", "tablet"] {
+                snapshots.insert(id.into(), snug_core::desk::DeskState {
+                    notice: Some(snug_core::desk::DeskNotice::ReshapeFailed),
+                    ..Default::default()
+                });
+            }
+            snapshots.insert("pc".into(), Default::default());
+        }
+        let mut failed = controller.failed_resolution_screens();
+        failed.sort();
+        assert_eq!(failed, ["phone", "tablet"]);
+        controller.snapshots.lock().unwrap().get_mut("phone").unwrap().notice = None;
+        assert_eq!(controller.failed_resolution_screens(), ["tablet"]);
+        controller.shutdown();
+    }
+
+    #[test]
     fn streamed_panel_requires_a_connected_session_and_fresh_exact_target() {
         use std::time::{Duration, Instant};
 
@@ -1717,18 +1762,23 @@ mod tests {
     }
 
     #[test]
-    fn screen_labels_pair_the_configured_name_with_the_windows_display_name() {
+    fn screen_labels_keep_the_windows_display_name_first_when_truncated() {
         let mut screen = snug_core::ScreenConfig::legacy_phone(
             snug_core::PhoneChoice::standard(),
             true,
         );
-        assert_eq!(super::screen_label(&screen), format!("{} · snug1", screen.name));
 
         screen.display_number = 2;
-        assert_eq!(super::screen_label(&screen), format!("{} · snug2", screen.name));
+        assert_eq!(
+            super::screen_label(&screen),
+            format!("snug2 · {}", screen.name)
+        );
 
         screen.display_name = Some("Desk".into());
-        assert_eq!(super::screen_label(&screen), format!("{} · Desk", screen.name));
+        assert_eq!(
+            super::screen_label(&screen),
+            format!("Desk · {}", screen.name)
+        );
     }
 
     #[test]

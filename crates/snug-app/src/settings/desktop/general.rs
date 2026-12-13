@@ -37,6 +37,7 @@ impl SettingsWindow {
     }
 
     fn desktop_preferences(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        self.editing_controls(ui);
         let theme = match cfg.theme {
             AppThemeMode::Light => "浅色",
             AppThemeMode::Dark => "深色",
@@ -84,7 +85,7 @@ impl SettingsWindow {
         ui.weak(self.autostart_description());
         self.show_autostart_error(ui);
         ui.add_space(6.0);
-        ui.checkbox(&mut cfg.uu_background_wait, "UU 切后台时保留手机屏");
+        ui.checkbox(&mut cfg.uu_background_wait, "UU 切后台时保留屏幕");
         ui.weak("已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。");
         ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
         ui.weak("尚未经过真机远控测试。手机端请使用绝对鼠标。");
@@ -97,7 +98,8 @@ impl SettingsWindow {
         ui.weak("检测本机被控桌面会话，按手机屏设置建屏或收屏。");
     }
 
-    fn desktop_diagnostics(&mut self, ui: &mut egui::Ui) {
+    fn desktop_driver_controls(&mut self, ui: &mut egui::Ui) {
+        self.editing_controls(ui);
         ui.label(elevation_text(self.status.elevated));
         self.show_virtual_display_status(ui);
         ui.horizontal_wrapped(|ui| {
@@ -120,9 +122,13 @@ impl SettingsWindow {
             }
         });
         self.show_display_diagnostics(ui);
+    }
 
+    fn desktop_diagnostics(&mut self, ui: &mut egui::Ui) {
+        ui.scope(|ui| self.desktop_driver_controls(ui));
         if !self.status.elevated {
             ui.collapsing("高级与权限", |ui| {
+                self.editing_controls(ui);
                 if ui.button("以管理员身份重启").clicked() {
                     self.actions.push(SettingsAction::RestartElevated);
                 }
@@ -148,15 +154,18 @@ impl SettingsWindow {
     }
 
     fn desktop_updates(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        self.update_controls(ui);
-        ui.checkbox(&mut cfg.auto_check_updates, "启动时自动检查新版本")
-            .on_hover_text("自动下载前校对 SHA-256 校验和。");
+        ui.scope(|ui| {
+            self.editing_controls(ui);
+            self.update_controls(ui);
+            ui.checkbox(&mut cfg.auto_check_updates, "启动时自动检查新版本")
+                .on_hover_text("自动下载前校对 SHA-256 校验和。");
+        });
 
         ui.separator();
         ui.strong("开源信息");
         ui.label("MIT License。参考 nicocart/snug-win 与 zephyr4123/snug。");
         ui.label("虚拟屏组件源自 MolotovCherry/virtual-display-rs。");
-        if ui.button("打开 GitHub 仓库").clicked() {
+        if ui.add_enabled(!self.read_only, egui::Button::new("打开 GitHub 仓库")).clicked() {
             self.actions.push(SettingsAction::OpenRepository);
         }
         ui.collapsing("随附字体许可与版权", |ui| {
@@ -194,17 +203,11 @@ impl SettingsWindow {
 mod tests {
     use super::*;
 
-    #[test]
-    fn login_startup_is_changed_by_one_control_in_preferences() {
+    fn desktop_frames() -> impl FnMut(&mut SettingsWindow, Vec<egui::Event>) -> egui::FullOutput {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
-        let mut settings = SettingsWindow::new();
         let mut cfg = AppConfig::default();
-        settings.select_tab(SettingsTab::Home);
-        settings.open();
-        settings.status.elevated = true;
-
-        let mut frame = |settings: &mut SettingsWindow, events| {
+        move |settings, events| {
             ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
@@ -218,36 +221,72 @@ mod tests {
                     settings.show_desktop(ctx, &mut cfg);
                 },
             )
-        };
-        let button_pos = |output: &egui::FullOutput, label| {
-            output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == label => {
-                    Some(text.galley.rect.translate(text.pos.to_vec2()).center())
-                }
-                _ => None,
-            })
-        };
+        }
+    }
 
+    fn button_pos(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.galley.rect.translate(text.pos.to_vec2()).center())
+            }
+            _ => None,
+        })
+    }
+
+    fn click(
+        frame: &mut impl FnMut(&mut SettingsWindow, Vec<egui::Event>) -> egui::FullOutput,
+        settings: &mut SettingsWindow,
+        pos: egui::Pos2,
+    ) {
+        for pressed in [true, false] {
+            frame(
+                settings,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn desktop_preview_can_expand_runtime_log_but_cannot_repair_driver() {
+        let mut frame = desktop_frames();
+        let mut settings = SettingsWindow::new();
+        settings.set_read_only(true);
+        settings.select_tab(SettingsTab::Home);
+        settings.open();
+        settings.logs = "preview log entry".into();
+        for label in ["驱动与日志", "安装或修复驱动", "采集显示诊断", "运行日志"] {
+            let output = frame(&mut settings, Vec::new());
+            let pos = button_pos(&output, label).unwrap_or_else(|| panic!("missing {label}"));
+            click(&mut frame, &mut settings, pos);
+            assert!(settings.actions.is_empty());
+        }
+        assert!(settings.needs_logs());
+        let output = frame(&mut settings, Vec::new());
+        assert!(button_pos(&output, "preview log entry").is_some());
+    }
+
+    #[test]
+    fn login_startup_is_changed_by_one_control_in_preferences() {
+        let mut frame = desktop_frames();
+        let mut settings = SettingsWindow::new();
+        settings.select_tab(SettingsTab::Home);
+        settings.open();
+        settings.status.elevated = true;
         for enabled in [false, true] {
             settings.status.autostart = Some(enabled);
             settings.status.autostart_changing = false;
             let output = frame(&mut settings, Vec::new());
             assert!(settings.take_actions().is_empty());
             let pos = button_pos(&output, "登录后以管理员身份启动").expect("login startup control is visible");
-            for pressed in [true, false] {
-                frame(
-                    &mut settings,
-                    vec![
-                        egui::Event::PointerMoved(pos),
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                );
-            }
+            click(&mut frame, &mut settings, pos);
             assert_eq!(
                 settings.take_actions(),
                 vec![SettingsAction::SetAutoStart(!enabled)],

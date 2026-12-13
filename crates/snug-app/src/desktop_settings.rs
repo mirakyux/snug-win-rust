@@ -11,6 +11,7 @@ use crate::settings::{SettingsAction, SettingsOutcome, SettingsTab, SettingsWind
 const TITLE: &str = "Snug 桌面设置";
 const STATUS_REPAINT: Duration = Duration::from_millis(150);
 
+#[derive(Clone)]
 pub(crate) struct DesktopSettings {
     state: Arc<Mutex<DesktopState>>,
     displays: Arc<WinPhoneDisplays>,
@@ -30,10 +31,12 @@ struct DesktopState {
 }
 
 impl DesktopSettings {
-    pub(crate) fn new(config: &AppConfig, displays: Arc<WinPhoneDisplays>) -> Self {
+    pub(crate) fn new(config: &AppConfig, displays: Arc<WinPhoneDisplays>, read_only: bool) -> Self {
+        let mut settings = SettingsWindow::new();
+        settings.set_read_only(read_only);
         Self {
             state: Arc::new(Mutex::new(DesktopState {
-                settings: SettingsWindow::new(),
+                settings,
                 config: config.clone(),
                 dirty: false,
                 actions: Vec::new(),
@@ -102,6 +105,24 @@ impl DesktopSettings {
             settings.sync_committed_screens(local, config);
             local.clone_from(config);
             *repaint = true;
+        }
+    }
+
+    /// Deferred windows share pending edits until the root saves them. Navigation and
+    /// unapplied drafts stay in the SettingsWindow belonging to each display.
+    pub(crate) fn show_secondary_settings(&self, ctx: &egui::Context, pane: &mut SettingsWindow) {
+        let mut state = self.state.lock().expect("desktop settings");
+        let before = state.config.clone();
+        let outcome = pane.show(ctx, &mut state.config);
+        if outcome == SettingsOutcome::Changed {
+            let DesktopState { settings, config, .. } = &mut *state;
+            settings.sync_committed_screens(&before, config);
+            state.dirty = true;
+            state.repaint = true;
+        }
+        state.actions.extend(pane.take_actions());
+        if outcome != SettingsOutcome::Idle || !state.actions.is_empty() {
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
 
@@ -301,7 +322,7 @@ fn desktop_settings_moves_from_virtual_coordinates_into_the_physical_work_area()
 fn desktop_settings_draws_as_a_deferred_viewport() {
     let ctx = egui::Context::default();
     ctx.set_embed_viewports(false);
-    let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()));
+    let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()), true);
     desktop.open(SettingsTab::Screens);
     let render_root = || {
         ctx.run(egui::RawInput::default(), |ctx| {
@@ -325,7 +346,7 @@ fn desktop_settings_draws_as_a_deferred_viewport() {
 #[test]
 fn desktop_settings_retains_uncommitted_changes_until_root_consumes_them() {
     let config = AppConfig::default();
-    let desktop = DesktopSettings::new(&config, Arc::new(WinPhoneDisplays::new()));
+    let desktop = DesktopSettings::new(&config, Arc::new(WinPhoneDisplays::new()), false);
     desktop.open(SettingsTab::Screens);
     {
         let mut state = desktop.state.lock().unwrap();
@@ -348,4 +369,44 @@ fn desktop_settings_retains_uncommitted_changes_until_root_consumes_them() {
     desktop.sync_config(&config);
     assert_eq!(desktop.state.lock().unwrap().config, config);
     assert_eq!(desktop.take_changes(), (None, Vec::new()));
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_and_secondary_edits_survive_the_same_root_frame() {
+    let config = AppConfig::default().sanitize();
+    let desktop = DesktopSettings::new(&config, Arc::new(WinPhoneDisplays::new()), false);
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx, false);
+    let mut pane = SettingsWindow::new();
+    pane.open();
+    pane.select_tab(SettingsTab::Gestures);
+    let draw = |pane: &mut SettingsWindow, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0))),
+            events, ..Default::default()
+        };
+        ctx.run(input, |ctx| desktop.show_secondary_settings(ctx, pane))
+    };
+    draw(&mut pane, vec![]);
+    let output = draw(&mut pane, vec![]);
+    let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "显示截图按钮" =>
+            Some(text.galley.rect.translate(text.pos.to_vec2()).center()),
+        _ => None,
+    }).unwrap();
+    {
+        let mut state = desktop.state.lock().unwrap();
+        state.config.set_phone_screen_mode(snug_core::PhoneScreenMode::Always);
+        state.dirty = true;
+    }
+    for pressed in [true, false] {
+        draw(&mut pane, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        }]);
+    }
+    let (pending, _) = desktop.take_changes();
+    let pending = pending.unwrap();
+    assert_ne!(pending.screenshot, config.screenshot);
+    assert_eq!(pending.phone_screen_mode(), snug_core::PhoneScreenMode::Always);
 }

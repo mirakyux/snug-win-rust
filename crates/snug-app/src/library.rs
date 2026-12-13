@@ -91,6 +91,13 @@ impl Library {
         self.pins.iter().any(|pin| pin.eq_ignore_ascii_case(app_id))
     }
 
+    fn pin_order(&self, app_id: &str) -> usize {
+        self.pins
+            .iter()
+            .position(|id| id.eq_ignore_ascii_case(app_id))
+            .unwrap_or(usize::MAX)
+    }
+
     /// Available apps in the saved pin order; unavailable pin IDs remain saved until the app returns.
     pub(crate) fn pinned_apps(&self) -> Vec<AppInfo> {
         let mut available = HashMap::new();
@@ -133,10 +140,7 @@ impl Library {
         let mut running = self.running.clone();
         running.sort_by_key(|app| {
             (
-                self.pins
-                    .iter()
-                    .position(|id| id.eq_ignore_ascii_case(&app.app.app_id))
-                    .unwrap_or(usize::MAX),
+                self.pin_order(&app.app.app_id),
                 self.recent
                     .iter()
                     .position(|id| id.eq_ignore_ascii_case(&app.app.app_id))
@@ -144,16 +148,6 @@ impl Library {
             )
         });
         running
-    }
-
-    fn installed_order(&self, mut apps: Vec<AppInfo>) -> Vec<AppInfo> {
-        apps.sort_by_key(|app| {
-            self.pins
-                .iter()
-                .position(|id| id.eq_ignore_ascii_case(&app.app_id))
-                .unwrap_or(usize::MAX)
-        });
-        apps
     }
 
     fn sample_activation(&mut self) {
@@ -182,6 +176,12 @@ impl Library {
 
     pub(crate) fn location(&self, window: WindowKey) -> Option<&(Rect, String)> {
         self.locations.get(&window)
+    }
+
+    /// 借窗记录消失时，原位置已不可靠，不能再把该行当作本屏的「切换」操作。
+    pub(crate) fn invalidate_location(&mut self, key: WindowKey) {
+        self.locations.remove(&key);
+        self.last_scan = None;
     }
 
     /// 只给测试：塞一份现成的 App 列表进去（真机构造要走 COM，测试里不要碰）。
@@ -250,6 +250,8 @@ impl Library {
         self.sample_activation();
         let Some(scan) = &self.scan else { return };
         match scan.rx.try_recv() {
+            // 移动前已启动的扫描可能带回旧位置。等它结束，再由下一次 needs_scan 重扫。
+            Ok(_) if self.last_scan.is_none() => self.scan = None,
             Ok(ScanResult { installed, running, locations }) => {
                 crate::info!(
                     "资源库：{} 个已安装 App、{} 个运行中",
@@ -305,14 +307,6 @@ impl Library {
         snug_core::apps::action_for(app, &self.running)
     }
 
-    /// 按查询过滤已安装 App（走与原版一致的中英、拼音搜索）。
-    pub fn filter_installed(&self, query: &str) -> Vec<AppInfo> {
-        if query.trim().is_empty() {
-            return self.installed_order(snug_core::apps::sorted(&self.installed));
-        }
-        self.installed_order(snug_core::apps::search(query, &self.installed, &self.running).apps)
-    }
-
     /// 某个 App 是否匹配搜索词（与「全部」页同一套拼音搜索）。
     ///
     /// 桌面资源库在保留窗口位置分组时使用此函数过滤 App 名；触摸资源库的
@@ -328,32 +322,14 @@ impl Library {
         !hits.apps.is_empty()
     }
 
-    /// 首字母分组（C# `AppList.GroupedByLetter`）：搜索时只有一组、不显示字母头。
-    ///
-    /// 124 个 App 平铺没法用，C# 的列表也是按字母分段的。
-    pub fn grouped(&self, query: &str) -> Vec<(String, Vec<AppInfo>)> {
-        if !query.trim().is_empty() {
-            let apps = self.filter_installed(query);
-            return if apps.is_empty() {
-                Vec::new()
-            } else {
-                vec![(String::new(), apps)]
-            };
-        }
-        let sorted = self.filter_installed("");
-        let (pinned, others): (Vec<_>, Vec<_>) = sorted
+    /// “全部”和搜索都包含便携应用。按 AppId 去重时优先保留快捷方式的启动参数。
+    fn available_apps(&self, running: &[RunningApp]) -> Vec<AppInfo> {
+        let mut candidates = self.installed.clone();
+        candidates.extend(running.iter().map(|app| app.app.clone()));
+        snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&candidates))
             .into_iter()
-            .partition(|app| self.is_pinned(&app.app_id));
-        let mut groups = Vec::new();
-        if !pinned.is_empty() {
-            groups.push(("置顶".to_owned(), pinned));
-        }
-        groups.extend(
-            snug_core::apps::grouped_by_letter(&others)
-                .into_iter()
-                .map(|group| (group.letter, group.apps)),
-        );
-        groups
+            .flat_map(|group| group.apps)
+            .collect()
     }
 }
 
@@ -392,11 +368,7 @@ impl LibraryView {
     }
 
     pub(crate) fn refresh(&mut self, library: &Library, fresh: Vec<RunningApp>) {
-        let installed = library
-            .grouped("")
-            .into_iter()
-            .flat_map(|(_, apps)| apps)
-            .collect();
+        let installed = library.available_apps(&fresh);
         if !self.visible || self.pins != library.pins {
             self.running = fresh;
             self.installed = installed;
@@ -463,6 +435,11 @@ impl LibraryView {
                     .filter(|app| known.insert(app.app_id.to_ascii_lowercase())),
             );
         }
+        // A portable app that reappears during a scan rejoins its saved pin slot.
+        self.running
+            .sort_by_key(|app| library.pin_order(&app.app.app_id));
+        self.installed
+            .sort_by_key(|app| library.pin_order(&app.app_id));
         self.pins = library.pins.clone();
         self.visible = true;
     }
@@ -471,6 +448,40 @@ impl LibraryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_window_invalidates_locations_even_during_an_older_scan() {
+        let mut library = Library::new();
+        let window = WindowKey::new(991234, 7);
+        let here = Rect::new(0.0, 0.0, 320.0, 600.0);
+        library.locations.insert(window, (here, "Desk".into()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        library.scan = Some(Scan { rx });
+        library.last_scan = Some(Instant::now());
+        tx.send(ScanResult {
+            installed: vec![],
+            running: vec![],
+            locations: library.locations.clone(),
+        })
+        .unwrap();
+
+        let mut dock = crate::computer_library::ComputerLibrary::default();
+        let ctx = egui::Context::default();
+        let mut state = snug_core::desk::DeskState::default();
+        state.borrowed.insert(window);
+        let _ = ctx.run(Default::default(), |ctx| {
+            dock.show(ctx, &mut library, here, &state, false);
+        });
+        assert!(library.location(window).is_some());
+        state.borrowed.clear();
+        let _ = ctx.run(Default::default(), |ctx| {
+            dock.show(ctx, &mut library, here, &state, false);
+        });
+        assert!(library.location(window).is_none());
+        library.poll();
+        assert!(library.location(window).is_none());
+        assert!(library.needs_scan(false));
+    }
 
     #[test]
     fn interrupted_first_scan_waits_before_an_automatic_retry() {
@@ -533,9 +544,10 @@ mod tests {
             running_ids(&library.ordered_running()),
             ["b.exe", "a.exe", "c.exe", "d.exe"]
         );
+        let mut view = LibraryView::default();
+        view.refresh(&library, library.ordered_running());
         assert_eq!(
-            library
-                .filter_installed("")
+            view.installed
                 .iter()
                 .map(|app| app.app_id.as_str())
                 .collect::<Vec<_>>(),
@@ -575,8 +587,34 @@ mod tests {
             shortcuts.iter().map(|app| app.app_id.as_str()).collect::<Vec<_>>(),
             ["running-second.exe", "installed-second.exe", "running-first.exe", "installed-first.exe"],
         );
-        assert_eq!(shortcuts[3], installed_first, "installed launch metadata takes precedence");
-        assert!(library.is_pinned("missing.exe"), "unavailable pins remain saved until the app returns");
+        assert_eq!(
+            shortcuts[3], installed_first,
+            "installed launch metadata takes precedence"
+        );
+        let mut view = LibraryView::default();
+        view.refresh(&library, library.ordered_running());
+        assert_eq!(
+            view.installed, shortcuts,
+            "全部 includes pinned portable apps exactly once"
+        );
+        library.running.remove(2);
+        view.refresh(&library, library.ordered_running());
+        assert_eq!(view.installed, shortcuts[1..]);
+        library.running.push(running(shortcuts[0].clone(), 4));
+        view.refresh(&library, library.ordered_running());
+        assert_eq!(
+            view.installed, shortcuts,
+            "returning apps recover their saved pin order"
+        );
+        assert_eq!(
+            running_ids(&view.running),
+            ["running-second.exe", "running-first.exe", "INSTALLED-FIRST.EXE"],
+            "the running list recovers the same pin order"
+        );
+        assert!(
+            library.is_pinned("missing.exe"),
+            "unavailable pins remain saved until the app returns"
+        );
         library.installed.reverse();
         library.running.reverse();
         assert_eq!(library.pinned_apps(), shortcuts, "scan ordering cannot reorder shortcuts");

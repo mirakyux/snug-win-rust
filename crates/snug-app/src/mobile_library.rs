@@ -303,6 +303,15 @@ fn icon_button(
     )
 }
 
+/// Keep the content of the preview legible, with dimmed action controls.
+fn preview_content(ui: &mut egui::Ui) {
+    if ui.is_enabled() {
+        let opacity = ui.opacity();
+        ui.disable();
+        ui.set_opacity(opacity * 0.85);
+    }
+}
+
 fn paint_magnifier(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32) {
     ui.painter().circle_stroke(center, 4.5, (1.5, color));
     ui.painter().line_segment(
@@ -337,40 +346,73 @@ pub struct MobileLibraryUi {
     view: LibraryView,
 }
 
-fn running_apps(library: &Library, state: &DeskState) -> Vec<RunningApp> {
+fn refresh_apps(view: &mut LibraryView, library: &Library, state: &DeskState) {
     let mut apps = library.ordered_running();
-    if let Some(placed) = &state.placed {
-        let mut current = apps
-            .iter()
-            .position(|app| app.pid == placed.window.key.pid)
-            .map(|index| apps.remove(index))
-            .unwrap_or_else(|| RunningApp {
-                pid: placed.window.key.pid,
-                app: AppInfo {
-                    app_id: placed
-                        .window
-                        .app_id
-                        .clone()
-                        .unwrap_or_else(|| format!("pid-{}", placed.window.key.pid)),
-                    name: placed.window.app_name.clone(),
-                    executable_path: None,
-                    launch_target: None,
-                    arguments: None,
-                    working_directory: None,
-                },
-                windows: Vec::new(),
-            });
-        let latest = current
-            .windows
-            .iter()
-            .find(|window| window.key == placed.window.key)
-            .cloned()
-            .unwrap_or_else(|| placed.window.clone());
-        current.windows.retain(|window| window.key != latest.key);
-        current.windows.insert(0, latest);
-        apps.insert(0, current);
+    let Some(placed) = &state.placed else {
+        view.refresh(library, apps);
+        return;
+    };
+    let window = &placed.window;
+    // The scanner groups by AppId. The placed window can have a different
+    // PID from the group and can briefly disappear from the scan.
+    let index = apps
+        .iter()
+        .position(|app| app.windows.iter().any(|w| w.key == window.key))
+        .or_else(|| {
+            apps.iter().position(|app| {
+                window.app_id.as_ref().map_or_else(
+                    || app.pid == window.key.pid,
+                    |id| app.app.app_id.eq_ignore_ascii_case(id),
+                )
+            })
+        });
+    if let Some(index) = index {
+        if !apps[index].windows.iter().any(|w| w.key == window.key) {
+            apps[index].windows.push(window.clone());
+        }
+    } else {
+        apps.push(RunningApp {
+            pid: window.key.pid,
+            app: AppInfo {
+                app_id: window
+                    .app_id
+                    .clone()
+                    .unwrap_or_else(|| format!("pid-{}", window.key.pid)),
+                name: window.app_name.clone(),
+                executable_path: None,
+                launch_target: None,
+                arguments: None,
+                working_directory: None,
+            },
+            windows: vec![window.clone()],
+        });
     }
-    apps
+    view.refresh(library, apps);
+    // Apply this screen's current window after merging the stable order.
+    for (index, app) in view.running.iter_mut().enumerate() {
+        if let Some(pos) = app.windows.iter().position(|w| w.key == window.key) {
+            app.windows[..=pos].rotate_right(1);
+            view.running[..=index].rotate_right(1);
+            break;
+        }
+    }
+}
+
+fn running_group(
+    library: &Library,
+    app: &RunningApp,
+    current: Option<WindowKey>,
+    has_pins: bool,
+) -> Option<&'static str> {
+    if app.windows.iter().any(|w| Some(w.key) == current) {
+        Some("当前 App")
+    } else if library.is_pinned(&app.app.app_id) {
+        Some("置顶")
+    } else if has_pins || current.is_some() {
+        Some("其他 App")
+    } else {
+        None
+    }
 }
 
 fn title(window: &WindowInfo) -> &str {
@@ -378,16 +420,6 @@ fn title(window: &WindowInfo) -> &str {
         &window.app_name
     } else {
         &window.title
-    }
-}
-
-fn app_action(library: &Library, state: &DeskState, app: &AppInfo) -> LibraryAction {
-    let action = library.action_for(app);
-    if matches!(&action, AppAction::Pull(window) if state.placed.as_ref().is_some_and(|placed| placed.window.key == window.key))
-    {
-        LibraryAction::ReturnPlaced
-    } else {
-        LibraryAction::App(action)
     }
 }
 
@@ -403,6 +435,18 @@ fn app_actions_width(confirming: bool, quitting: bool) -> f32 {
 
 fn app_card_stacks_actions(content_width: f32, actions_width: f32) -> bool {
     content_width < actions_width + APP_HEADER_MIN_WIDTH + APP_ACTION_GAP
+}
+
+fn app_action_widths(available: f32) -> [f32; 3] {
+    // Compress padding before wrapping. Keep the pin icon and all three labels at full size.
+    let excess = (app_actions_width(false, false) - available.floor()).max(0.0);
+    let quit_trim = (excess / 3.0).min(QUIT_ACTION_WIDTH - TARGET);
+    let trim = ((excess - quit_trim) / 2.0).min(2.0 * (APP_ACTION_PADDING - 3.0));
+    [
+        PIN_ACTION_WIDTH - trim,
+        NEW_WINDOW_ACTION_WIDTH - trim,
+        QUIT_ACTION_WIDTH - quit_trim,
+    ]
 }
 
 fn action_pill(
@@ -509,9 +553,10 @@ fn text(ui: &egui::Ui, value: &str, rect: egui::Rect, size: f32, color: egui::Co
     );
     job.wrap.max_rows = 1;
     let galley = ui.painter().layout_job(job);
+    let pos = rect.left_center() - egui::vec2(0.0, galley.size().y / 2.0);
     ui.painter()
         .with_clip_rect(rect.intersect(ui.clip_rect()))
-        .galley(rect.min, galley, color);
+        .galley(pos, galley, color);
 }
 
 fn app_button(
@@ -572,12 +617,14 @@ fn app_button(
         );
     }
     let left = (rect.left() + side + 13.0).min(rect.right());
+    let split = rect.center().y
+        + (theme::tokens::FONT_TOUCH_APP_TITLE - theme::tokens::FONT_TOUCH_APP_SUBTITLE) / 2.0;
     text(
         ui,
         &app.name,
         egui::Rect::from_min_max(
-            egui::pos2(left, rect.top() + 4.0),
-            egui::pos2(rect.right(), rect.top() + 26.0),
+            egui::pos2(left, rect.top()),
+            egui::pos2(rect.right(), split),
         ),
         theme::tokens::FONT_TOUCH_APP_TITLE,
         palette.text,
@@ -586,7 +633,7 @@ fn app_button(
         ui,
         subtitle,
         egui::Rect::from_min_max(
-            egui::pos2(left, rect.top() + 27.0),
+            egui::pos2(left, split),
             egui::pos2(rect.right(), rect.bottom()),
         ),
         theme::tokens::FONT_TOUCH_APP_SUBTITLE,
@@ -596,6 +643,22 @@ fn app_button(
 }
 
 impl MobileLibraryUi {
+    // Use the displayed window order. The current window comes first even
+    // when another process in the same app leads the background scan.
+    fn app_action(&self, state: &DeskState, app: &AppInfo) -> LibraryAction {
+        match snug_core::apps::action_for(app, &self.view.running) {
+            AppAction::Pull(window)
+                if state
+                    .placed
+                    .as_ref()
+                    .is_some_and(|placed| placed.window.key == window.key) =>
+            {
+                LibraryAction::ReturnPlaced
+            }
+            action => LibraryAction::App(action),
+        }
+    }
+
     pub fn hide(&mut self) {
         self.searching = false;
         self.query.clear();
@@ -730,6 +793,9 @@ impl MobileLibraryUi {
             palette,
         } = context;
         ui.spacing_mut().item_spacing.x = APP_ACTION_GAP;
+        if !ui.is_enabled() {
+            ui.multiply_opacity(0.65);
+        }
         if state.quitting.contains(&app.pid) {
             ui.spinner();
             ui.label(egui::RichText::new("正在退出").size(theme::tokens::FONT_CAPTION));
@@ -765,12 +831,13 @@ impl MobileLibraryUi {
         } else {
             let pinned = library.is_pinned(&app.app.app_id);
             let pin_label = if pinned { "已置顶" } else { "置顶" };
+            let [pin_width, new_width, quit_width] = app_action_widths(ui.available_width());
             if action_pill(
                 ui,
                 control_id("pin-app", app.pid),
-                &pin_label,
+                pin_label,
                 Some(Glyph::Pin),
-                PIN_ACTION_WIDTH,
+                pin_width,
                 pinned,
                 false,
                 palette,
@@ -784,7 +851,7 @@ impl MobileLibraryUi {
                 control_id("new-window", app.pid),
                 "新窗口",
                 None,
-                NEW_WINDOW_ACTION_WIDTH,
+                new_width,
                 false,
                 false,
                 palette,
@@ -798,7 +865,7 @@ impl MobileLibraryUi {
                 control_id("quit", app.pid),
                 "退出",
                 None,
-                QUIT_ACTION_WIDTH,
+                quit_width,
                 false,
                 false,
                 palette,
@@ -824,19 +891,24 @@ impl MobileLibraryUi {
             theme::card_frame(palette, theme::tokens::CARD_PADDING).show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                let summary = if self.confirming == Some(Confirm::Quit(app.pid)) {
-                    "退出这个 App？".to_string()
+                let confirming = self.confirming == Some(Confirm::Quit(app.pid));
+                let mixed_processes = app.windows.iter().any(|w| w.key.pid != app.pid);
+                let summary = if confirming {
+                    if mixed_processes {
+                        "退出此进程？"
+                    } else {
+                        "退出这个 App？"
+                    }
+                    .to_owned()
                 } else if app.windows.is_empty() {
                     "没有窗口".to_string()
                 } else {
                     format!("{} 个窗口", app.windows.len())
                 };
                 let content_width = ui.available_width();
-                let actions_width = app_actions_width(
-                    self.confirming == Some(Confirm::Quit(app.pid)),
-                    state.quitting.contains(&app.pid),
-                );
-                let stacked = app_card_stacks_actions(content_width, actions_width);
+                let actions_width =
+                    app_actions_width(confirming, state.quitting.contains(&app.pid));
+                let stacked = confirming || app_card_stacks_actions(content_width, actions_width);
                 let app_width = if stacked {
                     content_width
                 } else {
@@ -865,10 +937,22 @@ impl MobileLibraryUi {
                         )
                         .inner;
                     if app_clicked {
-                        *action = Some(app_action(library, state, &app.app));
+                        *action = Some(self.app_action(state, &app.app));
+                    }
+                    if confirming && mixed_processes {
+                        let target = app.windows.iter().find(|w| w.key.pid == app.pid);
+                        let explanation = match target {
+                            Some(window) => format!(
+                                "仅向「{}」所在进程（PID {}）发送退出请求。",
+                                title(window),
+                                app.pid
+                            ),
+                            None => format!("仅向进程 {} 发送退出请求。", app.pid),
+                        };
+                        ui.add(egui::Label::new(explanation).wrap());
                     }
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_space((content_width - actions_width - APP_ACTION_GAP).max(0.0));
+                        ui.add_space((content_width - actions_width).max(0.0));
                         self.app_actions(
                             ui,
                             app,
@@ -894,7 +978,7 @@ impl MobileLibraryUi {
                             )
                             .clicked()
                             {
-                                *action = Some(app_action(library, state, &app.app));
+                                *action = Some(self.app_action(state, &app.app));
                             }
                         });
                         self.app_actions(
@@ -946,20 +1030,25 @@ impl MobileLibraryUi {
             .is_some_and(|placed| placed.window.key == window.key);
         let confirming = self.confirming == Some(Confirm::Close(window.key));
         let trailing = if confirming { 116.0 } else { TARGET };
-        let badge = if current {
+        let badge = if current || window.minimized {
             74.0
-        } else if window.minimized {
-            64.0
         } else {
             0.0
         };
-        let width = (ui.available_width() - trailing).max(0.0);
+        let available = ui.available_width();
+        let stacked = confirming && available < trailing + 38.0 + badge + APP_HEADER_MIN_WIDTH;
+        let width = if stacked {
+            available
+        } else {
+            (available - trailing).max(0.0)
+        };
+        let badge_below = badge > 0.0 && width < 38.0 + badge + APP_HEADER_MIN_WIDTH;
         ui.push_id(window.key, |ui| {
             ui.add_enabled_ui(
                 !state.closing.contains(&window.key) && !state.quitting.contains(&window.key.pid),
                 |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         let (_, rect) = ui.allocate_space(egui::vec2(width, TARGET));
                         let response = ui.interact(
                             rect,
@@ -1009,22 +1098,23 @@ impl MobileLibraryUi {
                                 palette.text_weak
                             },
                         );
+                        let mut title_rect = rect;
+                        title_rect.min.x += 38.0;
+                        if badge_below {
+                            title_rect.max.y = rect.center().y;
+                        } else {
+                            title_rect.max.x -= badge;
+                        }
                         text(
                             ui,
                             title(window),
-                            egui::Rect::from_min_max(
-                                egui::pos2(rect.left() + 38.0, rect.center().y - 9.0),
-                                egui::pos2(
-                                    (rect.right() - badge).max(rect.left() + 38.0),
-                                    rect.bottom(),
-                                ),
-                            ),
+                            title_rect,
                             theme::tokens::FONT_TOUCH_WINDOW,
                             palette.text,
                         );
                         if badge > 0.0 {
                             let label = if current {
-                                "在手机屏上"
+                                "在此屏幕"
                             } else {
                                 "已最小化"
                             };
@@ -1034,7 +1124,14 @@ impl MobileLibraryUi {
                                 palette.text_weak
                             };
                             let badge_rect = egui::Rect::from_center_size(
-                                egui::pos2(rect.right() - badge / 2.0, rect.center().y),
+                                if badge_below {
+                                    egui::pos2(
+                                        title_rect.left() + badge / 2.0,
+                                        rect.bottom() - 14.0,
+                                    )
+                                } else {
+                                    egui::pos2(rect.right() - badge / 2.0, rect.center().y)
+                                },
                                 egui::vec2(badge - 4.0, 20.0),
                             );
                             ui.painter().rect_filled(
@@ -1062,6 +1159,10 @@ impl MobileLibraryUi {
                             });
                         }
                         if confirming {
+                            if stacked {
+                                ui.end_row();
+                                ui.add_space((available - trailing).max(0.0));
+                            }
                             if ui
                                 .add_sized(
                                     [44.0, TARGET],
@@ -1189,19 +1290,11 @@ impl MobileLibraryUi {
                 "正在读取应用…"
             });
         }
-        let current_pid = state.placed.as_ref().map(|placed| placed.window.key.pid);
+        let current = state.placed.as_ref().map(|placed| placed.window.key);
         let has_pins = apps.iter().any(|app| library.is_pinned(&app.app.app_id));
         let mut previous_group = None;
         for (index, app) in apps.iter().enumerate() {
-            let group = if Some(app.pid) == current_pid {
-                Some("当前 App")
-            } else if has_pins && library.is_pinned(&app.app.app_id) {
-                Some("置顶")
-            } else if has_pins || current_pid.is_some() {
-                Some("其他 App")
-            } else {
-                None
-            };
+            let group = running_group(library, app, current, has_pins);
             if group != previous_group {
                 if let Some(group) = group {
                     ui.add_space(if index == 0 { 0.0 } else { 6.0 });
@@ -1365,7 +1458,7 @@ impl MobileLibraryUi {
                         if response.clicked()
                             && !running.is_some_and(|pid| state.quitting.contains(&pid))
                         {
-                            *action = Some(app_action(library, state, app));
+                            *action = Some(self.app_action(state, app));
                         }
                     }
                 });
@@ -1400,7 +1493,7 @@ impl MobileLibraryUi {
                         if app_button(ui, &app, &subtitle, icon.as_ref(), width, false, palette)
                             .clicked()
                         {
-                            *action = Some(app_action(library, state, &app));
+                            *action = Some(self.app_action(state, &app));
                         }
                     },
                 );
@@ -1419,13 +1512,7 @@ impl MobileLibraryUi {
     ) {
         let query = self.query.trim();
         if query.is_empty() {
-            // Running apps can be absent from the installed-app scan (portable apps,
-            // per-user launchers, and apps whose shortcut was not discovered). Keep
-            // them in the empty-query browse list, while `sorted` de-duplicates an
-            // app that is present in both sources by AppId.
-            let mut candidates = self.view.installed.clone();
-            candidates.extend(apps.iter().map(|app| app.app.clone()));
-            if candidates.is_empty() {
+            if self.view.installed.is_empty() {
                 ui.vertical_centered(|ui| {
                     ui.add_space(theme::tokens::SPACE_XL);
                     if library.scanned_once {
@@ -1439,7 +1526,9 @@ impl MobileLibraryUi {
                 });
                 return;
             }
-            for group in snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&candidates)) {
+            for group in
+                snug_core::apps::grouped_by_letter(&snug_core::apps::sorted(&self.view.installed))
+            {
                 ui.label(egui::RichText::new(group.letter).small().weak());
                 for app in group.apps {
                     self.search_app_result(ui, library, apps, state, palette, app, action);
@@ -1482,10 +1571,11 @@ impl MobileLibraryUi {
         library: &mut Library,
         apps: &[RunningApp],
         state: &DeskState,
-        palette: Palette,
+        preview: bool,
         action: &mut Option<LibraryAction>,
     ) {
-        if let Some(notice) = &state.notice {
+        let palette = theme::palette(ui.visuals().dark_mode);
+        if !preview && let Some(notice) = &state.notice {
             notice_row(ui, notice, action);
         }
         let side = (ui.available_width() * 0.4).min(320.0);
@@ -1497,9 +1587,14 @@ impl MobileLibraryUi {
                 |ui| {
                     ui.set_max_width(side);
                     self.header(ui, palette, true);
+                    let previous_tab = self.tab;
                     self.segments(ui, palette);
+                    let reveal = self.selected.is_none() || self.tab != previous_tab;
+                    if self.selected.is_none() {
+                        self.selected = apps.first().map(|app| app.pid);
+                    }
                     egui::ScrollArea::vertical()
-                        .id_salt("library-sidebar")
+                        .id_salt(("library-sidebar", self.tab == Tab::All))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if self.tab == Tab::Running {
@@ -1509,13 +1604,9 @@ impl MobileLibraryUi {
                                 let has_pins =
                                     apps.iter().any(|app| library.is_pinned(&app.app.app_id));
                                 let mut previous_group = None;
+                                let current = state.placed.as_ref().map(|placed| placed.window.key);
                                 for app in apps {
-                                    let pinned = library.is_pinned(&app.app.app_id);
-                                    let group = if has_pins {
-                                        Some(if pinned { "置顶" } else { "其他 App" })
-                                    } else {
-                                        None
-                                    };
+                                    let group = running_group(library, app, current, has_pins);
                                     if group != previous_group {
                                         if let Some(group) = group {
                                             ui.label(egui::RichText::new(group).small().weak());
@@ -1525,19 +1616,23 @@ impl MobileLibraryUi {
                                     let icon = library.icon(ui.ctx(), &app.app);
                                     let width = ui.available_width();
                                     ui.horizontal(|ui| {
-                                        if app_button(
+                                        let selected = self.selected == Some(app.pid);
+                                        let response = app_button(
                                             ui,
                                             &app.app,
                                             &format!("{} 个窗口", app.windows.len()),
                                             icon.as_ref(),
                                             width,
-                                            self.selected
-                                                .or_else(|| apps.first().map(|app| app.pid))
-                                                == Some(app.pid),
+                                            selected,
                                             palette,
-                                        )
-                                        .clicked()
-                                        {
+                                        );
+                                        if reveal && selected {
+                                            response.scroll_to_me_animation(
+                                                None,
+                                                egui::style::ScrollAnimation::none(),
+                                            );
+                                        }
+                                        if response.clicked() {
                                             self.selected = Some(app.pid);
                                             self.confirming = None;
                                         }
@@ -1561,7 +1656,12 @@ impl MobileLibraryUi {
                                         let icon = library.icon(ui.ctx(), &app);
                                         let width = ui.available_width();
                                         ui.horizontal(|ui| {
-                                            if app_button(
+                                            if preview && running.is_none() {
+                                                ui.disable();
+                                            }
+                                            let selected = running
+                                                .is_some_and(|app| Some(app.pid) == self.selected);
+                                            let response = app_button(
                                                 ui,
                                                 &app,
                                                 if running.is_some() {
@@ -1571,19 +1671,21 @@ impl MobileLibraryUi {
                                                 },
                                                 icon.as_ref(),
                                                 width,
-                                                running.is_some_and(|app| {
-                                                    Some(app.pid) == self.selected
-                                                }),
+                                                selected,
                                                 palette,
-                                            )
-                                            .clicked()
-                                            {
+                                            );
+                                            if reveal && selected {
+                                                response.scroll_to_me_animation(
+                                                    None,
+                                                    egui::style::ScrollAnimation::none(),
+                                                );
+                                            }
+                                            if response.clicked() {
                                                 self.confirming = None;
                                                 if let Some(running) = running {
                                                     self.selected = Some(running.pid);
                                                 } else {
-                                                    *action =
-                                                        Some(app_action(library, state, &app));
+                                                    *action = Some(self.app_action(state, &app));
                                                 }
                                             }
                                         });
@@ -1603,10 +1705,14 @@ impl MobileLibraryUi {
                         if let Some(app) = self
                             .selected
                             .and_then(|pid| apps.iter().find(|app| app.pid == pid))
-                            .or_else(|| apps.first())
                         {
+                            if preview {
+                                preview_content(ui);
+                            }
                             self.app_card(ui, library, app, state, palette, action);
-                            ui.label(egui::RichText::new("点窗口放到这块屏上").small().weak());
+                            if !preview && !app.windows.is_empty() {
+                                ui.label(egui::RichText::new("点窗口放到这块屏上").small().weak());
+                            }
                         } else {
                             ui.label("从左侧选择 App");
                         }
@@ -1633,11 +1739,14 @@ impl MobileLibraryUi {
             self.hide();
         }
         self.previous_placed = placed;
-        self.view.refresh(library, running_apps(library, state));
+        if preview {
+            self.confirming = None;
+        }
+        refresh_apps(&mut self.view, library, state);
         let apps = self.view.running.clone();
         self.validate(&apps, state);
         let mut action = None;
-        let busy = state.work.is_some();
+        let busy = !preview && state.work.is_some();
         let landscape = ctx.screen_rect().width() > ctx.screen_rect().height();
         if !self.searching || busy {
             egui::TopBottomPanel::top("library-navigation")
@@ -1653,12 +1762,12 @@ impl MobileLibraryUi {
                         ui.add_enabled_ui(!busy, |ui| {
                             ui.horizontal(|ui| {
                                 let preview_width = if preview { TARGET } else { 0.0 };
-                                let return_width =
-                                    if state.placed.is_some() { TARGET } else { 0.0 };
+                                let placed = state.placed.as_ref().filter(|_| !preview);
+                                let return_width = if placed.is_some() { TARGET } else { 0.0 };
                                 let width =
                                     (ui.available_width() - TARGET - preview_width - return_width)
                                         .max(0.0);
-                                if let Some(placed) = &state.placed {
+                                if let Some(placed) = placed {
                                     if icon_button(
                                         ui,
                                         control_id("return-placed", ()),
@@ -1686,7 +1795,11 @@ impl MobileLibraryUi {
                                     egui::WidgetInfo::labeled(
                                         egui::WidgetType::Button,
                                         ui.is_enabled(),
-                                        format!("切换屏幕：{screen_label}"),
+                                        if preview {
+                                            format!("只读预览，点击切换屏幕 {screen_label}，拖动移动预览")
+                                        } else {
+                                            format!("切换屏幕：{screen_label}")
+                                        },
                                     )
                                 });
                                 if response.hovered() || response.has_focus() {
@@ -1709,6 +1822,19 @@ impl MobileLibraryUi {
                                     4.0,
                                     palette.tint,
                                 );
+                                let mut name_rect = egui::Rect::from_min_max(
+                                    rect.min + egui::vec2(20.0, 0.0),
+                                    rect.max - egui::vec2(if preview { 28.0 } else { 8.0 }, 0.0),
+                                );
+                                if preview {
+                                    let grip_center = rect.right_center() + egui::vec2(-15.0, 0.0);
+                                    theme::preview_grip(ui.painter(), grip_center, palette);
+                                    name_rect.max.y = rect.center().y + 4.0;
+                                    let mut note = name_rect;
+                                    note.min.y = rect.center().y;
+                                    note.max.y = rect.bottom() - 4.0;
+                                    text(ui, "只读预览", note, theme::tokens::FONT_CAPTION, palette.accent);
+                                }
                                 text(
                                     ui,
                                     if screen_label.is_empty() {
@@ -1716,10 +1842,7 @@ impl MobileLibraryUi {
                                     } else {
                                         screen_label
                                     },
-                                    egui::Rect::from_min_max(
-                                        rect.min + egui::vec2(20.0, 12.0),
-                                        rect.max - egui::vec2(8.0, 8.0),
-                                    ),
+                                    name_rect,
                                     14.0,
                                     palette.text,
                                 );
@@ -1763,7 +1886,7 @@ impl MobileLibraryUi {
                             });
                         });
                     }
-                    if let Some(work) = &state.work {
+                    if busy && let Some(work) = &state.work {
                         let kind = match work.kind {
                             DeskWorkKind::Opening => "正在打开",
                             DeskWorkKind::Placing => "正在铺窗",
@@ -1804,12 +1927,20 @@ impl MobileLibraryUi {
                 ui.set_max_width(ui.available_width());
                 ui.add_enabled_ui(!busy, |ui| {
                     if self.searching {
-                        if let Some(notice) = &state.notice {
+                        if preview {
+                            ui.label(
+                                egui::RichText::new("只读预览")
+                                    .small()
+                                    .color(palette.accent),
+                            );
+                        } else if let Some(notice) = &state.notice {
                             notice_row(ui, notice, &mut action);
                         }
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let width = (ui.available_width() - TARGET - 48.0 - 4.0).max(0.0);
+                            let width =
+                                (ui.available_width() - TARGET - ui.spacing().item_spacing.x)
+                                    .max(0.0);
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(width, TARGET),
                                 egui::Sense::hover(),
@@ -1891,11 +2022,14 @@ impl MobileLibraryUi {
                             if response.changed() {
                                 self.confirming = None;
                             }
-                            if icon_button(
+                            if action_pill(
                                 ui,
                                 control_id("cancel-search", ()),
-                                "取消搜索",
-                                Glyph::Clear,
+                                "取消",
+                                None,
+                                TARGET,
+                                false,
+                                false,
                                 palette,
                             )
                             .clicked()
@@ -1910,6 +2044,9 @@ impl MobileLibraryUi {
                             .id_salt("library-search")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if preview {
+                                    preview_content(ui);
+                                }
                                 self.search_results(
                                     ui,
                                     library,
@@ -1920,14 +2057,14 @@ impl MobileLibraryUi {
                                 );
                             });
                     } else if landscape {
-                        self.landscape(ui, library, &apps, state, palette, &mut action);
+                        self.landscape(ui, library, &apps, state, preview, &mut action);
                     } else {
                         let mut pin_tabs = false;
                         let scroll = egui::ScrollArea::vertical()
                             .id_salt(("library-content", self.tab == Tab::All))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                if let Some(notice) = &state.notice {
+                                if !preview && let Some(notice) = &state.notice {
                                     notice_row(ui, notice, &mut action);
                                 }
                                 self.header(ui, palette, false);
@@ -1948,6 +2085,9 @@ impl MobileLibraryUi {
                                     self.segments(ui, palette)
                                 };
                                 ui.add_space(theme::tokens::SPACE_M);
+                                if preview {
+                                    preview_content(ui);
+                                }
                                 match self.tab {
                                     Tab::Running => self.running_page(
                                         ui,
@@ -2000,7 +2140,11 @@ fn grid_columns(width: f32) -> usize {
     ((width + 8.0) / 80.0).floor().clamp(1.0, 4.0) as usize
 }
 
-fn notice_row(ui: &mut egui::Ui, notice: &DeskNotice, action: &mut Option<LibraryAction>) {
+pub(crate) fn notice_row(
+    ui: &mut egui::Ui,
+    notice: &DeskNotice,
+    action: &mut Option<LibraryAction>,
+) {
     let message = match notice {
         DeskNotice::WindowGone { app } => format!("{app} 的窗口已关闭"),
         DeskNotice::WindowUnresponsive { app } => format!("{app} 暂无响应，请稍后再试"),
@@ -2012,8 +2156,10 @@ fn notice_row(ui: &mut egui::Ui, notice: &DeskNotice, action: &mut Option<Librar
         DeskNotice::OpenFailed { app } => format!("无法打开 {app}"),
         DeskNotice::NoNewWindow { app } => format!("{app} 没有打开新窗口"),
         DeskNotice::NoWindow { app } => format!("未找到 {app} 的窗口"),
-        DeskNotice::QuitStalled { app, .. } => {
-            format!("{app} 尚未退出。请先处理保存对话框，或选择强制退出。")
+        DeskNotice::QuitStalled { app, pid } => {
+            format!(
+                "{app}（PID {pid}）尚未退出。请先处理保存对话框。强制退出会结束该进程及其子进程。"
+            )
         }
         DeskNotice::Reshaped => "屏幕分辨率已应用".into(),
         DeskNotice::ReshapeFailed => "未能应用分辨率，请检查驱动状态".into(),
@@ -2150,6 +2296,18 @@ mod tests {
         size: egui::Vec2,
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Option<LibraryAction>) {
+        frame_with_preview(ctx, view, library, state, size, events, false)
+    }
+
+    fn frame_with_preview(
+        ctx: &egui::Context,
+        view: &mut MobileLibraryUi,
+        library: &mut Library,
+        state: &DeskState,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        preview: bool,
+    ) -> (egui::FullOutput, Option<LibraryAction>) {
         let mut action = None;
         let output = ctx.run(
             egui::RawInput {
@@ -2163,7 +2321,7 @@ mod tests {
                     library,
                     state,
                     crate::theme::palette(ctx.style().visuals.dark_mode),
-                    false,
+                    preview,
                     "Test screen",
                 );
             },
@@ -2266,54 +2424,37 @@ mod tests {
         let mut library = fixture();
         let state = DeskState::default();
         let size = egui::vec2(375.0, 812.0);
-        let mut frame_preview = |events: Vec<egui::Event>| {
-            let mut action = None;
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    action = view.show(
-                        ctx,
-                        &mut library,
-                        &state,
-                        crate::theme::palette(ctx.style().visuals.dark_mode),
-                        true,
-                        "Test screen",
-                    );
-                },
-            );
-            (output, action)
-        };
+        let mut frame_preview =
+            |events| frame_with_preview(&ctx, &mut view, &mut library, &state, size, events, true);
 
         let _ = frame_preview(Vec::new());
-        let header = ctx
+        let header_rect = ctx
             .read_response(control_id("screens", ()))
             .expect("preview screen header is interactive")
-            .rect
-            .center();
+            .rect;
+        let grip = header_rect.right_center() - egui::vec2(15.0, 0.0);
+        let target = grip - egui::vec2(24.0, 0.0);
         let _ = frame_preview(vec![
-            egui::Event::PointerMoved(header),
+            egui::Event::PointerMoved(grip),
             egui::Event::PointerButton {
-                pos: header,
+                pos: grip,
                 button: egui::PointerButton::Primary,
                 pressed: true,
                 modifiers: egui::Modifiers::NONE,
             },
         ]);
-        let (_, action) = frame_preview(vec![egui::Event::PointerMoved(
-            header + egui::vec2(24.0, 0.0),
-        )]);
+        let (_, action) = frame_preview(vec![egui::Event::PointerMoved(target)]);
         assert_eq!(action, Some(LibraryAction::MovePreview));
 
-        let _ = frame_preview(vec![egui::Event::PointerButton {
-            pos: header + egui::vec2(24.0, 0.0),
+        let (_, action) = frame_preview(vec![egui::Event::PointerButton {
+            pos: target,
             button: egui::PointerButton::Primary,
             pressed: false,
             modifiers: egui::Modifiers::NONE,
         }]);
+        assert_eq!(action, None);
+
+        let header = header_rect.center();
         let _ = frame_preview(vec![
             egui::Event::PointerMoved(header),
             egui::Event::PointerButton {
@@ -2330,6 +2471,97 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         assert_eq!(action, Some(LibraryAction::Screens));
+    }
+
+    #[test]
+    fn preview_disables_app_effects_and_confirmation_but_keeps_navigation() {
+        for size in [egui::vec2(280.0, 812.0), egui::vec2(812.0, 440.0)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, false);
+            let mut view = MobileLibraryUi::default();
+            let mut library = fixture();
+            let state = DeskState::default();
+            let key = library.running()[0].windows[0].key;
+            let mut preview = |view: &mut MobileLibraryUi, events| {
+                frame_with_preview(&ctx, view, &mut library, &state, size, events, true)
+            };
+            view.confirming = Some(Confirm::Quit(key.pid));
+            let (output, _) = preview(&mut view, vec![]);
+            assert!(view.confirming.is_none());
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| text_rect(&s.shape, "只读预览").is_some())
+            );
+            assert!(
+                !output
+                    .shapes
+                    .iter()
+                    .any(|s| text_rect(&s.shape, "点窗口放到这块屏上").is_some())
+            );
+            for id in [
+                control_id("pin-app", key.pid),
+                control_id("new-window", key.pid),
+                control_id("quit", key.pid),
+                control_id("window", key),
+                control_id("close-window", key),
+            ] {
+                let response = ctx.read_response(id).unwrap();
+                assert!(!response.enabled());
+                let pos = response.rect.center();
+                for pressed in [true, false] {
+                    let (_, action) = preview(
+                        &mut view,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                    assert_eq!(action, None);
+                    assert_eq!(view.confirming, None);
+                }
+            }
+            for id in [
+                tab_id(1),
+                control_id("settings", ()),
+                control_id("search-entry", ()),
+            ] {
+                assert!(ctx.read_response(id).unwrap().enabled());
+            }
+            view.set_preview_page(true, None, false);
+            preview(&mut view, vec![]);
+            if size.x < size.y {
+                assert!(
+                    !ctx.read_response(control_id("other", "snug-fixture.exe"))
+                        .unwrap()
+                        .enabled()
+                );
+            }
+            view.set_preview_page(false, Some("document".into()), false);
+            let (output, _) = preview(&mut view, vec![]);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| text_rect(&s.shape, "只读预览").is_some())
+            );
+            assert!(
+                !ctx.read_response(control_id("window", key))
+                    .unwrap()
+                    .enabled()
+            );
+            assert!(
+                ctx.read_response(control_id("cancel-search", ()))
+                    .unwrap()
+                    .enabled()
+            );
+        }
     }
 
     #[test]
@@ -2366,14 +2598,9 @@ mod tests {
                 let pin = ctx
                     .read_response(control_id("pin-app", 991234))
                     .expect("pinned control remains keyboard- and pointer-reachable");
-                assert_eq!(pin.rect.size(), egui::vec2(PIN_ACTION_WIDTH, TARGET));
                 let new_window = ctx
                     .read_response(control_id("new-window", 991234))
                     .expect("the original text-pilled new-window action remains reachable");
-                assert_eq!(
-                    new_window.rect.size(),
-                    egui::vec2(NEW_WINDOW_ACTION_WIDTH, TARGET)
-                );
                 assert!(output
                     .shapes
                     .iter()
@@ -2381,7 +2608,20 @@ mod tests {
                 let quit = ctx
                     .read_response(control_id("quit", 991234))
                     .expect("the original text-pilled quit action remains reachable");
-                assert_eq!(quit.rect.size(), egui::vec2(QUIT_ACTION_WIDTH, TARGET));
+                for (rect, width) in [
+                    (pin.rect, PIN_ACTION_WIDTH),
+                    (new_window.rect, NEW_WINDOW_ACTION_WIDTH),
+                    (quit.rect, QUIT_ACTION_WIDTH),
+                ] {
+                    assert_eq!(rect.height(), TARGET);
+                    assert!((TARGET..=width).contains(&rect.width()));
+                    if size.x >= 375.0 {
+                        assert_eq!(rect.width(), width);
+                    }
+                }
+                assert_eq!(pin.rect.top(), quit.rect.top());
+                assert!(pin.rect.right() < new_window.rect.left());
+                assert!(new_window.rect.right() < quit.rect.left());
                 assert!(output
                     .shapes
                     .iter()
@@ -2594,6 +2834,163 @@ mod tests {
     }
 
     #[test]
+    fn placed_sibling_process_is_shown_once_and_quit_identifies_its_actual_target() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut app = fixture().running()[0].clone();
+        app.windows[1].key.pid += 1;
+        let mut window = app.windows[1].clone();
+        window.title = "Old title".into();
+        let state = DeskState::default()
+            .with_placed(Some(snug_core::desk::PlacedWindow { window, zoom: 0 }));
+        let mut library = Library::with_data(vec![], vec![app.clone()]);
+        let mut view = MobileLibraryUi::default();
+        let size = egui::vec2(375.0, 960.0);
+        let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert_eq!(view.view.running.len(), 1);
+        assert_eq!(
+            view.view.running[0].windows,
+            [app.windows[1].clone(), app.windows[0].clone()]
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "当前 App").is_some())
+        );
+        assert_eq!(
+            click(
+                "Second document",
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                size
+            ),
+            Some(LibraryAction::ReturnPlaced)
+        );
+        assert_eq!(
+            click(
+                "Fixture editor",
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                size
+            ),
+            Some(LibraryAction::ReturnPlaced)
+        );
+        click_id(
+            control_id("quit", app.pid),
+            &ctx,
+            &mut view,
+            &mut library,
+            &state,
+            size,
+        );
+        let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("First document") && t.galley.text().contains("991234"))
+        }));
+        let Some(LibraryAction::QuitApp(target)) = click_id(
+            control_id("confirm-quit", app.pid),
+            &ctx,
+            &mut view,
+            &mut library,
+            &state,
+            size,
+        ) else {
+            panic!("missing confirmed quit")
+        };
+        assert_eq!(target.pid, app.pid);
+    }
+
+    #[test]
+    fn new_window_targets_the_placed_handle_after_rescans() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut app = fixture().running()[0].clone();
+        let mut view = MobileLibraryUi::default();
+        let size = egui::vec2(375.0, 960.0);
+        for sibling in [false, true] {
+            if sibling {
+                app.windows[1].key.pid += 1;
+            }
+            let window = app.windows[1].clone();
+            let state = DeskState::default().with_placed(Some(snug_core::desk::PlacedWindow {
+                window: window.clone(),
+                zoom: 0,
+            }));
+            let mut library = Library::with_data(vec![], vec![app.clone()]);
+            frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+            let mut fresh = app.clone();
+            fresh.windows[1].title = "Updated title".into();
+            library = Library::with_data(vec![], vec![fresh]);
+            library.toggle_pin("snug-fixture.exe");
+            let Some(LibraryAction::NewWindow(target)) = click_id(
+                control_id("new-window", app.pid),
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                size,
+            ) else {
+                panic!("missing new window action")
+            };
+            assert_eq!(target.windows[0].key, window.key);
+            assert_eq!(target.windows[0].title, "Updated title");
+        }
+    }
+
+    #[test]
+    fn narrow_current_window_confirmation_keeps_title_visible_above_the_actions() {
+        for size in [
+            egui::vec2(280.0, 820.0),
+            egui::vec2(320.0, 820.0),
+            egui::vec2(536.0, 440.0),
+        ] {
+            let ctx = egui::Context::default();
+            crate::embedded_fonts::install(&ctx).unwrap();
+            crate::theme::apply(&ctx, false);
+            let mut view = MobileLibraryUi::default();
+            let mut library = fixture();
+            let window = library.running()[0].windows[0].clone();
+            let state = DeskState::default().with_placed(Some(snug_core::desk::PlacedWindow {
+                window: window.clone(),
+                zoom: 0,
+            }));
+            click_id(
+                control_id("close-window", window.key),
+                &ctx,
+                &mut view,
+                &mut library,
+                &state,
+                size,
+            );
+            let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+            let [title, badge, confirm] = ["First document", "在此屏幕", "确认关闭"].map(|label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        let rect = text_rect(&shape.shape, label)?;
+                        assert!(
+                            shape.clip_rect.contains_rect(rect),
+                            "{label} clipped at {size:?}"
+                        );
+                        Some(rect)
+                    })
+                    .unwrap_or_else(|| panic!("missing {label} at {size:?}"))
+            });
+            assert!(title.bottom() < confirm.top() && !title.intersects(badge));
+            assert_eq!(
+                click("确认关闭", &ctx, &mut view, &mut library, &state, size),
+                Some(LibraryAction::CloseWindow(window))
+            );
+        }
+    }
+
+    #[test]
     fn closing_a_window_requires_the_second_inline_confirmation() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
@@ -2617,6 +3014,103 @@ mod tests {
             Some(LibraryAction::CloseWindow(
                 library.running()[0].windows[0].clone()
             ))
+        );
+    }
+
+    #[test]
+    fn app_name_and_window_count_fit_their_clip_rects_with_desktop_fonts() {
+        let ctx = egui::Context::default();
+        crate::embedded_fonts::install(&ctx).unwrap();
+        crate::theme::apply(&ctx, false);
+        let (output, _) = frame(
+            &ctx,
+            &mut MobileLibraryUi::default(),
+            &mut fixture(),
+            &DeskState::default(),
+            egui::vec2(375.0, 812.0),
+            vec![],
+        );
+        let [name, count] = ["Fixture editor", "2 个窗口"].map(|label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let rect = text_rect(&shape.shape, label)?;
+                    assert!(
+                        shape.clip_rect.contains_rect(rect),
+                        "{label} {rect:?} exceeds {:?}",
+                        shape.clip_rect
+                    );
+                    Some(rect)
+                })
+                .unwrap()
+        });
+        assert!(name.bottom() <= count.top());
+    }
+
+    #[test]
+    fn tablet_detail_keeps_app_actions_together() {
+        for width in [536.0, 560.0, 720.0] {
+            let ctx = egui::Context::default();
+            crate::embedded_fonts::install(&ctx).unwrap();
+            crate::theme::apply(&ctx, false);
+            let mut view = MobileLibraryUi::default();
+            let mut library = fixture();
+            let state = DeskState::default();
+            for _ in 0..2 {
+                frame(
+                    &ctx,
+                    &mut view,
+                    &mut library,
+                    &state,
+                    egui::vec2(width, 400.0),
+                    vec![],
+                );
+            }
+            let buttons = ["pin-app", "new-window", "quit"]
+                .map(|name| ctx.read_response(control_id(name, 991234)).unwrap().rect);
+            assert!(
+                buttons.iter().all(|rect| rect.top() == buttons[0].top()
+                    && rect.width() >= TARGET
+                    && rect.height() >= TARGET
+                    && rect.right() <= width - theme::tokens::PAGE_MARGIN),
+                "action group at {width}: {buttons:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn landscape_all_highlights_the_app_shown_in_the_detail_pane() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi {
+            tab: Tab::All,
+            ..Default::default()
+        };
+        let mut library = fixture();
+        let (output, _) = frame(
+            &ctx,
+            &mut view,
+            &mut library,
+            &DeskState::default(),
+            egui::vec2(940.0, 525.0),
+            vec![],
+        );
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|s| text_rect(&s.shape, "Fixture editor"))
+            .expect("running app in sidebar");
+        assert!(output.shapes.iter().any(|s| matches!(
+            &s.shape, egui::Shape::Rect(rect)
+                if rect.fill == theme::palette(false).selected_fill
+                    && rect.rect.height() == TARGET && rect.rect.contains(label.center())
+        )));
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| text_rect(&s.shape, "First document").is_some())
         );
     }
 
@@ -3261,7 +3755,13 @@ mod tests {
             let mut library = fixture();
             let state = DeskState::default();
             let size = egui::vec2(width, 800.0);
-            frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+            let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|shape| text_rect(&shape.shape, "取消").is_some())
+            );
             let clear = ctx
                 .read_response(control_id("clear-search", ()))
                 .unwrap()

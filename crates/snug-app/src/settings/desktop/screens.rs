@@ -1,7 +1,7 @@
 use super::super::{
     phone_screen_mode_controls, screen_list_row, screen_resolution_editor, screen_spec_text,
-    AppConfig, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig, ScreenResolution, SettingsAction,
-    SettingsWindow, egui,
+    AppConfig, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig, SettingsAction,
+    SettingsTab, SettingsWindow, egui,
 };
 use crate::theme::tokens;
 use snug_core::DeviceKind;
@@ -22,8 +22,7 @@ impl SettingsWindow {
             )
             .clicked()
             {
-                self.adding_screen = false;
-                self.reset_scroll = true;
+                self.select_tab(SettingsTab::Screens);
                 return;
             }
             ui.add_space(tokens::SPACE_S);
@@ -34,8 +33,7 @@ impl SettingsWindow {
         let screens = cfg.effective_screens();
         if let Some(id) = self.screen_detail.clone() {
             let Some(screen) = screens.into_iter().find(|screen| screen.id == id) else {
-                self.screen_detail = None;
-                self.confirm_delete = false;
+                self.select_tab(SettingsTab::Screens);
                 return;
             };
             if crate::mobile_library::library_icon_control(
@@ -50,9 +48,7 @@ impl SettingsWindow {
             )
             .clicked()
             {
-                self.screen_detail = None;
-                self.confirm_delete = false;
-                self.reset_scroll = true;
+                self.select_tab(SettingsTab::Screens);
                 return;
             }
             ui.add_space(tokens::SPACE_S);
@@ -67,6 +63,7 @@ impl SettingsWindow {
                 .weak(),
             );
             ui.add_space(tokens::SPACE_M);
+            self.editing_controls(ui);
             self.desktop_edit_screen(ui, cfg, screen);
             return;
         }
@@ -77,6 +74,9 @@ impl SettingsWindow {
                     .size(tokens::FONT_SECTION)
                     .strong(),
             );
+            if self.read_only {
+                return;
+            }
             let add = ui.add_enabled_ui(screens.len() < ScreenConfig::LIMIT, |ui| {
                 crate::mobile_library::library_icon_control(
                     ui,
@@ -90,6 +90,7 @@ impl SettingsWindow {
                 )
             });
             if add.inner.clicked() {
+                self.last_hint = None;
                 self.adding_screen = true;
                 self.reset_scroll = true;
             }
@@ -114,15 +115,14 @@ impl SettingsWindow {
         for screen in &screens {
             let screen_id = screen.id.clone();
             let summary = format!(
-                "{} · {} · {}",
-                screen.effective_display_name(),
+                "{} · {}",
                 screen.device.kind.display_name(),
                 screen_spec_text(screen)
             );
             let pending = self
                 .resolution_drafts
                 .get(&screen.id)
-                .is_some_and(|draft| draft.differs_from_screen(screen));
+                .is_some_and(|draft| draft.has_pending_changes(screen));
             ui.push_id(("desktop-screen-row", screen_id), |ui| {
                 crate::theme::card_frame(palette, tokens::CARD_PADDING)
                     .show(ui, |ui| {
@@ -151,6 +151,7 @@ impl SettingsWindow {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    self.editing_controls(ui);
                                     let mut enabled = screen.enabled;
                                     if ui
                                         .add_sized(
@@ -187,12 +188,16 @@ impl SettingsWindow {
                 .size(tokens::FONT_SECTION)
                 .strong(),
         );
-        self.desktop_screen_status_controls(ui, cfg);
-        ui.add_space(tokens::SPACE_S);
-        phone_screen_mode_controls(ui, cfg);
+        ui.scope(|ui| {
+            self.editing_controls(ui);
+            self.desktop_screen_status_controls(ui, cfg);
+            ui.add_space(tokens::SPACE_S);
+            phone_screen_mode_controls(ui, cfg);
+        });
 
         ui.add_space(tokens::SPACE_S);
         ui.collapsing("Windows 专属显示行为", |ui| {
+            self.editing_controls(ui);
             ui.label(egui::RichText::new(
                 "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。"
             ).small().weak());
@@ -308,7 +313,7 @@ impl SettingsWindow {
                 ui,
                 draft,
                 &mut screen,
-                self.status.failed_resolution_screen.as_deref() == Some(&id),
+                self.status.failed_resolution_screens.contains(&id),
                 &mut self.actions,
                 &mut self.resolution_reset_notice,
                 tokens::SETTINGS_ROW_TARGET,
@@ -356,21 +361,7 @@ impl SettingsWindow {
                     }
                 });
         });
-        if previous_kind != self.new_screen_kind && self.new_screen_model.take().is_some() {
-            self.new_screen_resolution = ResolutionDraft::from_resolution(
-                ScreenResolution::default_for(self.new_screen_kind.usual_orientation()),
-            );
-        }
-        if previous_kind != self.new_screen_kind
-            && !self.new_screen_resolution.custom
-            && self.new_screen_resolution.resolution().is_some_and(|size| {
-                size == ScreenResolution::default_for(previous_kind.usual_orientation())
-            })
-        {
-            self.new_screen_resolution = ResolutionDraft::from_resolution(
-                ScreenResolution::default_for(self.new_screen_kind.usual_orientation()),
-            );
-        }
+        self.sync_new_screen_kind(previous_kind);
         ui.horizontal_wrapped(|ui| {
             ui.label("名称");
             ui.add(
@@ -380,8 +371,8 @@ impl SettingsWindow {
             );
         });
         let display_name = self.new_display_name_field(ui, cfg, true);
-        self.new_model_controls(ui);
         desktop_resolution(ui, &mut self.new_screen_resolution);
+        self.new_model_controls(ui, tokens::SETTINGS_ROW_TARGET);
         let resolution = self.new_screen_resolution.resolution();
         let count = cfg.effective_screens().len();
         ui.horizontal_wrapped(|ui| {
@@ -397,7 +388,7 @@ impl SettingsWindow {
                 self.add_screen_from_draft(cfg, resolution, display_name);
             }
             if ui.button("取消").clicked() {
-                self.adding_screen = false;
+                self.select_tab(SettingsTab::Screens);
             }
         });
     }
@@ -438,6 +429,7 @@ fn desktop_resolution(ui: &mut egui::Ui, draft: &mut ResolutionDraft) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snug_core::config::ScreenResolution;
 
     #[test]
     fn desktop_resolution_changes_are_committed_only_on_apply() {
@@ -782,7 +774,9 @@ mod tests {
         assert!(detail.shapes.iter().all(|shape| !matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text() == "添加屏幕")));
 
+        settings.last_hint = Some("屏幕设置已保存");
         click_control(&mut settings, &mut cfg, back_id);
+        assert_eq!(settings.last_hint, None);
         let list = frame(&mut settings, &mut cfg, Vec::new());
         assert!(ctx.read_response(add_screen_id).is_some());
         assert!(list.shapes.iter().all(|shape| !matches!(&shape.shape,

@@ -1,6 +1,12 @@
 use super::*;
 use crate::controller::TouchPane;
-use snug_core::ScreenConfig;
+use snug_core::{Rect, ScreenConfig, WindowKey};
+
+enum PaneAction {
+    Library(ComputerAction),
+    Bar(ReturnBarAction, WindowKey),
+    Select(String),
+}
 
 pub(super) struct SecondaryPane {
     mobile: MobileLibraryUi,
@@ -8,6 +14,10 @@ pub(super) struct SecondaryPane {
     computer: ComputerLibrary,
     shots: crate::shots::Shots,
     native_window: Option<u64>,
+    pub(super) touch_size: Option<(f32, f32)>,
+    placed: Option<(Rect, Rect)>,
+    picker_open: bool,
+    pending: Option<PaneAction>,
 }
 
 impl Default for SecondaryPane {
@@ -18,12 +28,20 @@ impl Default for SecondaryPane {
             computer: ComputerLibrary::default(),
             shots: crate::shots::Shots::new(Arc::new(|| {})),
             native_window: None,
+            touch_size: None,
+            placed: None,
+            picker_open: false,
+            pending: None,
         }
     }
 }
 
+pub(super) fn viewport_id(screen_id: &str) -> egui::ViewportId {
+    egui::ViewportId::from_hash_of(("snug-secondary", screen_id))
+}
+
 fn viewport_for(screen_id: &str) -> (egui::ViewportId, String, egui::ViewportBuilder) {
-    let viewport = egui::ViewportId::from_hash_of(("snug-secondary", screen_id));
+    let viewport = viewport_id(screen_id);
     let title = format!("Snug 屏幕 {:016x}", viewport.0.value());
     let builder = egui::ViewportBuilder::default()
         .with_title(&title)
@@ -62,45 +80,108 @@ impl PhoneHomeApp {
             .collect()
     }
 
+    // Drain before computing the root layout so a switch moves both windows in one pass.
+    pub(super) fn apply_secondary_actions(&mut self, ctx: &egui::Context) {
+        let pending: Vec<_> = self.secondary.iter().filter_map(|(id, pane)| {
+            pane.lock().expect("secondary pane").pending.take().map(|action| (id.clone(), action))
+        }).collect();
+        for (id, action) in pending {
+            if !selected_screen_config(&self.config, Some(&id)).is_some_and(|s| s.enabled) {
+                continue;
+            }
+            let target = Some(id.as_str());
+            match action {
+                PaneAction::Select(selected) => {
+                    if selected_screen_config(&self.config, Some(&selected)).is_some_and(|s| s.enabled) {
+                        self.close_preview(ctx);
+                        self.mobile_sheet = None;
+                        self.select_screen(ctx, selected);
+                    }
+                }
+                PaneAction::Bar(action, key) => match action {
+                    ReturnBarAction::Library => self.controller.show_list_of(target),
+                    ReturnBarAction::Previous => self.controller.previous_window(target, key),
+                    ReturnBarAction::Zoom(steps) => self.controller.set_placed_zoom(target, key, steps),
+                    ReturnBarAction::Capture => {
+                        if let Some(placed) = self.controller.state_of(target).placed.filter(|p| p.window.key == key) {
+                            self.secondary[&id].lock().expect("secondary pane").shots.take(&placed.window);
+                        }
+                    }
+                },
+                PaneAction::Library(ComputerAction::Focus(window)) => {
+                    if let Some((full, _)) = self.controller.state_of(target).display_id
+                        .and_then(|display| self.display_layout.phone_bounds(display))
+                    {
+                        self.controller.focus_window(window.key, full);
+                    }
+                }
+                PaneAction::Library(ComputerAction::Return(key)) => {
+                    self.controller.return_borrowed(target, key);
+                }
+                PaneAction::Library(ComputerAction::Library(action)) => {
+                    self.apply_library_action_for(action, ctx, target);
+                }
+            }
+        }
+    }
+
     pub(super) fn show_secondary_screens(
         &mut self,
         ctx: &egui::Context,
         screens: &[(ScreenConfig, DeskState)],
     ) -> Vec<TouchPane> {
         let mut touch = Vec::new();
-        self.secondary
-            .retain(|id, _| screens.iter().any(|(screen, _)| &screen.id == id));
+        self.secondary.retain(|id, _| screens.iter().any(|(screen, _)| &screen.id == id));
         for (screen, state) in screens {
-            let Some((full, bar)) = state
-                .display_id
-                .and_then(|id| self.display_layout.phone_bounds(id))
-            else {
-                if let Some(pane) = self.secondary.get_mut(&screen.id) {
-                    pane.mobile.hide();
-                    pane.computer.hide();
-                }
+            let Some((full, bar)) = state.display_id.and_then(|id| self.display_layout.phone_bounds(id)) else {
+                self.secondary.remove(&screen.id);
                 continue;
             };
             let (viewport, title, builder) = viewport_for(&screen.id);
-            let pane = self.secondary.entry(screen.id.clone()).or_default();
-            pane.computer.screen_name.clone_from(&screen.name);
-            let mut action = None;
-            let mut bar_action = None;
-            let settings_before = pane.settings.is_open().then(|| self.config.clone());
-            let mut settings_outcome = SettingsOutcome::Idle;
+            let pane = self.secondary.entry(screen.id.clone()).or_default().clone();
             let computer = state.behavior == snug_core::ScreenBehavior::Computer;
-            ctx.show_viewport_immediate(viewport, builder, |child, class| {
+            let picker = {
+                let mut pane = pane.lock().expect("secondary pane");
+                pane.touch_size = (!computer).then_some((full.width as f32, full.height as f32));
+                if let Some((display, bounds)) = pane.placed
+                    && display == full && !pane.settings.is_open() && !pane.picker_open
+                    && let Some(region) = TouchPane::for_display(state, full, bounds)
+                {
+                    touch.push(region);
+                }
+                if pane.settings.is_open() {
+                    pane.settings.sync_runtime_from(&self.settings);
+                }
+                pane.picker_open.then(|| (
+                    self.controller.enabled_screens(), self.controller.screen_for_current_uu_device(),
+                ))
+            };
+            let screen = screen.clone();
+            let state = state.clone();
+            let screenshot = self.config.screenshot;
+            let settings = self.desktop_settings.clone();
+            let palette = self.palette;
+            let library = Arc::clone(&self.library);
+            let label = crate::controller::screen_label(&screen);
+
+            // eframe calls raw_input_hook for deferred viewports, but skips it for immediate ones.
+            ctx.show_viewport_deferred(viewport, builder, move |child, class| {
                 if class == egui::ViewportClass::Embedded {
                     return;
                 }
+                let mut pane = pane.lock().expect("secondary pane");
+                if pane.pending.is_some() {
+                    return;
+                }
                 if child.input(|input| input.viewport().close_requested()) {
-                    action = Some(ComputerAction::Library(LibraryAction::Dismiss));
+                    pane.pending = Some(PaneAction::Library(ComputerAction::Library(LibraryAction::Dismiss)));
+                    child.request_repaint_of(egui::ViewportId::ROOT);
                     return;
                 }
                 pane.shots.poll();
-                let showing_bar =
-                    state.placed.is_some() && !state.list_visible && !pane.shots.is_open();
-                let bounds = if pane.settings.is_open() {
+                let showing_bar = state.placed.is_some() && !state.list_visible && !pane.shots.is_open();
+                let modal = pane.settings.is_open() || pane.picker_open;
+                let bounds = if modal {
                     full
                 } else if computer {
                     pane.computer.bounds(full, child.pixels_per_point() as f64)
@@ -110,135 +191,176 @@ impl PhoneHomeApp {
                     full
                 };
                 let mut request = snug_win::PlacementRequest::new(bounds);
-                request.no_activate = if pane.settings.is_open() {
-                    false
-                } else if computer {
-                    !pane.computer.expanded
-                } else {
-                    showing_bar
-                };
-                request.focus_if_activated =
-                    computer && pane.computer.expanded && pane.computer.request_focus();
-                let window = pane
-                    .native_window
-                    .filter(|&handle| snug_win::window::own_window_has_title(handle, &title))
-                    .or_else(|| {
-                        let window = snug_win::find_own_window(&title);
-                        pane.native_window = window;
-                        window
-                    });
-                let Some(window) = window else {
-                    return;
-                };
-                if !snug_win::placement_matches(window, &request, 2.0)
-                    && (!snug_win::placement::apply_background(window, &request)
-                        || !snug_win::placement_matches(window, &request, 2.0))
-                {
-                    pane.native_window = None;
+                request.no_activate = !modal && if computer { !pane.computer.expanded } else { showing_bar };
+                request.focus_if_activated = !modal && computer && pane.computer.expanded && pane.computer.request_focus();
+                let placed = pane.place(&title, &request).then_some((full, bounds));
+                if placed != pane.placed {
+                    pane.placed = placed;
+                    child.request_repaint_of(egui::ViewportId::ROOT);
+                }
+                if placed.is_none() { return; }
+
+                if pane.picker_open {
+                    if let Some((screens, matched)) = &picker
+                        && let Some(choice) = screen_picker(child, screens.clone(), Some(&screen.id), matched.as_deref())
+                    {
+                        pane.choose_screen(choice, &screen);
+                        child.request_repaint_of(egui::ViewportId::ROOT);
+                    }
                     return;
                 }
                 if pane.settings.is_open() {
-                    pane.mobile.hide();
-                    pane.computer.hide();
-                    pane.settings.sync_runtime_from(&self.settings);
-                    settings_outcome = pane.settings.show(child, &mut self.config);
+                    settings.show_secondary_settings(child, &mut pane.settings);
                     return;
                 }
-                if computer {
+
+                let action = if computer {
                     pane.mobile.hide();
-                    action = pane.computer.show(
-                        child,
-                        &mut self.library,
-                        full,
-                        state.work.as_ref(),
-                        &state.borrowed,
-                        false,
-                    );
-                    return;
-                }
-                pane.computer.hide();
-                if let Some(region) = TouchPane::for_display(state, full, bounds) {
-                    touch.push(region);
-                }
-                if pane.shots.is_open() {
+                    pane.computer.screen_name.clone_from(&label);
+                    pane.computer.show(child, &mut library.lock().expect("library"), full, &state, false)
+                } else if pane.shots.is_open() {
                     pane.mobile.hide();
                     pane.shots.show(child);
+                    None
                 } else if showing_bar {
                     pane.mobile.hide();
-                    let constrained = matches!(
-                        state.notice,
-                        Some(snug_core::desk::DeskNotice::WindowTooLarge { .. })
-                    );
-                    egui::CentralPanel::default()
-                        .frame(crate::theme::home_bar_frame(self.palette))
+                    let constrained = matches!(state.notice, Some(snug_core::desk::DeskNotice::WindowTooLarge { .. }));
+                    let mut action = None;
+                    egui::CentralPanel::default().frame(crate::theme::home_bar_frame(palette))
                         .show(child, |ui| {
                             ui.add_enabled_ui(state.work.is_none(), |ui| {
-                                bar_action = return_bar(
-                                    ui,
-                                    self.config.screenshot,
-                                    constrained,
-                                    state.placed.as_ref(),
-                                    self.palette,
-                                );
+                                action = return_bar(ui, screenshot, constrained, state.placed.as_ref(), palette);
                             });
                         });
+                    if let (Some(action), Some(placed)) = (action, state.placed.as_ref()) {
+                        pane.pending = Some(PaneAction::Bar(action, placed.window.key));
+                        child.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                    None
                 } else {
-                    action = pane
-                        .mobile
-                        .show(
-                            child,
-                            &mut self.library,
-                            state,
-                            self.palette,
-                            false,
-                            &screen.name,
-                        )
-                        .map(ComputerAction::Library);
+                    pane.computer.hide();
+                    pane.mobile.show(child, &mut library.lock().expect("library"), &state, palette, false, &label)
+                        .map(ComputerAction::Library)
+                };
+                if let Some(action) = action {
+                    pane.handle_action(action, &screen);
+                    child.request_repaint_of(egui::ViewportId::ROOT);
                 }
             });
-            if let (Some(bar_action), Some(placed)) = (bar_action, state.placed.as_ref()) {
-                match bar_action {
-                    ReturnBarAction::Library => self.controller.show_list_of(Some(&screen.id)),
-                    ReturnBarAction::Capture => { pane.shots.take(&placed.window); },
-                    ReturnBarAction::Previous => self.controller.previous_window(Some(&screen.id), placed.window.key),
-                    ReturnBarAction::Zoom(steps) => self.controller.set_placed_zoom(Some(&screen.id), placed.window.key, steps),
-                }
-            }
-            if matches!(
-                action,
-                Some(ComputerAction::Library(LibraryAction::Settings))
-            ) {
-                pane.mobile.hide();
-                pane.computer.hide();
-                pane.settings.open_screen_detail(screen, true);
-                ctx.request_repaint();
-                continue;
-            }
-            let settings_actions = pane.settings.take_actions();
-            if let Some(before) = settings_before {
-                self.apply_settings_change(ctx, &before, settings_outcome);
-            }
-            for queued in settings_actions { self.apply_setting(queued, ctx); }
-            match action {
-                Some(ComputerAction::Focus(window)) => {
-                    self.controller.focus_window(window.key, full)
-                }
-                Some(ComputerAction::Return(key)) => {
-                    self.controller.return_borrowed(Some(&screen.id), key)
-                }
-                Some(ComputerAction::Library(action)) => {
-                    if matches!(action, LibraryAction::Screens) {
-                        self.active_screen = Some(screen.id.clone());
-                        self.controller
-                            .set_active_screen(self.active_screen.clone());
-                        self.preview = None;
-                        self.last_phone_rect = None;
-                    }
-                    self.apply_library_action_for(action, ctx, Some(&screen.id));
-                }
-                None => {}
-            }
+            ctx.request_repaint_of(viewport);
         }
         touch
+    }
+}
+
+impl SecondaryPane {
+    fn place(&mut self, title: &str, request: &snug_win::PlacementRequest) -> bool {
+        let Some(window) = self.native_window
+            .filter(|&handle| snug_win::window::own_window_has_title(handle, title))
+            .or_else(|| snug_win::find_own_window(title))
+        else { return false };
+        let placed = snug_win::placement_matches(window, request, 2.0)
+            || (snug_win::placement::apply_background(window, request)
+                && snug_win::placement_matches(window, request, 2.0));
+        self.native_window = placed.then_some(window);
+        placed
+    }
+
+    fn handle_action(&mut self, action: ComputerAction, screen: &ScreenConfig) {
+        match action {
+            ComputerAction::Library(LibraryAction::Screens | LibraryAction::Settings) => {
+                self.mobile.hide();
+                self.computer.hide();
+                if matches!(action, ComputerAction::Library(LibraryAction::Screens)) {
+                    self.picker_open = true;
+                } else {
+                    self.settings.open_screen_detail(screen, true);
+                }
+            }
+            action => self.pending = Some(PaneAction::Library(action)),
+        }
+    }
+
+    fn choose_screen(&mut self, choice: ScreenChoice, screen: &ScreenConfig) {
+        self.picker_open = false;
+        match choice {
+            ScreenChoice::Cancel => {}
+            ScreenChoice::Settings => self.settings.open_screen_detail(screen, true),
+            ScreenChoice::Select(id) => self.pending = Some(PaneAction::Select(id)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secondary_picker_only_queues_a_switch_after_a_row_click() {
+        let ctx = egui::Context::default();
+        ctx.set_embed_viewports(false);
+        crate::embedded_fonts::install(&ctx).unwrap();
+        crate::theme::apply(&ctx, false);
+        let screen = ScreenConfig::default();
+        let viewport = viewport_id(&screen.id);
+        let mut pane = SecondaryPane::default();
+        let open = |pane: &mut SecondaryPane| {
+            pane.handle_action(ComputerAction::Library(LibraryAction::Screens), &screen);
+            assert!(pane.picker_open && pane.pending.is_none());
+        };
+        let render = |pane: &mut SecondaryPane, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput {
+                viewport_id: viewport,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720.0, 400.0))),
+                events,
+                ..Default::default()
+            };
+            raw.viewports.entry(viewport).or_default().parent = Some(egui::ViewportId::ROOT);
+            ctx.run(raw, |ctx| {
+                if pane.picker_open && let Some(choice) = screen_picker(
+                    ctx, (1..=4).map(|n| (n.to_string(), format!("屏幕 {n}"))).collect(),
+                    Some("2"), Some("4"),
+                ) {
+                    pane.choose_screen(choice, &screen);
+                }
+            })
+        };
+        let click = |pane: &mut SecondaryPane, label: &str| {
+            open(pane);
+            render(pane, vec![]);
+            render(pane, vec![]);
+            let output = render(pane, vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(shape.clip_rect.expand(1.0).contains_rect(rect));
+                    Some(rect.center())
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                render(pane, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, pressed, button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+            assert!(!pane.picker_open);
+        };
+        click(&mut pane, "取消");
+        assert!(pane.pending.is_none());
+        open(&mut pane);
+        render(&mut pane, vec![]);
+        render(&mut pane, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!pane.picker_open && pane.pending.is_none());
+        click(&mut pane, "屏幕 1");
+        assert!(matches!(pane.pending.take(), Some(PaneAction::Select(id)) if id == "1"));
+        open(&mut pane);
+        pane.choose_screen(ScreenChoice::Settings, &screen);
+        assert_eq!(pane.settings.live_screen(), Some(screen.id.as_str()));
+        assert!(pane.pending.is_none());
     }
 }

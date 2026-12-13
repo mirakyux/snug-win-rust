@@ -2812,6 +2812,45 @@ fn open_reuses_an_app_window_after_single_instance_handoff() {
 }
 
 #[test]
+fn new_window_follows_the_selected_window_across_processes_without_reusing_old_windows() {
+    let harness = Harness::new();
+    let mut source = window(WindowKey::new(41, 0x610), Some("Code.exe"), "selected");
+    source.minimized = true;
+    let other = window(WindowKey::new(42, 0x611), Some("Code.exe"), "old");
+    let unseen = window(WindowKey::new(44, 0x613), Some("Code.exe"), "since last scan");
+    let fresh = window(WindowKey::new(43, 0x612), Some("Code.exe"), "new");
+    let frame = Rect::new(20.0, 30.0, 800.0, 600.0);
+    let source_key = source.key;
+    let fresh_key = fresh.key;
+    harness.windows.insert(source_key, frame);
+    harness.windows.insert_window(other.clone(), frame);
+    harness.windows.insert_window(unseen.clone(), frame);
+    harness.apps.set_app_windows("Code.exe", vec![other.clone(), unseen.clone()]);
+    harness.apps.set_new_window_result(true);
+    let group = running(other.key.pid, "VS Code", "Code.exe", vec![source.clone(), other.clone()]);
+    let windows = Arc::clone(&harness.windows);
+    let apps = Arc::downgrade(&harness.apps);
+    source.minimized = false;
+    harness.apps.set_on_new_window(move || {
+        windows.insert_window(source.clone(), frame);
+        windows.insert_window(fresh.clone(), frame);
+        apps.upgrade().unwrap().set_app_windows(
+            "Code.exe", vec![unseen.clone(), other.clone(), source.clone(), fresh.clone()],
+        );
+    });
+    ready_screen(&harness);
+
+    harness.desk.new_window(group);
+    harness.desk.idle();
+
+    let state = harness.desk.state();
+    assert_eq!(*harness.apps.new_window_source.lock().unwrap(), Some(source_key));
+    assert_eq!(state.placed.map(|placed| placed.window.key), Some(fresh_key));
+    assert!(state.notice.is_none());
+    assert_eq!(harness.windows.frame_of(source_key), Some(frame));
+}
+
+#[test]
 fn new_window_places_the_newly_created_window() {
     let harness = Harness::new();
     let pid = 888;

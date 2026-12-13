@@ -119,27 +119,33 @@ fn manual_device(kind: DeviceKind, size: ScreenResolution) -> PhoneChoice {
 }
 
 impl SettingsWindow {
-    pub(super) fn new_model_controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn sync_new_screen_kind(&mut self, previous: DeviceKind) {
+        if previous == self.new_screen_kind {
+            return;
+        }
+        self.new_screen_model = None;
+        if !self.new_screen_resolution.custom
+            && self.new_screen_resolution.resolution()
+                == Some(ScreenResolution::default_for(previous.usual_orientation()))
+        {
+            self.new_screen_resolution.fill_size(ScreenResolution::default_for(
+                self.new_screen_kind.usual_orientation(),
+            ));
+        }
+    }
+
+    pub(super) fn new_model_controls(&mut self, ui: &mut egui::Ui, target_height: f32) {
         let selected = self
             .new_screen_model
             .as_ref()
             .and_then(|choice| choice.model.as_deref());
         if let Some(choice) = model_picker(ui, self.new_screen_kind, selected) {
-            if let Some(device) = &choice {
-                let direction = self.new_screen_resolution.resolution().map_or(
-                    device.kind.usual_orientation(),
-                    ScreenResolution::orientation,
-                );
-                let direction = if device.kind.is_touch() {
-                    direction
-                } else {
-                    ScreenOrientation::Landscape
-                };
-                self.new_screen_resolution = ResolutionDraft::from_resolution(
-                    ScreenResolution::for_device(device, direction),
-                );
-            }
             self.new_screen_model = choice;
+        }
+        if let Some(device) = &self.new_screen_model {
+            self.new_screen_resolution.model_suggestion(
+                ui, device, self.new_screen_kind.usual_orientation(), target_height,
+            );
         }
     }
 
@@ -232,16 +238,11 @@ impl SettingsWindow {
         if screen.device == device {
             return false;
         }
-        if device.model.is_some() {
-            screen.resolution = Some(ScreenResolution::for_device(&device, screen.orientation));
-            screen.alternate_resolution = None;
-        }
         screen.device = device;
         if automatic_name {
             screen.name = ScreenConfig::suggested_name(&screen.device, screen.orientation);
             self.screen_name_draft.clone_from(&screen.name);
         }
-        self.resolution_drafts.remove(&screen.id);
         true
     }
 

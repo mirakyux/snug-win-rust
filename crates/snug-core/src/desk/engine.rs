@@ -1270,19 +1270,20 @@ impl Desk {
 
     /// 对应 C# `NewWindow`：让已经在跑的 App 再开一个窗口。
     pub fn new_window(&self, app: RunningApp) {
-        if self.state().quitting.contains(&app.pid) {
+        // 资源库将当前窗口排在首位；组的代表 PID 可能来自另一个实例。
+        let pid = app.windows.first().map_or(app.pid, |window| window.key.pid);
+        if self.state().quitting.contains(&pid) {
             self.log(format!("{} 正在退出，不新建窗口", app.app.name));
             return;
         }
         let label = app.app.name.clone();
-        let pid = app.pid;
         let generation = self.inner.shared.session_generation.load(Ordering::SeqCst);
         self.inner.slot.run(move |core: &mut DeskCore| {
             if core.shared.session_generation.load(Ordering::SeqCst) != generation {
                 return;
             }
             core.begin(DeskWork::with_label(DeskWorkKind::Opening, label));
-            core.open_window(app.app, Some(pid), generation);
+            core.open_window(app.app, Some((pid, &app.windows)), generation);
             core.set_state(core.state().with_work(None));
         });
     }
@@ -3422,14 +3423,14 @@ impl DeskCore {
     // ---- 以下对应 C# 的打开 / 退出 / 关闭与 watch ----
 
     /// 对应 C# `OpenWindowAsync`：打开 App 并把新窗口或唤醒的已有窗口放上手机屏。
-    fn open_window(&mut self, app: AppInfo, new_window_in: Option<i32>, session_generation: u64) {
+    fn open_window(&mut self, app: AppInfo, new_window_in: Option<(i32, &[WindowInfo])>, session_generation: u64) {
         let started = self.now();
         if self.ready_display(&format!("打开 {}", app.name)).is_none() {
             self.set_state(self.state().with_notice(Some(DeskNotice::ScreenNotReady)));
             return;
         }
 
-        let known_pid = new_window_in.or_else(|| self.shared.apps.pid_of(&app));
+        let known_pid = new_window_in.map(|(pid, _)| pid).or_else(|| self.shared.apps.pid_of(&app));
         if let Some(pid) = known_pid
             && self.state().quitting.contains(&pid)
         {
@@ -3444,18 +3445,22 @@ impl DeskCore {
             }
         }
         let mut existing_app_windows = HashSet::new();
-        if new_window_in.is_none() {
-            for window in self.shared.apps.app_windows(&app, None) {
-                if self.shared.apps.can_reuse_window(&app, &window) {
-                    existing_app_windows.insert(window.key);
-                }
-                before.insert(window.key);
+        for window in self.shared.apps.app_windows(&app, None) {
+            if new_window_in.is_none() && self.shared.apps.can_reuse_window(&app, &window) {
+                existing_app_windows.insert(window.key);
             }
+            before.insert(window.key);
         }
 
         let pid = match new_window_in {
-            Some(running_pid) => {
-                if !self.shared.apps.new_window(running_pid) {
+            Some((running_pid, windows)) => {
+                // 聚焦最小化窗口会让它重新出现在可见窗口列表里。
+                before.extend(windows.iter().map(|window| window.key));
+                let requested = match windows.first() {
+                    Some(source) => self.shared.apps.new_window_from(source.key),
+                    None => self.shared.apps.new_window(running_pid),
+                };
+                if !requested {
                     self.warn(format!("{} 无法新建窗口", app.name));
                     let name = app.name.clone();
                     self.set_state(self.state().with_notice(Some(DeskNotice::NoNewWindow { app: name })));
@@ -3483,15 +3488,15 @@ impl DeskCore {
             && self.shared.session_generation.load(Ordering::SeqCst) == session_generation
         {
             let pid_windows = launch_pid.map_or_else(Vec::new, |pid| self.shared.windows.shown_windows(pid));
-            let app_windows = if new_window_in.is_none() {
-                self.shared.apps.app_windows(&app, launch_pid)
-            } else {
-                Vec::new()
-            };
+            let app_windows = self.shared.apps.app_windows(&app, launch_pid);
             let appeared = pid_windows
                 .iter()
                 .chain(&app_windows)
-                .find(|window| !before.contains(&window.key));
+                .find(|window| {
+                    // 新窗口可以由另一个进程创建，但同目录的其他应用不算。
+                    !before.contains(&window.key) && (new_window_in.is_none() || window.key.pid == pid
+                        || self.shared.apps.can_reuse_window(&app, window))
+                });
             let now = self.now();
             let launcher_exited = now >= exit_grace_deadline && !self.shared.apps.is_running(pid);
             let reuse_existing = appeared.is_none()

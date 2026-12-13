@@ -232,6 +232,14 @@ pub(crate) fn focus_stroke(palette: Palette) -> egui::Stroke {
     egui::Stroke::new(tokens::FOCUS_RING_WIDTH, palette.accent)
 }
 
+pub(crate) fn preview_grip(painter: &egui::Painter, center: egui::Pos2, palette: Palette) {
+    for x in [-2.0, 2.0] {
+        for y in [-4.0, 0.0, 4.0] {
+            painter.circle_filled(center + egui::vec2(x, y), 1.5, palette.text_weak);
+        }
+    }
+}
+
 pub(crate) fn compact_controls(ui: &mut egui::Ui) {
     let style = ui.style_mut();
     style.spacing.interact_size = egui::vec2(32.0, 24.0);
