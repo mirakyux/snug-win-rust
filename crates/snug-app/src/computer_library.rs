@@ -13,11 +13,11 @@ const PIN_BUTTON_WIDTH: f32 = tokens::DESKTOP_TARGET;
 const PRIMARY_ROW_MIN_WIDTH: f32 = 190.0;
 
 fn pin_control_id(app_id: &str) -> egui::Id {
-    egui::Id::new(("computer-library", "pin", app_id))
+    egui::Id::unique(("computer-library", "pin", app_id))
 }
 
 fn restore_control_id(window: WindowKey) -> egui::Id {
-    egui::Id::new(("computer-library", "restore", window))
+    egui::Id::unique(("computer-library", "restore", window))
 }
 
 #[derive(Default)]
@@ -160,7 +160,7 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     fn id(self) -> egui::Id {
-        egui::Id::new((
+        egui::Id::unique((
             "computer-row",
             &self.app.app_id,
             self.window.map(|w| w.key),
@@ -353,7 +353,7 @@ impl DesktopContent<'_> {
             let highlighted = selected || response.has_focus();
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::Button,
+                    egui::Role::Button,
                     ui.is_enabled() && !self.preview,
                     highlighted,
                     &label,
@@ -469,7 +469,7 @@ impl DesktopContent<'_> {
             ui.horizontal(|ui| {
                 for app in chunk {
                     let (_, rect) = ui.allocate_space(egui::vec2(width, 90.0));
-                    let id = egui::Id::new(("desktop-app", &app.app_id));
+                    let id = egui::Id::unique(("desktop-app", &app.app_id));
                     let response = ui.interact(rect, id, egui::Sense::click());
                     let running = self
                         .library
@@ -478,7 +478,7 @@ impl DesktopContent<'_> {
                         .any(|r| r.app.app_id.eq_ignore_ascii_case(&app.app_id));
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             ui.is_enabled() && !self.preview,
                             format!("{}{}", app.name, if running { "，运行中" } else { "" }),
                         )
@@ -559,7 +559,7 @@ fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
         let mut library = Library::default();
         let mut frame = |events| {
             let mut request = None;
-            let output = ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -568,9 +568,9 @@ fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
+                |ui| {
                     request = dock.show(
-                        ctx,
+                        ui,
                         &mut library,
                         Rect::new(0.0, 0.0, 320.0, 600.0),
                         &DeskState::default(),
@@ -578,6 +578,7 @@ fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
                     );
                 },
             );
+            output.textures_delta.clear();
             (request, output)
         };
         let (_, output) = frame(Vec::new());
@@ -765,15 +766,15 @@ mod pin_context_menu_tests {
         events: Vec<egui::Event>,
     ) -> (Option<ComputerAction>, egui::FullOutput) {
         let mut request = None;
-        let output = ctx.run(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
-            |ctx| {
+            |ui| {
                 request = dock.show(
-                    ctx,
+                    ui,
                     library,
                     Rect::new(0.0, 0.0, f64::from(size.x), f64::from(size.y)),
                     state,
@@ -781,6 +782,7 @@ mod pin_context_menu_tests {
                 );
             },
         );
+        output.textures_delta.clear();
         (request, output)
     }
 
@@ -1431,13 +1433,13 @@ mod pin_context_menu_tests {
                     library: &mut Library,
                     action: &mut Option<ComputerAction>,
                     events| {
-            ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         DesktopContent {
                             library,
                             screen: Rect::new(0.0, 0.0, 320.0, 600.0),
@@ -1454,7 +1456,9 @@ mod pin_context_menu_tests {
                         );
                     });
                 },
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         let output = draw(&ctx, &mut library, &mut action, vec![]);
         assert!(contains_text(&output, "切换"));
@@ -1695,12 +1699,13 @@ impl ComputerLibrary {
 
     pub(crate) fn show(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         library: &mut Library,
         screen: Rect,
         state: &DeskState,
         preview: bool,
     ) -> Option<ComputerAction> {
+        let ctx = ui.ctx().clone();
         let borrowed = &state.borrowed;
         let work = state.work.as_ref();
         if !preview {
@@ -1722,7 +1727,7 @@ impl ComputerLibrary {
         }
         let mut action = None;
         let busy = work.is_some();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             crate::theme::compact_controls(ui);
             let palette = crate::theme::palette(ui.visuals().dark_mode);
             if !self.expanded {
@@ -1741,7 +1746,7 @@ impl ComputerLibrary {
                 }
                 return;
             }
-            let escape = !egui::Popup::is_any_open(ctx)
+            let escape = !egui::Popup::is_any_open(&ctx)
                 && ctx.input(|input| input.key_pressed(egui::Key::Escape));
             let mut close = escape && self.query.is_empty();
             if escape && !close {
@@ -1774,12 +1779,12 @@ impl ComputerLibrary {
                 if preview {
                     let response = ui.interact(
                         heading.response.rect,
-                        ui.id().with("desktop-preview-header"),
+                        ui.scope_id().with("desktop-preview-header"),
                         egui::Sense::click_and_drag(),
                     );
                     response.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             ui.is_enabled(),
                             format!("{} · 拖动移动桌面预览", self.screen_name),
                         )
@@ -1867,7 +1872,7 @@ impl ComputerLibrary {
                                 .id_salt("desktop-library-query")
                                 .hint_text("搜索应用或窗口")
                                 .desired_width(width)
-                                .frame(false),
+                                .frame(egui::Frame::NONE),
                         );
                         if !self.query.is_empty() && ui.button("清除").clicked() {
                             self.query.clear();
@@ -1895,7 +1900,7 @@ impl ComputerLibrary {
             } else {
                 let (_, page) = theme::segmented_control(
                     ui,
-                    egui::Id::new("desktop-library-tabs"),
+                    egui::Id::unique("desktop-library-tabs"),
                     &["运行中", "全部"],
                     usize::from(self.show_all),
                     None,

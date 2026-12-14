@@ -14,3 +14,9 @@ SnugWin incorporates or relies on the following third-party projects and data:
 3. **.NET Runtime / WPF / xUnit**
    - License: MIT License / Apache-2.0
    - Copyright (c) .NET Foundation and Contributors.
+
+4. **Phosphor Icons / egui-phosphor**
+   - URL: https://phosphoricons.com/ · https://github.com/rometools/egui-phosphor
+   - License: MIT License; bundled copies are in `crates/snug-app/assets/fonts/licenses/Phosphor-Icons-MIT.txt` and `egui-phosphor-MIT.txt`.
+   - Copyright (c) 2020-2021 Phosphor Icons; (c) 2023 Romet Tagobert.
+   - Usage: Licensed regular icon font and glyphs used by the Snug interface.

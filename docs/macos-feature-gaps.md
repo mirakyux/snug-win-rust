@@ -7,22 +7,24 @@ macOS 主库 `zephyr4123/snug` 已核对至 v2.16.3 和后续主线提交 `ee144
 | 来源 | 已进入当前源码 | 明确保留的边界 |
 | --- | --- | --- |
 | macOS v2.15.0 | 逐屏触摸/桌面模式、字号分档、桌面窗口位置分组、资源库置顶区、最近使用和稳定列表、逐屏远控比例选择 | 不自动改用户已保存分辨率；远控比例和画布适配只生成草稿；macOS Dock 处理不适用于 Windows |
-| macOS v2.16.0 | 已按共通流程对齐「App」标题、运行中/全部、置顶分组、独立搜索和运行中卡片操作；全部页采用 72 pt 图标与单行省略。为适应窄屏，列数按宽度在 1–4 列变化；标题与搜索随内容滚动，仅分段控件吸顶。当前尚无 ToDesk 适配 | ToDesk 上游依赖 `ToDesk_Session` 会话进程和 macOS 推流日志；Windows 端的会话、推流屏幕和输入信号待确认，暂不宣称支持 |
+| macOS v2.16.0 | 已按共通流程对齐「App」标题、运行中/全部、置顶分组、独立搜索和运行中卡片操作；全部页采用 72 pt 图标与单行省略。为适应窄屏，列数按宽度在 1–4 列变化；标题与搜索随内容滚动，仅分段控件吸顶 | ToDesk Windows 会话识别按 C# Windows v1.10.0 的专用进程/命令行标记实验接入；真实连接、屏幕信号和输入尚未双端验收 |
 | macOS v2.16.1 | 不迁移 Unix IPC 日志回退；Windows 保留具名管道和身份校验 | RustDesk Windows 1.5.4+ 的会话/建撤屏/输入仍需双端实测；不能由 Mac/Linux 的 IPC 修复推断 Windows 已验证 |
 | macOS v2.16.2 | 电脑副屏撤屏前重新读取窗口位置和大小，跳过已经移走、隐藏或最小化的窗口 | 优先使用 Windows DWM 可见边框。大窗口按主屏工作区限制尺寸 |
 | macOS v2.16.3 | 多屏延迟下线后，恢复窗口前确认旧位置的中心点仍在活动屏上 | 不强制点亮内屏。合盖、唤醒和多屏实际下线顺序仍需硬件验收 |
 | Windows v0.2.52 分支 | 逐屏模式、设置重开修复、字号跟随的 Windows 接线 | 远控中的模式切换、焦点和输入仍需真实客户端验证 |
-| Windows v1.9.0 分支 | CrossDesk 1.7.8 重枚举和断线输入复位 | 保留共享 CCD 安全保护；手机端真实切屏和键鼠尚未验收 |
+| Windows v1.10.0 分支 | ToDesk 会话进程标记参考、显示生命周期和触屏对话框处理参考 | ToDesk 仅实验接入；附属对话框自动改屏幕宽度与显式分辨率应用约定冲突，不采纳 |
 | Sunlogin v2.7.5 | 向日葵实验会话接入和会话诊断边界 | 不把推流日志增长单独作为新会话证据 |
 | RustDesk v2.13.0 分支 | 普通版只读会话；TangSY 版本的真实画布读取 | 普通版无画布，身份未知时不自动套用比例 |
 
 显示诊断、CrossDesk 和 RustDesk 的源码与测试证据见[整合记录](upstream-integration-20261208.md)。真实客户端与多屏硬件的验收范围见下表。
 
-### ToDesk：等待 Windows 会话信号证据
+### ToDesk：Windows 进程证据可用于实验接入，实机验收仍待完成
 
-[原版 v2.16.0](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)新增 ToDesk，并报告 iPhone 真机与 Android 模拟器的完整流程测试。其 macOS 适配使用 `ToDesk_Session` 的进程生命周期作为远控会话证据，用推流日志判断当前投射屏幕；推流日志本身不作为会话依据。上游的进程与日志机制属于 macOS，不能直接移植到 Windows。
+[原版 v2.16.0](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)新增 ToDesk，并报告 iPhone 真机与 Android 模拟器的完整流程测试。其 macOS 适配使用 `ToDesk_Session` 及 ScreenCaptureKit 信号，这些不能代替 Windows 证据。另一个独立来源 [nicocart/snug-win v1.10.0 的 Windows 实现](https://github.com/nicocart/snug-win/commit/4f1a8a7d5a)记录了 Windows ToDesk 5.2.3.0 的会话信号：活动远控启动 `ToDesk.exe --isVideoSession=true`，旧 4.x 可能启动 `ToDesk_Session.exe`；service、普通 GUI、摄像头和 MCP 辅助进程不应算成桌面会话。推流采样只标识当前投射显示器，不单独证明连接；`.xlog` 是二进制文件，上游没有解析它。该仓库也明确将真实 Windows 连接生命周期列为待实机验证。
 
-Windows 端目前没有已验证的 ToDesk 会话进程名、推流屏幕日志格式或输入注入信号。本项目在确认这些来源前不新增 ToDesk 开关或会话适配。评估进入实现阶段前，需采集 Windows ToDesk 与手机连接时的进程树和开始/结束规律、会话/推流信号、当前观看屏幕、输入来源，并验证切屏、断开/后台和主屏进入行为；只有这些信号稳定后，才决定复用现有适配架构的具体接线。[上游 ToDesk 实测记录](https://github.com/zephyr4123/snug/blob/main/docs/remotes/todesk/README.md) · [信号实现](https://github.com/zephyr4123/snug/blob/main/Sources/Remotes/ToDesk/Logic/ToDeskSignals.swift)
+Rust 端新增默认关闭的会话进程探测；活动只按当前 Windows 会话中的精确 `--isVideoSession` 参数或旧版专用会话映像判定。命令行不可读时状态为 Unknown，不把安装信息、普通客户端或捕获记录当作连接；推流屏识别和自动分辨率切档尚未实现。该代码只代表与 C# 参考信号对接，不代表真实 ToDesk 连断、切屏、输入、触摸和建撤屏已通过验收。之后需在授权下用实际 ToDesk Windows 客户端与手机复核这些路径，再决定是否将实验项升级为正式支持。
+
+v1.10.0 还根据附属对话框尺寸自动切换触摸屏宽度。Windows Rust 版不采纳这一行为，因为本项目分辨率必须由用户显式应用；若后续跟进，只评估不改变分辨率的对话框保留可见性方案。
 
 ### RustDesk 1.5.4+：不照搬 Unix IPC 回退
 

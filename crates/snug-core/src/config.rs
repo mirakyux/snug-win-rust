@@ -385,6 +385,7 @@ pub struct AppConfig {
     pub asklink_enabled: bool,
     pub crossdesk_restart_when_idle: bool,
     pub sunlogin_enabled: bool,
+    pub todesk_enabled: bool,
     pub rustdesk_enabled: bool,
     pub uu_background_wait: bool,
     pub gestures: bool,
@@ -421,6 +422,7 @@ impl Default for AppConfig {
             asklink_enabled: false,
             crossdesk_restart_when_idle: false,
             sunlogin_enabled: false,
+            todesk_enabled: false,
             rustdesk_enabled: false,
             uu_background_wait: false,
             gestures: true,
@@ -681,6 +683,7 @@ impl AppConfig {
         cfg.rustdesk_enabled = get_bool(obj, "rustdeskenabled").unwrap_or(false);
         cfg.crossdesk_enabled = get_bool(obj, "crossdeskenabled").unwrap_or(false);
         cfg.sunlogin_enabled = get_bool(obj, "sunloginenabled").unwrap_or(false);
+        cfg.todesk_enabled = get_bool(obj, "todeskenabled").unwrap_or(false);
         cfg.uu_background_wait = get_bool(obj, "uubackgroundwait").unwrap_or(false);
         cfg.gestures = get_bool(obj, "gestures").unwrap_or(cfg.gestures);
         cfg.gesture_scroll = get_bool(obj, "gesturescroll").unwrap_or(cfg.gesture_scroll);
@@ -811,6 +814,7 @@ impl AppConfig {
             "CrossDeskRestartWhenIdle": self.crossdesk_restart_when_idle,
             "CrossDeskEnabled": self.crossdesk_enabled,
             "SunloginEnabled": self.sunlogin_enabled,
+            "ToDeskEnabled": self.todesk_enabled,
             "RustDeskEnabled": self.rustdesk_enabled,
             "UuBackgroundWait": self.uu_background_wait,
             "Gestures": self.gestures,
@@ -1348,6 +1352,16 @@ mod tests {
             malformed.effective_screens()[0].applied_resolution(),
             pixels
         );
+    }
+
+    #[test]
+    fn todesk_detection_is_opt_in_and_round_trips_legacy_configs() {
+        let old = AppConfig::from_json_or_default("{}");
+        assert!(!old.todesk_enabled);
+        let enabled = AppConfig::from_json_or_default(r#"{"tOdEsKeNaBlEd":true}"#);
+        assert!(enabled.todesk_enabled);
+        assert!(AppConfig::from_json_or_default(&enabled.to_json()).todesk_enabled);
+        assert!(!AppConfig::from_json_or_default(r#"{"ToDeskEnabled":"true"}"#).todesk_enabled);
     }
 
     #[test]

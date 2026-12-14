@@ -5,17 +5,17 @@ mod general;
 mod screens;
 
 impl SettingsWindow {
-    pub(super) fn desktop_layout(&mut self, ctx: &egui::Context, cfg: &mut AppConfig) {
-        let palette = crate::theme::palette(ctx.style().visuals.dark_mode);
-        egui::SidePanel::left("desktop-settings-navigation")
-            .exact_width(144.0)
+    pub(super) fn desktop_layout(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        egui::Panel::left("desktop-settings-navigation")
+            .exact_size(144.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette.card)
                     .inner_margin(egui::Margin::same(crate::theme::tokens::CARD_PADDING as i8)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 compact_controls(ui);
                 for tab in SettingsTab::ALL {
                     let button = egui::Button::new(tab.nav_title())
@@ -33,7 +33,7 @@ impl SettingsWindow {
                     .fill(palette.bg)
                     .inner_margin(egui::Margin::same(crate::theme::tokens::PAGE_MARGIN as i8)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 compact_controls(ui);
                 ui.heading(self.tab.page_title());
                 if self.read_only {

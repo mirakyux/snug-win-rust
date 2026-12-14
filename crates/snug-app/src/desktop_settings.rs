@@ -110,10 +110,11 @@ impl DesktopSettings {
 
     /// Deferred windows share pending edits until the root saves them. Navigation and
     /// unapplied drafts stay in the SettingsWindow belonging to each display.
-    pub(crate) fn show_secondary_settings(&self, ctx: &egui::Context, pane: &mut SettingsWindow) {
+    pub(crate) fn show_secondary_settings(&self, ui: &mut egui::Ui, pane: &mut SettingsWindow) {
+        let ctx = ui.ctx().clone();
         let mut state = self.state.lock().expect("desktop settings");
         let before = state.config.clone();
-        let outcome = pane.show(ctx, &mut state.config);
+        let outcome = pane.show(ui, &mut state.config);
         if outcome == SettingsOutcome::Changed {
             let DesktopState { settings, config, .. } = &mut *state;
             settings.sync_committed_screens(&before, config);
@@ -161,7 +162,8 @@ impl DesktopSettings {
         let state = Arc::clone(&self.state);
         let displays = Arc::clone(&self.displays);
         let child_monitors = physical.clone();
-        ctx.show_viewport_deferred(viewport, builder, move |child, class| {
+        ctx.show_viewport_deferred(viewport, builder, move |ui, class| {
+            let child = ui.ctx().clone();
             let Ok(mut state) = state.try_lock() else {
                 child.request_repaint();
                 return;
@@ -169,12 +171,12 @@ impl DesktopSettings {
             if !state.settings.is_open() {
                 return;
             }
-            if class == ViewportClass::Embedded || child.input(|i| i.viewport().close_requested()) {
+            if class == ViewportClass::Immediate || child.input(|i| i.viewport().close_requested()) {
                 state.close();
                 child.request_repaint_of(ViewportId::ROOT);
                 return;
             }
-            state.draw(child, child_monitors.as_deref(), &displays);
+            state.draw(ui, child_monitors.as_deref(), &displays);
         });
         {
             let mut state = self.state.lock().expect("desktop settings");
@@ -226,28 +228,29 @@ impl DesktopState {
 
     fn draw(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         physical: Option<&PhysicalMonitors>,
         displays: &Arc<WinPhoneDisplays>,
     ) {
+        let ctx = ui.ctx().clone();
         let placed = physical.is_some_and(|monitors| self.ensure_physical_position(monitors));
-        self.set_visibility(ctx, ctx.viewport_id(), placed);
+        self.set_visibility(&ctx, ctx.viewport_id(), placed);
         if !placed {
             if let Some(projection) = &mut self.projection {
-                projection.suspend(ctx);
+                projection.suspend(&ctx);
             }
             return;
         }
-        self.focus_if_requested(ctx, ctx.viewport_id());
+        self.focus_if_requested(&ctx, ctx.viewport_id());
         if let Some(projection) = &mut self.projection {
-            if projection.show(ctx, self.display_id) {
+            if projection.show(ui, self.display_id) {
                 self.projection = None;
                 ctx.request_repaint();
             }
             return;
         }
 
-        let outcome = self.settings.show_desktop(ctx, &mut self.config);
+        let outcome = self.settings.show_desktop(ui, &mut self.config);
         self.dirty |= outcome == SettingsOutcome::Changed;
         for action in self.settings.take_actions() {
             if action == SettingsAction::OpenProjection {
@@ -325,9 +328,11 @@ fn desktop_settings_draws_as_a_deferred_viewport() {
     let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()), true);
     desktop.open(SettingsTab::Screens);
     let render_root = || {
-        ctx.run(egui::RawInput::default(), |ctx| {
-            desktop.show(ctx, None, None)
-        })
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            desktop.show(ui, None, None)
+        });
+        output.textures_delta.clear();
+        output
     };
     let viewport = ViewportId::from_hash_of("snug-desktop-settings");
 
@@ -386,7 +391,9 @@ fn desktop_and_secondary_edits_survive_the_same_root_frame() {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 800.0))),
             events, ..Default::default()
         };
-        ctx.run(input, |ctx| desktop.show_secondary_settings(ctx, pane))
+        let mut output = ctx.run_ui(input, |ui| desktop.show_secondary_settings(ui, pane));
+        output.textures_delta.clear();
+        output
     };
     draw(&mut pane, vec![]);
     let output = draw(&mut pane, vec![]);

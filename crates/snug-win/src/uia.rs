@@ -310,13 +310,13 @@ impl UiaNode for ComElement {
 
     fn name(&self) -> String {
         unsafe { self.element.CurrentName() }
-            .map(|name| name.to_string())
+            .map(|name| name.display().to_string())
             .unwrap_or_default()
     }
 
     fn automation_id(&self) -> String {
         unsafe { self.element.CurrentAutomationId() }
-            .map(|id| id.to_string())
+            .map(|id| id.display().to_string())
             .unwrap_or_default()
     }
 

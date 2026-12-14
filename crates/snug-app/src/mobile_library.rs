@@ -54,7 +54,6 @@ pub(crate) enum Glyph {
     Undo,
     Settings,
     Pin,
-    PinFilled,
     Minus,
     Plus,
     ArrowLeft,
@@ -62,8 +61,8 @@ pub(crate) enum Glyph {
     Eye,
 }
 
-fn control_id(kind: &str, key: impl std::hash::Hash) -> egui::Id {
-    egui::Id::new(("mobile-library", kind, key))
+fn control_id(kind: &str, key: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
+    egui::Id::unique(("mobile-library", kind, key))
 }
 
 pub(crate) fn paint_glyph(
@@ -72,144 +71,29 @@ pub(crate) fn paint_glyph(
     glyph: Glyph,
     color: egui::Color32,
 ) {
-    let center = rect.center();
-    // `rect` is the 24-unit glyph grid, not the 56-point touch target.
-    let scale = rect.width().min(rect.height()) / 24.0;
-    let point = |offset: egui::Vec2| center + offset * scale;
-    let stroke = egui::Stroke::new(1.8_f32 * scale, color);
-    let line = |a: egui::Vec2, b: egui::Vec2| {
-        painter.line_segment([point(a), point(b)], stroke);
+    use egui_phosphor::regular as icons;
+    let symbol = match glyph {
+        Glyph::Phone => icons::DEVICE_MOBILE,
+        Glyph::Window => icons::APP_WINDOW,
+        Glyph::Close => icons::X_CIRCLE,
+        Glyph::Clear => icons::X,
+        Glyph::Restore => icons::ARROW_COUNTER_CLOCKWISE,
+        Glyph::Undo => icons::ARROW_U_UP_LEFT,
+        Glyph::Settings => icons::GEAR,
+        Glyph::Pin => icons::PUSH_PIN_SIMPLE,
+        Glyph::Minus => icons::MINUS,
+        Glyph::Plus => icons::PLUS,
+        Glyph::ArrowLeft => icons::ARROW_LEFT,
+        Glyph::ArrowRight => icons::ARROW_RIGHT,
+        Glyph::Eye => icons::EYE,
     };
-    let polyline = |points: &[(f32, f32)]| {
-        painter.add(egui::Shape::line(
-            points
-                .iter()
-                .map(|&(x, y)| point(egui::vec2(x, y)))
-                .collect(),
-            stroke,
-        ));
-    };
-    match glyph {
-        Glyph::Settings => {
-            let step = std::f32::consts::TAU / 8.0;
-            let points = (0..8)
-                .flat_map(|tooth| {
-                    let center_angle = tooth as f32 * step;
-                    [-0.4_f32, -0.2, 0.2, 0.4].map(|offset| {
-                        let radius = if offset.abs() < 0.3 { 9.0 } else { 7.2 };
-                        let angle = center_angle + offset * step;
-                        point(egui::vec2(angle.cos(), angle.sin()) * radius)
-                    })
-                })
-                .collect();
-            painter.add(egui::Shape::closed_line(points, stroke));
-            painter.circle_stroke(center, 3.0 * scale, stroke);
-        }
-        Glyph::Phone => {
-            let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 19.0) * scale);
-            painter.rect_stroke(body, 2.5 * scale, stroke, egui::StrokeKind::Inside);
-            line(egui::vec2(-2.0, -6.5), egui::vec2(2.0, -6.5));
-            line(egui::vec2(-1.5, 6.5), egui::vec2(1.5, 6.5));
-        }
-        Glyph::Window => {
-            let body = egui::Rect::from_center_size(center, egui::vec2(19.0, 15.0) * scale);
-            painter.rect_stroke(body, 2.5 * scale, stroke, egui::StrokeKind::Inside);
-            line(egui::vec2(-9.5, -2.5), egui::vec2(9.5, -2.5));
-            for x in [-6.5, -3.5, -0.5] {
-                painter.circle_filled(point(egui::vec2(x, -5.5)), 0.55 * scale, color);
-            }
-        }
-        Glyph::Close => {
-            painter.circle_filled(center, 11.0 * scale, color);
-            let mark = egui::Stroke::new(1.8 * scale, egui::Color32::WHITE);
-            painter.line_segment(
-                [point(egui::vec2(-4.0, -4.0)), point(egui::vec2(4.0, 4.0))],
-                mark,
-            );
-            painter.line_segment(
-                [point(egui::vec2(-4.0, 4.0)), point(egui::vec2(4.0, -4.0))],
-                mark,
-            );
-        }
-        Glyph::Clear => {
-            line(egui::vec2(-4.5, -4.5), egui::vec2(4.5, 4.5));
-            line(egui::vec2(-4.5, 4.5), egui::vec2(4.5, -4.5));
-        }
-        Glyph::Restore => {
-            polyline(&[(-7.0, 2.0), (-7.0, -4.0), (-2.0, -4.0)]);
-            polyline(&[
-                (-7.0, -3.0),
-                (-4.0, -7.0),
-                (2.0, -7.0),
-                (7.0, -3.0),
-                (8.0, 2.0),
-                (5.0, 7.0),
-                (1.0, 8.0),
-            ]);
-        }
-        Glyph::Undo => {
-            polyline(&[
-                (8.0, 7.0),
-                (8.0, 3.0),
-                (7.0, 0.0),
-                (5.0, -2.0),
-                (2.0, -3.0),
-                (-6.0, -3.0),
-            ]);
-            polyline(&[(-6.0, -3.0), (-1.0, -8.0)]);
-            polyline(&[(-6.0, -3.0), (-1.0, 2.0)]);
-        }
-        Glyph::Pin | Glyph::PinFilled => {
-            let filled = matches!(glyph, Glyph::PinFilled);
-            let head = [(-10.5, -1.0), (-1.0, -10.5), (2.5, -7.0), (-7.0, 2.5)]
-                .into_iter()
-                .map(|(x, y)| point(egui::vec2(x, y)))
-                .collect();
-            if filled {
-                painter.add(egui::Shape::convex_polygon(head, color, stroke));
-            } else {
-                painter.add(egui::Shape::closed_line(head, stroke));
-            }
-            // The broad cap crosses the needle at an angle, making this read as
-            // a pushpin rather than the magnifier-like round head used before.
-            line(egui::vec2(-4.0, -4.0), egui::vec2(6.5, 6.5));
-            painter.add(egui::Shape::convex_polygon(
-                [(5.0, 5.0), (9.0, 9.0), (7.0, 10.5)]
-                    .into_iter()
-                    .map(|(x, y)| point(egui::vec2(x, y)))
-                    .collect(),
-                color,
-                egui::Stroke::NONE,
-            ));
-        }
-        Glyph::Minus => line(egui::vec2(-6.0, 0.0), egui::vec2(6.0, 0.0)),
-        Glyph::Plus => {
-            line(egui::vec2(-6.0, 0.0), egui::vec2(6.0, 0.0));
-            line(egui::vec2(0.0, -6.0), egui::vec2(0.0, 6.0));
-        }
-        Glyph::ArrowLeft => {
-            line(egui::vec2(6.0, 0.0), egui::vec2(-6.0, 0.0));
-            polyline(&[(-1.0, -5.0), (-6.0, 0.0), (-1.0, 5.0)]);
-        }
-        Glyph::ArrowRight => {
-            line(egui::vec2(-6.0, 0.0), egui::vec2(6.0, 0.0));
-            polyline(&[(1.0, -5.0), (6.0, 0.0), (1.0, 5.0)]);
-        }
-        Glyph::Eye => {
-            let eye: Vec<_> = (0..=12)
-                .map(|step| {
-                    let angle = std::f32::consts::PI * step as f32 / 12.0;
-                    point(egui::vec2(10.0 * angle.cos(), -6.0 * angle.sin()))
-                })
-                .chain((0..=12).map(|step| {
-                    let angle = std::f32::consts::PI * step as f32 / 12.0;
-                    point(egui::vec2(-10.0 * angle.cos(), 6.0 * angle.sin()))
-                }))
-                .collect();
-            painter.add(egui::Shape::closed_line(eye, stroke));
-            painter.circle_stroke(center, 2.5 * scale, stroke);
-        }
-    }
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        symbol,
+        egui::FontId::proportional(rect.height()),
+        color,
+    );
 }
 
 pub(crate) fn library_icon_control(
@@ -225,7 +109,7 @@ pub(crate) fn library_icon_control(
     let (_, rect) = ui.allocate_space(size);
     let response = ui.interact(rect, id, egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     let active = response.hovered() || response.has_focus() || response.is_pointer_button_down_on();
     let touch_control = size.x.min(size.y) >= theme::tokens::TOUCH_TARGET;
@@ -268,11 +152,7 @@ pub(crate) fn library_icon_control(
     paint_glyph(
         ui.painter(),
         egui::Rect::from_center_size(rect.center(), egui::vec2(icon_size, icon_size)),
-        if selected && matches!(glyph, Glyph::Pin) {
-            Glyph::PinFilled
-        } else {
-            glyph
-        },
+        glyph,
         if destructive && interactive {
             ui.visuals().error_fg_color
         } else if selected {
@@ -313,10 +193,12 @@ fn preview_content(ui: &mut egui::Ui) {
 }
 
 fn paint_magnifier(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32) {
-    ui.painter().circle_stroke(center, 4.5, (1.5, color));
-    ui.painter().line_segment(
-        [center + egui::vec2(3.5, 3.5), center + egui::vec2(7.0, 7.0)],
-        (1.5, color),
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        egui_phosphor::regular::MAGNIFYING_GLASS,
+        egui::FontId::proportional(16.0),
+        color,
     );
 }
 
@@ -463,7 +345,7 @@ fn action_pill(
     let (_, rect) = ui.allocate_space(egui::vec2(width, TARGET));
     let response = ui.interact(rect, id, egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     let capsule = rect.shrink2(egui::vec2(
         0.0,
@@ -522,11 +404,7 @@ fn action_pill(
         paint_glyph(
             ui.painter(),
             icon_rect,
-            if selected && matches!(glyph, Glyph::Pin) {
-                Glyph::PinFilled
-            } else {
-                glyph
-            },
+            glyph,
             icon_color,
         );
         content_left += icon_width + icon_gap;
@@ -573,7 +451,7 @@ fn app_button(
         ui.allocate_exact_size(egui::vec2(width.max(0.0), TARGET), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             ui.is_enabled(),
             selected,
             &app.name,
@@ -771,7 +649,7 @@ impl MobileLibraryUi {
                 palette.text_weak,
             );
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "搜索 App")
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "搜索 App")
             });
             if response.clicked() {
                 self.searching = true;
@@ -833,7 +711,8 @@ impl MobileLibraryUi {
         } else {
             let pinned = library.is_pinned(&app.app.app_id);
             let pin_label = if pinned { "已置顶" } else { "置顶" };
-            let [pin_width, new_width, quit_width] = app_action_widths(ui.available_width());
+            let available_width = ui.available_width();
+            let [pin_width, new_width, quit_width] = app_action_widths(available_width);
             if action_pill(
                 ui,
                 control_id("pin-app", app.pid),
@@ -953,8 +832,11 @@ impl MobileLibraryUi {
                         };
                         ui.add(egui::Label::new(explanation).wrap());
                     }
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space((content_width - actions_width).max(0.0));
+                    ui.horizontal(|ui| {
+                        let action_offset = (content_width - actions_width).max(0.0);
+                        if action_offset > 0.0 {
+                            ui.add_space(action_offset);
+                        }
                         self.app_actions(
                             ui,
                             app,
@@ -1059,7 +941,7 @@ impl MobileLibraryUi {
                         );
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 ui.is_enabled(),
                                 current,
                                 title(window),
@@ -1378,7 +1260,7 @@ impl MobileLibraryUi {
                         let pinned = library.is_pinned(&app.app_id);
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 ui.is_enabled(),
                                 format!(
                                     "{}{}{}",
@@ -1725,13 +1607,14 @@ impl MobileLibraryUi {
 
     pub fn show(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         library: &mut Library,
         state: &DeskState,
         palette: Palette,
         preview: bool,
         screen_label: &str,
     ) -> Option<LibraryAction> {
+        let ctx = &ui.ctx().clone();
         let placed = state.placed.as_ref().map(|placed| placed.window.key);
         if self
             .previous_view
@@ -1749,19 +1632,20 @@ impl MobileLibraryUi {
         self.validate(&apps, state);
         let mut action = None;
         let busy = !preview && state.work.is_some();
-        let landscape = ctx.screen_rect().width() > ctx.screen_rect().height();
+        let viewport = ctx.viewport_rect();
+        let landscape = viewport.width() > viewport.height();
         if preview || state.notice.is_none() {
             self.portrait_notice = None;
         }
         if !self.searching || busy {
-            egui::TopBottomPanel::top("library-navigation")
+            egui::Panel::top("library-navigation")
                 .frame(egui::Frame::default().fill(palette.bg).inner_margin(
                     egui::Margin::symmetric(
                         theme::tokens::PAGE_MARGIN as i8,
                         theme::tokens::SPACE_XS as i8,
                     ),
                 ))
-                .show(ctx, |ui| {
+                .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                     if !self.searching {
                         ui.add_enabled_ui(!busy, |ui| {
@@ -1777,7 +1661,7 @@ impl MobileLibraryUi {
                                         ui,
                                         control_id("return-placed", ()),
                                         "返回当前应用",
-                                        Glyph::Restore,
+                                        Glyph::ArrowLeft,
                                         palette,
                                     )
                                     .on_hover_text(&placed.window.app_name)
@@ -1798,7 +1682,7 @@ impl MobileLibraryUi {
                                 );
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
+                                        egui::Role::Button,
                                         ui.is_enabled(),
                                         if preview {
                                             format!("只读预览，点击切换屏幕 {screen_label}，拖动移动预览")
@@ -1928,7 +1812,7 @@ impl MobileLibraryUi {
                         bottom: theme::tokens::SPACE_M as i8,
                     }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 ui.add_enabled_ui(!busy, |ui| {
                     if self.searching {
@@ -1973,7 +1857,7 @@ impl MobileLibraryUi {
                                         theme::tokens::FONT_TOUCH_LABEL,
                                     ))
                                     .hint_text("搜索 App 或窗口")
-                                    .frame(false)
+                                    .frame(egui::Frame::NONE)
                                     .min_size(egui::vec2(0.0, 24.0)),
                             );
                             if !self.query.is_empty() {
@@ -1988,7 +1872,7 @@ impl MobileLibraryUi {
                                 );
                                 response.widget_info(|| {
                                     egui::WidgetInfo::labeled(
-                                        egui::WidgetType::Button,
+                                        egui::Role::Button,
                                         ui.is_enabled(),
                                         "清除搜索",
                                     )
@@ -2117,7 +2001,7 @@ impl MobileLibraryUi {
                                 .order(egui::Order::Foreground)
                                 .movable(false)
                                 .fixed_pos(scroll.inner_rect.left_top())
-                                .show(ctx, |ui| {
+                                .show(ui, |ui| {
                                     ui.set_width(scroll.inner_rect.width());
                                     egui::Frame::new()
                                         .fill(palette.bg)
@@ -2228,7 +2112,7 @@ mod tests {
             working_directory: None,
         };
         let draw = |events| {
-            ctx.run(
+            let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2237,12 +2121,12 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        app_button(ui, &app, "", None, 200.0, selected, theme::palette(false));
-                    });
+                |ui| {
+                    app_button(ui, &app, "", None, 200.0, selected, theme::palette(false));
                 },
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         if hovered {
             let _ = draw(Vec::new());
@@ -2252,7 +2136,7 @@ mod tests {
         } else {
             Vec::new()
         });
-        output
+        let fill = output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
@@ -2263,7 +2147,8 @@ mod tests {
                 }
                 _ => None,
             })
-            .expect("app row surface is rendered")
+            .expect("app row surface is rendered");
+        fill
     }
 
     #[test]
@@ -2321,23 +2206,26 @@ mod tests {
         preview: bool,
     ) -> (egui::FullOutput, Option<LibraryAction>) {
         let mut action = None;
-        let output = ctx.run(
+        let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
-            |ctx| {
+            |ui| {
+                let palette = crate::theme::palette(ui.visuals().dark_mode);
                 action = view.show(
-                    ctx,
+                    ui,
                     library,
                     state,
-                    crate::theme::palette(ctx.style().visuals.dark_mode),
+                    palette,
                     preview,
                     "Test screen",
                 );
             },
         );
+        // These interaction tests inspect geometry, not renderer uploads.
+        output.textures_delta.clear();
         (output, action)
     }
 
@@ -3498,6 +3386,8 @@ mod tests {
         let wheel = egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -6.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
             modifiers: egui::Modifiers::NONE,
         };
         frame(ctx, view, library, state, size, vec![wheel; 80]);
@@ -3669,6 +3559,8 @@ mod tests {
             vec![egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -400.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             }],
         );
@@ -3702,10 +3594,22 @@ mod tests {
         let sticky_area = ctx
             .memory(|memory| memory.area_rect(control_id("sticky-tabs", ())))
             .expect("pinned tabs create their overlay area");
-        assert_eq!(
-            sticky_area.min,
-            egui::pos2(theme::tokens::PAGE_MARGIN, 64.0)
-        );
+        let viewport_top = after
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.left() == 0.0
+                        && rect.rect.width() == size.x
+                        && rect.rect.bottom() == size.y =>
+                {
+                    Some(rect.rect.top())
+                }
+                _ => None,
+            })
+            .expect("portrait scroll viewport has a background surface");
+        assert_eq!(sticky_area.left(), theme::tokens::PAGE_MARGIN);
+        assert_eq!(sticky_area.top(), viewport_top);
         assert!(tabs_after.top() >= sticky_area.top() + theme::tokens::SPACE_M);
         assert!(
             tabs_after.top() < tabs_before.top() - 60.0,
@@ -3729,6 +3633,8 @@ mod tests {
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, 1000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
                     modifiers: egui::Modifiers::NONE,
                 },
             ],
@@ -3841,7 +3747,14 @@ mod tests {
             );
             let response = ctx.read_response(id).expect("tab remains accessible");
             assert!(response.has_focus());
-            let ring = response.rect.shrink2(egui::vec2(2.0, 3.0));
+            let track = egui::Rect::from_center_size(
+                response.rect.center(),
+                egui::vec2(response.rect.width(), 40.0),
+            );
+            let ring = egui::Rect::from_min_max(
+                egui::pos2(response.rect.left() + 2.0, track.top() + 2.0),
+                egui::pos2(response.rect.right() - 2.0, track.bottom() - 2.0),
+            );
             let color = theme::focus_stroke(theme::palette(dark)).color;
             assert!(
                 output.shapes.iter().any(|clipped| {

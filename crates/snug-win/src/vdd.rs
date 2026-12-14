@@ -318,7 +318,7 @@ impl PipeFile {
         let pipe = HANDLE(self.0.as_raw_handle());
         match start(pipe, &mut overlapped) {
             Ok(()) => {}
-            Err(error) if error.code() == windows::core::HRESULT::from_win32(ERROR_IO_PENDING.0) => {
+            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let milliseconds = remaining.as_millis().max(1).min(u128::from(u32::MAX - 1)) as u32;
                 let wait = unsafe { WaitForSingleObject(event, milliseconds) };

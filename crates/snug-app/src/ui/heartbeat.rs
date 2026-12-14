@@ -74,7 +74,8 @@ mod heartbeat_tests {
     #[test]
     fn heartbeat_keeps_native_wakes_running_without_an_egui_frame() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .drop_without_applying_deltas();
         let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let callbacks_for_ctx = callbacks.clone();
         ctx.set_request_repaint_callback(move |_| {

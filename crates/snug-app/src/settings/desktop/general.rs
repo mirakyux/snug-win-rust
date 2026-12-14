@@ -96,6 +96,8 @@ impl SettingsWindow {
             .on_hover_text("识别被控悬浮窗。建议提前建屏，连接后使用触控模式。");
         ui.checkbox(&mut cfg.sunlogin_enabled, "启用向日葵（实验性）");
         ui.weak("检测本机被控桌面会话，按手机屏设置建屏或收屏。");
+        ui.checkbox(&mut cfg.todesk_enabled, "启用 ToDesk（实验性）");
+        ui.weak("按 Windows 视频会话进程识别连接；真实连断、切屏和触摸仍待验证。");
     }
 
     fn desktop_driver_controls(&mut self, ui: &mut egui::Ui) {
@@ -163,12 +165,12 @@ impl SettingsWindow {
 
         ui.separator();
         ui.strong("开源信息");
-        ui.label("MIT License。参考 nicocart/snug-win 与 zephyr4123/snug。");
+        ui.label("MIT License。参考 nicocart/snug-win、zephyr4123/snug 和 Phosphor Icons。");
         ui.label("虚拟屏组件源自 MolotovCherry/virtual-display-rs。");
         if ui.add_enabled(!self.read_only, egui::Button::new("打开 GitHub 仓库")).clicked() {
             self.actions.push(SettingsAction::OpenRepository);
         }
-        ui.collapsing("随附字体许可与版权", |ui| {
+        ui.collapsing("随附字体与图标许可", |ui| {
             for (name, license) in [
                 (
                     "Hack-Regular",
@@ -190,6 +192,14 @@ impl SettingsWindow {
                     "emoji-icon-font",
                     include_str!("../../../assets/fonts/licenses/emoji-icon-font-mit-license.txt"),
                 ),
+                (
+                    "egui-phosphor — MIT",
+                    include_str!("../../../assets/fonts/licenses/egui-phosphor-MIT.txt"),
+                ),
+                (
+                    "Phosphor Icons — MIT",
+                    include_str!("../../../assets/fonts/licenses/Phosphor-Icons-MIT.txt"),
+                ),
             ] {
                 ui.collapsing(name, |ui| {
                     ui.add(egui::Label::new(egui::RichText::new(license).monospace()).wrap());
@@ -208,7 +218,7 @@ mod tests {
         crate::theme::apply(&ctx, false);
         let mut cfg = AppConfig::default();
         move |settings, events| {
-            ctx.run(
+            crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -217,8 +227,8 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    settings.show_desktop(ctx, &mut cfg);
+                |ui| {
+                    settings.show_desktop(ui, &mut cfg);
                 },
             )
         }

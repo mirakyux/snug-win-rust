@@ -21,8 +21,8 @@ struct Drag {
 
 pub struct Shots {
     inner: Screenshots,
-    /// 当前预览图的纹理，跟着 `CapturedImage` 的 PNG 换（用 PNG 长度+首字节做粗判足够）。
-    texture: Option<(usize, egui::TextureHandle)>,
+    /// 当前预览图的纹理，跟着截图内容换，避免同长度的新截图误用旧纹理。
+    texture: Option<(snug_core::CapturedImage, egui::TextureHandle)>,
     drag: Drag,
 }
 
@@ -56,11 +56,11 @@ impl Shots {
     pub fn show(&mut self, ctx: &egui::Context) {
         let Some(overlay) = self.inner.overlay().cloned() else { return };
 
-        egui::Area::new(egui::Id::new("snug-screenshot-overlay"))
+        egui::Area::new(egui::Id::unique("snug-screenshot-overlay"))
             .order(egui::Order::Foreground)
             .interactable(true)
             .show(ctx, |ui| {
-                let screen = ctx.screen_rect();
+                let screen = ctx.viewport_rect();
                 egui::Frame::default()
                     .fill(egui::Color32::from_black_alpha(210))
                     .show(ui, |ui| {
@@ -143,9 +143,8 @@ impl Shots {
         image: &snug_core::CapturedImage,
         screen: egui::Rect,
     ) -> egui::Rect {
-        let key = image.png.len();
         let texture = match &self.texture {
-            Some((len, texture)) if *len == key => texture.clone(),
+            Some((cached, texture)) if cached == image => texture.clone(),
             _ => {
                 let loaded = snug_win::screenshot::decode_png(&image.png).and_then(|pixels| {
                     let size = [pixels.width.max(1) as usize, pixels.height.max(1) as usize];
@@ -156,17 +155,14 @@ impl Shots {
                         .collect();
                     Some(ctx.load_texture(
                         "snug-shot-preview",
-                        egui::ColorImage {
-                            size,
-                            pixels: color,
-                            source_size: egui::Vec2::new(size[0] as f32, size[1] as f32),
-                        },
+                        egui::ColorImage::new(size, color)
+                            .with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
                         egui::TextureOptions::LINEAR,
                     ))
                 });
                 match loaded {
                     Some(texture) => {
-                        self.texture = Some((key, texture.clone()));
+                        self.texture = Some((image.clone(), texture.clone()));
                         texture
                     }
                     None => {

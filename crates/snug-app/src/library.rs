@@ -294,7 +294,7 @@ impl Library {
                 .collect();
             ctx.load_texture(
                 format!("app-icon-{key}"),
-                egui::ColorImage { size, pixels, source_size: egui::Vec2::new(size[0] as f32, size[1] as f32) },
+                egui::ColorImage::new(size, pixels).with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
                 egui::TextureOptions::LINEAR,
             )
         });
@@ -348,18 +348,13 @@ pub(crate) fn paint_pin_badge(ui: &egui::Ui, icon_rect: egui::Rect) {
     let palette = crate::theme::palette(ui.visuals().dark_mode);
     let center = egui::pos2(icon_rect.right() - 3.0, icon_rect.top() + 3.0);
     ui.painter().circle_filled(center, 6.0, palette.tint);
-    paint_check(ui.painter(), center, 0.6, palette.bg);
-}
-
-fn paint_check(painter: &egui::Painter, center: egui::Pos2, scale: f32, color: egui::Color32) {
-    painter.add(egui::Shape::line(
-        vec![
-            center + egui::vec2(-4.0, 0.0) * scale,
-            center + egui::vec2(-1.0, 3.0) * scale,
-            center + egui::vec2(4.5, -3.0) * scale,
-        ],
-        egui::Stroke::new(1.8_f32 * scale, color),
-    ));
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        egui_phosphor::regular::CHECK,
+        egui::FontId::proportional(8.0),
+        palette.bg,
+    );
 }
 
 impl LibraryView {
@@ -469,14 +464,16 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = snug_core::desk::DeskState::default();
         state.borrowed.insert(window);
-        let _ = ctx.run(Default::default(), |ctx| {
-            dock.show(ctx, &mut library, here, &state, false);
-        });
+        ctx.run_ui(Default::default(), |ui| {
+            dock.show(ui, &mut library, here, &state, false);
+        })
+        .drop_without_applying_deltas();
         assert!(library.location(window).is_some());
         state.borrowed.clear();
-        let _ = ctx.run(Default::default(), |ctx| {
-            dock.show(ctx, &mut library, here, &state, false);
-        });
+        ctx.run_ui(Default::default(), |ui| {
+            dock.show(ui, &mut library, here, &state, false);
+        })
+        .drop_without_applying_deltas();
         assert!(library.location(window).is_none());
         library.poll();
         assert!(library.location(window).is_none());

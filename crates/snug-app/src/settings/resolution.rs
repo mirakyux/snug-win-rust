@@ -160,7 +160,12 @@ pub(super) fn clarity_controls(
             }
             if let Some(native) = native {
                 let button = format!("最清晰 · {} × {}（按机型）", native.width, native.height);
-                if ui.selectable_label(current == native, button).clicked() && current != native {
+                let response = ui
+                    .add_sized(
+                        [ui.available_width(), super::tokens::TOUCH_TARGET],
+                        egui::Button::selectable(current == native, button).wrap(),
+                    );
+                if response.clicked() && current != native {
                     current = native;
                     draft.fill_size(current);
                     draft.scale_basis = Some((basis, current));
@@ -212,7 +217,7 @@ mod tests {
             let mut draft = ResolutionDraft::from_screen(&screen);
             draft.fit_remote = Some(FitRemote::RustDesk);
             let mut frame = |events| {
-                ctx.run(
+                crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -221,8 +226,8 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
                             remote_controls(ui, &mut draft, &screen, viewport);
                         });
                     },

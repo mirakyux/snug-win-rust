@@ -378,6 +378,7 @@ pub(crate) fn verify_task_acl(task: &IRegisteredTask, sid: &str) -> io::Result<(
                     (OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION).0 as i32,
                 )
                 .map_err(windows_error)?
+                .display()
                 .to_string(),
         )?;
         require_acl(&descriptor, &task_acl(sid))?;
@@ -416,7 +417,7 @@ fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Resu
         let actions = definition.Actions().map_err(windows_error)?;
         let mut action_count = 0;
         actions.Count(&mut action_count).map_err(windows_error)?;
-        if user.to_string() != sid
+        if user.display().to_string() != sid
             || logon != TASK_LOGON_INTERACTIVE_TOKEN
             || level != TASK_RUNLEVEL_HIGHEST
             || trigger_count != 0
@@ -438,10 +439,12 @@ fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Resu
             .WorkingDirectory(&mut working)
             .map_err(windows_error)?;
         if !path
+            .display()
             .to_string()
             .eq_ignore_ascii_case(path_text(executable)?)
-            || arguments.to_string() != HELPER_ARGUMENTS
+            || arguments.display().to_string() != HELPER_ARGUMENTS
             || !working
+                .display()
                 .to_string()
                 .eq_ignore_ascii_case(path_text(executable.parent().unwrap())?)
         {

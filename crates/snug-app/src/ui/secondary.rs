@@ -165,8 +165,9 @@ impl PhoneHomeApp {
             let label = crate::controller::screen_label(&screen);
 
             // eframe calls raw_input_hook for deferred viewports, but skips it for immediate ones.
-            ctx.show_viewport_deferred(viewport, builder, move |child, class| {
-                if class == egui::ViewportClass::Embedded {
+            ctx.show_viewport_deferred(viewport, builder, move |ui, class| {
+                let child = ui.ctx().clone();
+                if class == egui::ViewportClass::Immediate {
                     return;
                 }
                 let mut pane = pane.lock().expect("secondary pane");
@@ -202,7 +203,7 @@ impl PhoneHomeApp {
 
                 if pane.picker_open {
                     if let Some((screens, matched)) = &picker
-                        && let Some(choice) = screen_picker(child, screens.clone(), Some(&screen.id), matched.as_deref())
+                        && let Some(choice) = screen_picker(ui, screens.clone(), Some(&screen.id), matched.as_deref())
                     {
                         pane.choose_screen(choice, &screen);
                         child.request_repaint_of(egui::ViewportId::ROOT);
@@ -210,24 +211,24 @@ impl PhoneHomeApp {
                     return;
                 }
                 if pane.settings.is_open() {
-                    settings.show_secondary_settings(child, &mut pane.settings);
+                    settings.show_secondary_settings(ui, &mut pane.settings);
                     return;
                 }
 
                 let action = if computer {
                     pane.mobile.hide();
                     pane.computer.screen_name.clone_from(&label);
-                    pane.computer.show(child, &mut library.lock().expect("library"), full, &state, false)
+                    pane.computer.show(ui, &mut library.lock().expect("library"), full, &state, false)
                 } else if pane.shots.is_open() {
                     pane.mobile.hide();
-                    pane.shots.show(child);
+                    pane.shots.show(&child);
                     None
                 } else if showing_bar {
                     pane.mobile.hide();
                     let constrained = matches!(state.notice, Some(snug_core::desk::DeskNotice::WindowTooLarge { .. }));
                     let mut action = None;
                     egui::CentralPanel::default().frame(crate::theme::home_bar_frame(palette))
-                        .show(child, |ui| {
+                        .show(ui, |ui| {
                             ui.add_enabled_ui(state.work.is_none(), |ui| {
                                 action = return_bar(ui, screenshot, constrained, state.placed.as_ref(), palette);
                             });
@@ -239,7 +240,7 @@ impl PhoneHomeApp {
                     None
                 } else {
                     pane.computer.hide();
-                    pane.mobile.show(child, &mut library.lock().expect("library"), &state, palette, false, &label)
+                    pane.mobile.show(ui, &mut library.lock().expect("library"), &state, palette, false, &label)
                         .map(ComputerAction::Library)
                 };
                 if let Some(action) = action {
@@ -316,14 +317,16 @@ mod tests {
                 ..Default::default()
             };
             raw.viewports.entry(viewport).or_default().parent = Some(egui::ViewportId::ROOT);
-            ctx.run(raw, |ctx| {
+            let mut output = ctx.run_ui(raw, |ui| {
                 if pane.picker_open && let Some(choice) = screen_picker(
-                    ctx, (1..=4).map(|n| (n.to_string(), format!("屏幕 {n}"))).collect(),
+                    ui, (1..=4).map(|n| (n.to_string(), format!("屏幕 {n}"))).collect(),
                     Some("2"), Some("4"),
                 ) {
                     pane.choose_screen(choice, &screen);
                 }
-            })
+            });
+            output.textures_delta.clear();
+            output
         };
         let click = |pane: &mut SecondaryPane, label: &str| {
             open(pane);

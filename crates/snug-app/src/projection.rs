@@ -317,10 +317,11 @@ impl Projection {
     }
 
     /// Returns true when the user navigates back to desktop settings.
-    pub(crate) fn show(&mut self, ctx: &egui::Context, display_id: Option<u32>) -> bool {
-        self.refresh(ctx, display_id);
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui, display_id: Option<u32>) -> bool {
+        let ctx = ui.ctx().clone();
+        self.refresh(&ctx, display_id);
         let mut back = false;
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 back = ui.button("返回屏幕设置").clicked();
                 ui.heading("虚拟屏投影");
@@ -373,12 +374,12 @@ impl Projection {
                     captured_at: frame.captured_at,
                     queued_at: Instant::now(),
                 };
-                worker.pending_click = worker.send(ctx, id, Work::Click(click));
+                worker.pending_click = worker.send(&ctx, id, Work::Click(click));
                 self.click_failed = !worker.pending_click;
             }
         });
         if !back {
-            self.request_frame(ctx);
+            self.request_frame(&ctx);
         }
         back
     }
@@ -406,7 +407,7 @@ fn projection_compares_frames_before_uploading_another_texture() {
     let changed = cache.color_image(PixelImage::new(1, 1, vec![21, 40, 60, 255]).unwrap());
     assert!(Arc::ptr_eq(&first, &same));
     assert!(!Arc::ptr_eq(&same, &changed));
-    assert_eq!(changed.pixels, [egui::Color32::from_rgb(21, 40, 60)]);
+    assert_eq!(changed.pixels(), [egui::Color32::from_rgb(21, 40, 60)]);
 }
 
 #[cfg(test)]

@@ -44,7 +44,7 @@ cargo clippy --workspace --all-targets --offline -- -D clippy::correctness -D cl
 
 | 发现 | 问题 | 修法 |
 | --- | --- | --- |
-| `incompatible_msrv` | 声明 `rust-version = 1.85`，但单实例锁用了 `File::try_lock`（1.89 稳定）——别人按 1.85 装不上 | 提到 **1.89**，并写明原因 |
+| `incompatible_msrv` | 单实例锁要求 Rust 1.89，当前 eframe 0.38 要求 Rust 1.95 | 声明 **1.95**，以覆盖 GUI 依赖的最低版本 |
 | `if_same_then_else`（两处） | `Math.Round` 的银行家舍入在 `display.rs` 与 `screenshot.rs` 各抄了一遍，两个分支返回同值 | 合并条件（语义不变），并让 `screenshot` re-export `display` 的实现，只留一份 |
 | `items_after_test_module` 等结构项 | 目前无害 | 记着，动那个文件时顺手挪 |
 

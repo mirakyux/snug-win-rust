@@ -16,6 +16,7 @@ enum Remote {
     Sunlogin,
     AskLink,
     RustDesk,
+    ToDesk,
 }
 
 impl Remote {
@@ -26,6 +27,7 @@ impl Remote {
             "sunlogin" => Some(Self::Sunlogin),
             "asklink" => Some(Self::AskLink),
             "rustdesk" => Some(Self::RustDesk),
+            "todesk" => Some(Self::ToDesk),
             _ => None,
         }
     }
@@ -37,6 +39,7 @@ impl Remote {
             Self::Sunlogin => "向日葵",
             Self::AskLink => "连连控",
             Self::RustDesk => "RustDesk",
+            Self::ToDesk => "ToDesk",
         }
     }
 }
@@ -73,6 +76,7 @@ if($versions.Count -eq 1){ "process=$($versions[0])" }
         }
         Remote::AskLink => r"^(连连控|AskLink)(\s|$)",
         Remote::RustDesk => r"^RustDesk(\s|$)",
+        Remote::ToDesk => r"^ToDesk(\s|$)",
     };
     let out = Command::new(snug_win::system_paths::powershell()?)
         .args(["-NoProfile", "-NonInteractive", "-Command", QUERY])
@@ -85,6 +89,7 @@ if($versions.Count -eq 1){ "process=$($versions[0])" }
                 Remote::Sunlogin => "SunloginClient",
                 Remote::AskLink => "AskLink",
                 Remote::RustDesk => "rustdesk",
+                Remote::ToDesk => "ToDesk",
             },
         )
         .creation_flags(0x0800_0000)
@@ -116,6 +121,7 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
             "1.5.3",
             "普通版只读会话协议及 TangSY 画布扩展，尚未完成远端设备实测",
         )),
+        Remote::ToDesk => Some(("5.2.3.0", "上游 Windows 进程标记源码，真实连接尚待验证")),
         _ => None,
     };
     if let Some((version, evidence)) = reference {
@@ -207,6 +213,18 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
             }
             !matches!(sample, SessionSample::Unavailable)
         }
+        Remote::ToDesk => {
+            use snug_win::todesk::ToDeskActivity;
+            let activity = snug_win::todesk::sample();
+            let message = match activity {
+                ToDeskActivity::Active => "当前 Windows 会话观察到 ToDesk 视频会话进程",
+                ToDeskActivity::Idle => "当前 Windows 会话发现 ToDesk，但无视频会话",
+                ToDeskActivity::Absent => "当前 Windows 会话未发现 ToDesk 进程",
+                ToDeskActivity::Unknown => "当前进程信息不足以判断 ToDesk 会话",
+            };
+            writeln!(out, "会话：{message}")?;
+            matches!(activity, ToDeskActivity::Active | ToDeskActivity::Idle)
+        }
     };
     let historical = history::write(remote, detailed, out)?;
     Ok(seen || historical || matches!(installation, Ok((Some(_),_))))
@@ -219,12 +237,12 @@ fn running(present: bool) -> &'static str {
 pub fn run(args: &[String]) -> i32 {
     let [mode, name] = args else {
         eprintln!(
-            "用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin|rustdesk"
+            "用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin|rustdesk|todesk"
         );
         return 2;
     };
     let Some(remote) = Remote::parse(name) else {
-        eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin、rustdesk");
+        eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin、rustdesk、todesk");
         return 2;
     };
     let detailed = mode == "--dump-remote";
@@ -261,6 +279,7 @@ mod tests {
         assert_eq!(Remote::parse("asklink"), Some(Remote::AskLink));
         assert_eq!(Remote::parse("sunlogin"), Some(Remote::Sunlogin));
         assert_eq!(Remote::parse("RustDesk"), Some(Remote::RustDesk));
+        assert_eq!(Remote::parse("ToDesk"), Some(Remote::ToDesk));
         assert_eq!(Remote::parse("all"), None);
     }
 }

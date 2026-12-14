@@ -47,7 +47,7 @@ fn screen_behavior_controls(ui: &mut egui::Ui, screen: &mut ScreenConfig) -> boo
     };
     let (_, clicked) = crate::theme::segmented_control(
         ui,
-        egui::Id::new(("settings", "screen-behavior")),
+        egui::Id::unique(("settings", "screen-behavior")),
         &["按设备", "触摸", "桌面"],
         selected,
         None,
@@ -98,7 +98,7 @@ fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
     let labels = PHONE_SCREEN_MODES.map(phone_screen_mode_label);
     let (_, clicked) = crate::theme::segmented_control(
         ui,
-        egui::Id::new(("settings", "phone-screen-mode")),
+        egui::Id::unique(("settings", "phone-screen-mode")),
         &labels,
         selected,
         None,
@@ -119,7 +119,7 @@ fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
 }
 
 fn touch_zoom_control_id(device: &str, direction: &str) -> egui::Id {
-    egui::Id::new(("settings", "touch-zoom", device, direction))
+    egui::Id::unique(("settings", "touch-zoom", device, direction))
 }
 
 fn touch_zoom_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
@@ -468,6 +468,7 @@ pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
         || before.windows_primary_screen != after.windows_primary_screen
         || before.rustdesk_enabled != after.rustdesk_enabled
         || before.sunlogin_enabled != after.sunlogin_enabled
+        || before.todesk_enabled != after.todesk_enabled
         || before.uu_background_wait != after.uu_background_wait
     {
         return ChangeImpact::Screens;
@@ -674,13 +675,13 @@ impl ResolutionDraft {
         let direction = candidate.map_or(fallback, ScreenResolution::orientation);
         let suggested = ScreenResolution::for_device(device, direction);
         let label = format!("填入机型建议 · {} × {}", suggested.width, suggested.height);
-        if ui
-            .add_enabled(
-                candidate != Some(suggested),
-                egui::Button::new(label).min_size(egui::vec2(0.0, target_height)),
+        let response = ui.add_enabled_ui(candidate != Some(suggested), |ui| {
+            ui.add_sized(
+                [ui.available_width(), target_height],
+                egui::Button::new(label).wrap(),
             )
-            .clicked()
-        {
+        });
+        if response.inner.clicked() {
             self.fill_size(suggested);
         }
     }
@@ -840,7 +841,7 @@ pub(super) fn screen_list_row(
     };
     let description = format!("编辑屏幕设置：{}，{}", screen.name, summary);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, description.clone())
+        egui::WidgetInfo::labeled(egui::Role::Button, true, description.clone())
     });
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(rect, radius, palette.card_hover);
@@ -941,7 +942,7 @@ pub(super) fn screen_resolution_editor(
                 );
                 let response = ui.interact(
                     rect,
-                    egui::Id::new((
+                    egui::Id::unique((
                         "settings",
                         if target_height >= tokens::TOUCH_TARGET {
                             "mobile"
@@ -964,7 +965,7 @@ pub(super) fn screen_resolution_editor(
                 );
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         ui.is_enabled(),
                         apply_label,
                     )
@@ -992,7 +993,7 @@ pub(super) fn screen_resolution_editor(
 
             let default = crate::mobile_library::library_icon_control(
                 ui,
-                egui::Id::new((
+                egui::Id::unique((
                     "settings",
                     if target_height >= tokens::TOUCH_TARGET {
                         "mobile"
@@ -1018,7 +1019,7 @@ pub(super) fn screen_resolution_editor(
             if draft.has_pending_changes(screen) {
                 let undo = crate::mobile_library::library_icon_control(
                     ui,
-                    egui::Id::new((
+                    egui::Id::unique((
                         "settings",
                         if target_height >= tokens::TOUCH_TARGET {
                             "mobile"
@@ -1343,21 +1344,21 @@ impl SettingsWindow {
     }
 
     /// 屏幕内的设置铺满当前视口，桌面设置另用侧栏布局。
-    pub fn show(&mut self, ctx: &egui::Context, cfg: &mut AppConfig) -> SettingsOutcome {
-        self.show_on_surface(ctx, cfg, false)
+    pub fn show(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) -> SettingsOutcome {
+        self.show_on_surface(ui, cfg, false)
     }
 
-    pub fn show_desktop(&mut self, ctx: &egui::Context, cfg: &mut AppConfig) -> SettingsOutcome {
-        self.show_on_surface(ctx, cfg, true)
+    pub fn show_desktop(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) -> SettingsOutcome {
+        self.show_on_surface(ui, cfg, true)
     }
 
-    pub fn show_update_only(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    pub fn show_update_only(&mut self, ui: &mut egui::Ui) {
+        egui::CentralPanel::default().show(ui, |ui| {
             Self::card(ui, "软件更新", |ui| self.update_controls(ui));
         });
     }
 
-    fn show_on_surface(&mut self, ctx: &egui::Context, cfg: &mut AppConfig, desktop: bool) -> SettingsOutcome {
+    fn show_on_surface(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, desktop: bool) -> SettingsOutcome {
         if !self.open {
             return SettingsOutcome::Idle;
         }
@@ -1365,9 +1366,9 @@ impl SettingsWindow {
         let mut edited = cfg.clone();
 
         if desktop {
-            self.desktop_layout(ctx, &mut edited);
+            self.desktop_layout(ui, &mut edited);
         } else {
-            self.show_mobile(ctx, &mut edited);
+            self.show_mobile(ui, &mut edited);
         }
 
         if !self.open {
@@ -1385,15 +1386,15 @@ impl SettingsWindow {
 
     // -----------------------------------------------------------------------
 
-    fn show_mobile(&mut self, ctx: &egui::Context, cfg: &mut AppConfig) {
-        let palette = crate::theme::palette(ctx.style().visuals.dark_mode);
-        egui::TopBottomPanel::top("snug-mobile-settings-header")
+    fn show_mobile(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        egui::Panel::top("snug-mobile-settings-header")
             .frame(
                 egui::Frame::default()
                     .fill(palette.bg)
                     .inner_margin(egui::Margin::symmetric(tokens::PAGE_MARGIN as i8, tokens::SPACE_S as i8)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let live_screen = self.on_screen_detail.is_some();
                     let back_to_screen = live_screen && self.tab != SettingsTab::Screens;
@@ -1406,7 +1407,7 @@ impl SettingsWindow {
                     };
                     if crate::mobile_library::library_icon_control(
                         ui,
-                        egui::Id::new(("settings", "mobile", "back")),
+                        egui::Id::unique(("settings", "mobile", "back")),
                         back_label,
                         crate::mobile_library::Glyph::ArrowLeft,
                         palette,
@@ -1445,7 +1446,7 @@ impl SettingsWindow {
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(palette.bg).inner_margin(tokens::PAGE_MARGIN))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 // Touch settings keep the original 56pt hit areas, while a
                 // slightly tighter text scale leaves more room for the actual
@@ -1475,7 +1476,7 @@ impl SettingsWindow {
         let accented = self.update.has_update_dot().then_some(2);
         let (_, clicked) = crate::theme::segmented_control(
             ui,
-            egui::Id::new(("settings", "navigation")),
+            egui::Id::unique(("settings", "navigation")),
             &labels,
             selected,
             accented,
@@ -1514,8 +1515,9 @@ impl SettingsWindow {
         if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
+        let content_width = ui.available_width();
         scroll.show(ui, |ui| {
-            ui.set_max_width(ui.available_width());
+            ui.set_max_width(content_width);
             match self.tab {
                 SettingsTab::Screens => self.page_screens(ui, cfg),
                 SettingsTab::Gestures => self.page_gestures(ui, cfg),
@@ -1587,7 +1589,7 @@ impl SettingsWindow {
             response.mark_changed();
         }
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *checked, title)
+            egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *checked, title)
         });
         let track = egui::Rect::from_center_size(
             rect.right_center() - egui::vec2(track_size.x * 0.5, 0.0),
@@ -1660,7 +1662,7 @@ impl SettingsWindow {
                 .expect("every theme mode has a visible option");
             let (_, clicked) = crate::theme::segmented_control(
                 ui,
-                egui::Id::new(("settings", "theme")),
+                egui::Id::unique(("settings", "theme")),
                 &["浅色", "深色", "跟随系统"],
                 selected,
                 None,
@@ -1810,7 +1812,7 @@ impl SettingsWindow {
             let add = ui.add_enabled_ui(screens.len() < ScreenConfig::LIMIT, |ui| {
                 crate::mobile_library::library_icon_control(
                     ui,
-                    egui::Id::new(("settings", "mobile", "add-screen")),
+                    egui::Id::unique(("settings", "mobile", "add-screen")),
                     "添加屏幕",
                     crate::mobile_library::Glyph::Plus,
                     palette,
@@ -1825,7 +1827,7 @@ impl SettingsWindow {
             }
             if crate::mobile_library::library_icon_control(
                 ui,
-                egui::Id::new(("settings", "mobile", "preview-screen")),
+                egui::Id::unique(("settings", "mobile", "preview-screen")),
                 "预览界面",
                 crate::mobile_library::Glyph::Eye,
                 palette,
@@ -2198,7 +2200,7 @@ impl SettingsWindow {
         let palette = crate::theme::palette(ui.visuals().dark_mode);
         let (_, clicked) = crate::theme::segmented_control(
             ui,
-            egui::Id::new(("settings", "new-screen-kind")),
+            egui::Id::unique(("settings", "new-screen-kind")),
             &["手机", "平板", "电脑"],
             selected,
             None,
@@ -2565,7 +2567,7 @@ impl SettingsWindow {
                 .small()
                 .weak(),
         );
-        ui.collapsing("随附字体许可与版权", |ui| {
+        ui.collapsing("随附字体与图标许可", |ui| {
             for (name, license) in [
                 (
                     "Hack-Regular",
@@ -2587,6 +2589,14 @@ impl SettingsWindow {
                     "emoji-icon-font",
                     include_str!("../assets/fonts/licenses/emoji-icon-font-mit-license.txt"),
                 ),
+                (
+                    "egui-phosphor — MIT",
+                    include_str!("../assets/fonts/licenses/egui-phosphor-MIT.txt"),
+                ),
+                (
+                    "Phosphor Icons — MIT",
+                    include_str!("../assets/fonts/licenses/Phosphor-Icons-MIT.txt"),
+                ),
             ] {
                 ui.label(egui::RichText::new(name).strong());
                 egui::ScrollArea::vertical()
@@ -2607,7 +2617,64 @@ impl SettingsWindow {
 }
 
 #[cfg(test)]
+fn test_frame(
+    ctx: &egui::Context,
+    mut input: egui::RawInput,
+    draw: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    if let Some(rect) = input.screen_rect {
+        let viewport = input.viewports.entry(input.viewport_id).or_default();
+        viewport.inner_rect = Some(rect);
+        viewport.outer_rect = Some(rect);
+    }
+    let mut output = ctx.run_ui(input, draw);
+    // These interaction tests inspect shapes and responses without a renderer.
+    output.textures_delta.clear();
+    output
+}
+
+#[cfg(test)]
 mod tests {
+
+    #[test]
+    fn desktop_screen_list_heading_is_aligned_with_its_actions() {
+        let ctx = egui::Context::default();
+        crate::embedded_fonts::install(&ctx).unwrap();
+        crate::theme::apply(&ctx, false);
+        let mut window = SettingsWindow::new();
+        window.select_tab(SettingsTab::Screens);
+        window.open();
+        let mut cfg = standard().sanitize();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080.0, 900.0));
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = crate::settings::test_frame(&ctx,
+                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                |ui| { window.show_desktop(ui, &mut cfg); },
+            );
+        }
+        let configured_heading = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "已配置屏幕" => {
+                Some(drawn_bounds(&shape.shape))
+            }
+            _ => None,
+        }).expect("screen list has a distinct heading");
+        let page_titles = output.shapes.iter().filter(|shape| match &shape.shape {
+            egui::Shape::Text(text) => {
+                text.galley.text() == "屏幕" && drawn_bounds(&shape.shape).left() > 140.0
+            }
+            _ => false,
+        }).count();
+        assert_eq!(page_titles, 1, "the page title is not repeated in its list");
+        for id in ["add-screen", "preview-screen"] {
+            let button = ctx.read_response(egui::Id::unique(("settings", "desktop", id)))
+                .expect("screen action is rendered").rect;
+            assert!(
+                (configured_heading.center().y - button.center().y).abs() <= 2.0,
+                "heading and action should share a center line: heading={configured_heading:?}, action={button:?}"
+            );
+        }
+    }
 
     #[test]
     fn display_diagnostics_button_starts_capture_and_can_stop_it_before_saving() {
@@ -2735,7 +2802,7 @@ mod tests {
                 }),
             );
             let mut frame = |window: &mut SettingsWindow, events| {
-                ctx.run(
+                crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -2744,11 +2811,11 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
+                    |ui| {
                         if desktop {
-                            window.show_desktop(ctx, &mut cfg);
+                            window.show_desktop(ui, &mut cfg);
                         } else {
-                            window.show(ctx, &mut cfg);
+                            window.show(ui, &mut cfg);
                         }
                     },
                 )
@@ -2828,7 +2895,7 @@ mod tests {
     ) -> egui::FullOutput {
         let mut output = egui::FullOutput::default();
         for _ in 0..3 {
-            output = ctx.run(
+            output = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2836,8 +2903,8 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, cfg);
+                |ui| {
+                    window.show(ui, cfg);
                 },
             );
         }
@@ -3015,7 +3082,7 @@ mod tests {
         for desktop in [false, true] {
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx, desktop);
-            ctx.style_mut(|style| style.animation_time = 0.0);
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             let mut window = SettingsWindow::new();
             window.open();
             let mut cfg = standard().sanitize();
@@ -3025,7 +3092,7 @@ mod tests {
             window.status.windows_primary_status = Some("当前驱动无法确认目标屏幕".into());
             let width = if desktop { 760.0 } else { 320.0 };
             let mut frame = |cfg: &mut AppConfig, events| {
-                ctx.run(
+                crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -3034,11 +3101,11 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
+                    |ui| {
                         if desktop {
-                            window.show_desktop(ctx, cfg);
+                            window.show_desktop(ui, cfg);
                         } else {
-                            window.show(ctx, cfg);
+                            window.show(ui, cfg);
                         }
                     },
                 )
@@ -3123,13 +3190,13 @@ mod tests {
     fn narrow_screen_list_precedes_collapsed_windows_specific_controls() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
-        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         let mut window = SettingsWindow::new();
         window.open();
         let mut cfg = standard().sanitize();
         let before = cfg.clone();
         let mut frame = |events: Vec<egui::Event>| {
-            ctx.run(
+            crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -3138,8 +3205,8 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, &mut cfg);
+                |ui| {
+                    window.show(ui, &mut cfg);
                 },
             )
         };
@@ -3192,7 +3259,7 @@ mod tests {
         for desktop in [true, false] {
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx, desktop);
-            ctx.style_mut(|style| style.animation_time = 0.0);
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             let mut window = SettingsWindow::new();
             window.open();
             window.select_tab(if desktop {
@@ -3203,12 +3270,12 @@ mod tests {
             let mut cfg = standard().sanitize();
             let before = cfg.clone();
             let width = if desktop { 760.0 } else { 320.0 };
-            let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
+            let mut frame = |cfg: &mut AppConfig, events| crate::settings::test_frame(&ctx,egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1800.0))),
                 events,
                 ..Default::default()
-            }, |ctx| {
-                if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+            }, |ui| {
+                if desktop { window.show_desktop(ui, cfg); } else { window.show(ui, cfg); }
             });
             if desktop {
                 for (label, index) in [(zoom_label(0), 0), (zoom_label(1), 0)] {
@@ -3304,7 +3371,7 @@ mod tests {
     fn opening_diagnostics_scrolls_to_that_section_but_general_starts_at_top() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
-        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         let mut window = SettingsWindow::new();
         window.open();
         window.select_tab(SettingsTab::Home);
@@ -3312,7 +3379,7 @@ mod tests {
         let render = |window: &mut SettingsWindow, cfg: &mut AppConfig| {
             let mut output = egui::FullOutput::default();
             for _ in 0..4 {
-                output = ctx.run(
+                output = crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -3320,8 +3387,8 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |ctx| {
-                        window.show(ctx, cfg);
+                    |ui| {
+                        window.show(ui, cfg);
                     },
                 );
             }
@@ -3377,7 +3444,7 @@ mod tests {
         for desktop in [false, true] {
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx, false);
-            ctx.style_mut(|style| style.animation_time = 0.0);
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             let width = if desktop { 760.0 } else { 320.0 };
             let mut cfg = standard().sanitize();
             let before = cfg.clone();
@@ -3385,27 +3452,52 @@ mod tests {
             window.open();
             window.screen_detail = Some(cfg.effective_screens()[0].id.clone());
             let mut frame = |cfg: &mut AppConfig, events: Vec<egui::Event>| {
-                ctx.run(
+                crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1800.0))),
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
-                        if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+                    |ui| {
+                        if desktop { window.show_desktop(ui, cfg); } else { window.show(ui, cfg); }
                     },
                 )
             };
             let mut click = |cfg: &mut AppConfig, label: &str| {
                 let _ = frame(cfg, vec![]);
-                let output = frame(cfg, vec![]);
-                let overflow = output.shapes.iter()
-                    .map(|shape| drawn_bounds(&shape.shape).right()).fold(0.0_f32, f32::max);
-                assert!(overflow <= width + 1.0, "{label} drew to {overflow} at {width}");
-                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => Some(drawn_bounds(&shape.shape).center()),
+                let mut output = frame(cfg, vec![]);
+                let visible_position = |output: &egui::FullOutput| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let center = drawn_bounds(&shape.shape).center();
+                        shape.clip_rect.contains(center).then_some(center)
+                    }
                     _ => None,
-                }).unwrap_or_else(|| panic!("missing visible {label} on {}-point surface", width));
+                    })
+                };
+                if !desktop && visible_position(&output).is_none() {
+                    let pointer = egui::pos2(width / 2.0, 1600.0);
+                    for _ in 0..8 {
+                        let _ = frame(cfg, vec![egui::Event::PointerMoved(pointer)]);
+                        let _ = frame(cfg, vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -600.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: egui::Modifiers::NONE,
+                        }]);
+                        output = frame(cfg, vec![]);
+                        if visible_position(&output).is_some() {
+                            break;
+                        }
+                    }
+                }
+                let overflow = output.shapes.iter()
+                    .map(|shape| drawn_bounds(&shape.shape).intersect(shape.clip_rect).right())
+                    .fold(0.0_f32, f32::max);
+                assert!(overflow <= width + 1.0, "{label} drew to {overflow} at {width}");
+                let pos = visible_position(&output)
+                    .unwrap_or_else(|| panic!("missing visible {label} on {}-point surface; rendered: {:?}", width, output.shapes.iter().filter_map(|shape| match &shape.shape { egui::Shape::Text(text) => Some(text.galley.text().to_owned()), _ => None }).collect::<Vec<_>>()));
                 for pressed in [true, false] {
                     let _ = frame(cfg, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
                         pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
@@ -3433,25 +3525,50 @@ mod tests {
         for desktop in [true, false] {
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx, desktop);
-            ctx.style_mut(|style| style.animation_time = 0.0);
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
             let width = if desktop { 760.0 } else { 320.0 };
             let mut cfg = standard().sanitize();
             let mut window = SettingsWindow::new();
             window.open();
             let chosen_size = ScreenResolution { width: 1120, height: 2016 };
             window.new_screen_resolution = ResolutionDraft::from_resolution(chosen_size);
-            let mut frame = |cfg: &mut AppConfig, events| ctx.run(egui::RawInput {
+            let mut frame = |cfg: &mut AppConfig, events| crate::settings::test_frame(&ctx,egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 1900.0))),
                 events, ..Default::default()
-            }, |ctx| {
-                if desktop { window.show_desktop(ctx, cfg); } else { window.show(ctx, cfg); }
+            }, |ui| {
+                if desktop { window.show_desktop(ui, cfg); } else { window.show(ui, cfg); }
             });
             let mut click = |cfg: &mut AppConfig, label: &str| {
                 let _ = frame(cfg, vec![]);
-                let output = frame(cfg, vec![]);
+                let mut output = frame(cfg, vec![]);
+                let visible = |output: &egui::FullOutput| {
+                    output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Text(text)
+                            if text.galley.text() == label
+                                && shape.clip_rect.contains(drawn_bounds(&shape.shape).center())
+                    ))
+                };
+                if !desktop && label != "添加屏幕" && !visible(&output) {
+                    let pointer = egui::pos2(width / 2.0, 1600.0);
+                    for _ in 0..8 {
+                        let _ = frame(cfg, vec![egui::Event::PointerMoved(pointer)]);
+                        let _ = frame(cfg, vec![egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -600.0),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                            modifiers: egui::Modifiers::NONE,
+                        }]);
+                        output = frame(cfg, vec![]);
+                        if visible(&output) {
+                            break;
+                        }
+                    }
+                }
                 let pos = if label == "添加屏幕" {
                     let surface = if desktop { "desktop" } else { "mobile" };
-                    ctx.read_response(egui::Id::new(("settings", surface, "add-screen")))
+                    ctx.read_response(egui::Id::unique(("settings", surface, "add-screen")))
                         .unwrap_or_else(|| panic!("missing {label} on {width}-point screen"))
                         .rect
                         .center()
@@ -3459,7 +3576,7 @@ mod tests {
                     output.shapes.iter().rev().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.text() == label => Some(drawn_bounds(&shape.shape).center()),
                         _ => None,
-                    }).unwrap_or_else(|| panic!("missing {label} on {width}-point screen"))
+                    }).unwrap_or_else(|| panic!("missing {label} on {width}-point screen; visible labels: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape { egui::Shape::Text(text) => Some(text.galley.text().to_owned()), _ => None }).collect::<Vec<_>>()))
                 };
                 assert!(pos.x >= 0.0 && pos.x < width);
                 for pressed in [true, false] {
@@ -3527,7 +3644,7 @@ mod tests {
     fn applying_one_direction_keeps_the_other_draft_until_undo() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
-        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         let mut cfg = standard().sanitize();
         let before = cfg.clone();
         let screen = &before.effective_screens()[0];
@@ -3553,7 +3670,7 @@ mod tests {
         assert_eq!(draft.resolution(), Some(pending));
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_id(
-            &ctx, &output, egui::Id::new(("settings", "mobile", "resolution-undo", screen.id.as_str())),
+            &ctx, &output, egui::Id::unique(("settings", "mobile", "resolution-undo", screen.id.as_str())),
             &mut window, &mut cfg,
         );
         assert!(!window.resolution_drafts[&screen.id].has_pending_changes(&applied));
@@ -3598,7 +3715,7 @@ mod tests {
         let output = click_settings_id(
             &ctx,
             &output,
-            egui::Id::new(("settings", "mobile", "resolution-default", screen_id.as_str())),
+            egui::Id::unique(("settings", "mobile", "resolution-default", screen_id.as_str())),
             &mut window,
             &mut cfg,
         );
@@ -3608,7 +3725,7 @@ mod tests {
         let output = click_settings_id(
             &ctx,
             &output,
-            egui::Id::new(("settings", "mobile", "back")),
+            egui::Id::unique(("settings", "mobile", "back")),
             &mut window,
             &mut cfg,
         );
@@ -3627,7 +3744,7 @@ mod tests {
         click_settings_id(
             &ctx,
             &output,
-            egui::Id::new(("settings", "mobile", "back")),
+            egui::Id::unique(("settings", "mobile", "back")),
             &mut window,
             &mut cfg,
         );
@@ -3641,7 +3758,7 @@ mod tests {
     fn fused_legacy_routes_keep_driver_and_update_actions_reachable() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx, false);
-        ctx.style_mut(|style| style.animation_time = 0.0);
+        ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
         let mut cfg = standard().sanitize();
         let mut window = SettingsWindow::new();
         window.select_tab(SettingsTab::from_index(2));
@@ -3809,7 +3926,7 @@ mod tests {
             window.select_tab(SettingsTab::Screens);
             let mut output = egui::FullOutput::default();
             for _ in 0..3 {
-                output = ctx.run(
+                output = crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -3817,8 +3934,8 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |ctx| {
-                        window.show(ctx, &mut cfg);
+                    |ui| {
+                        window.show(ui, &mut cfg);
                     },
                 );
             }
@@ -3828,7 +3945,7 @@ mod tests {
             click_settings_id(
                 &ctx,
                 &output,
-                egui::Id::new(("settings", "mobile", "resolution-default", screen_id.as_str())),
+                egui::Id::unique(("settings", "mobile", "resolution-default", screen_id.as_str())),
                 &mut window,
                 &mut cfg,
             );
@@ -3842,7 +3959,7 @@ mod tests {
             click_settings_id(
                 &ctx,
                 &output,
-                egui::Id::new(("settings", "mobile", "apply-resolution", screen_id.as_str())),
+                egui::Id::unique(("settings", "mobile", "apply-resolution", screen_id.as_str())),
                 &mut window,
                 &mut cfg,
             );
@@ -3926,7 +4043,7 @@ mod tests {
         window.select_tab(SettingsTab::Screens);
         let mut output = egui::FullOutput::default();
         for _ in 0..3 {
-            output = ctx.run(
+            output = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -3934,15 +4051,15 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, &mut cfg);
+                |ui| {
+                    window.show(ui, &mut cfg);
                 },
             );
         }
         click_settings_id(
             &ctx,
             &output,
-            egui::Id::new(("settings", "mobile", "add-screen")),
+            egui::Id::unique(("settings", "mobile", "add-screen")),
             &mut window,
             &mut cfg,
         );
@@ -3992,7 +4109,7 @@ mod tests {
         crate::theme::apply(&ctx, false);
         let mut result = egui::FullOutput::default();
         for _ in 0..3 {
-            result = ctx.run(
+            result = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4000,8 +4117,8 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, cfg);
+                |ui| {
+                    window.show(ui, cfg);
                 },
             );
         }
@@ -4027,7 +4144,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing visible control {label}"));
         let mut output = egui::FullOutput::default();
         for pressed in [true, false] {
-            output = ctx.run(
+            output = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4044,8 +4161,8 @@ mod tests {
                     ],
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, cfg);
+                |ui| {
+                    window.show(ui, cfg);
                 },
             );
         }
@@ -4066,7 +4183,7 @@ mod tests {
             .center();
         let mut output = egui::FullOutput::default();
         for pressed in [true, false] {
-            output = ctx.run(
+            output = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4083,8 +4200,8 @@ mod tests {
                     ],
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, cfg);
+                |ui| {
+                    window.show(ui, cfg);
                 },
             );
         }
@@ -4117,8 +4234,8 @@ mod tests {
         let mut cfg = standard().sanitize();
         let before = cfg.clone();
         let output = settle_settings(&ctx, &mut window, &mut cfg);
-        assert!(ctx.read_response(egui::Id::new(("settings", "mobile", "preview-screen"))).is_none());
-        assert!(ctx.read_response(egui::Id::new(("settings", "mobile", "add-screen"))).is_none());
+        assert!(ctx.read_response(egui::Id::unique(("settings", "mobile", "preview-screen"))).is_none());
+        assert!(ctx.read_response(egui::Id::unique(("settings", "mobile", "add-screen"))).is_none());
         click_settings_label(&ctx, &output, "已启用", &mut window, &mut cfg);
         for label in ["安装 / 修复驱动", "Snug 手机屏", "启用这块屏", "删除这块屏"] {
             let output = settle_settings(&ctx, &mut window, &mut cfg);
@@ -4160,13 +4277,13 @@ mod tests {
             window.status.failed_resolution_screens = vec![screens[1].id.clone()];
             for screen in &screens {
                 window.open_screen_detail(screen, !desktop);
-                let mut frame = |events| ctx.run(egui::RawInput {
+                let mut frame = |events| crate::settings::test_frame(&ctx,egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO, egui::vec2(if desktop { 760.0 } else { 400.0 }, 1800.0),
                     )),
                     events, ..Default::default()
-                }, |ctx| {
-                    if desktop { window.show_desktop(ctx, &mut edited); } else { window.show(ctx, &mut edited); }
+                }, |ui| {
+                    if desktop { window.show_desktop(ui, &mut edited); } else { window.show(ui, &mut edited); }
                 });
                 let _ = frame(vec![]);
                 let output = frame(vec![]);
@@ -4210,7 +4327,7 @@ mod tests {
         assert_eq!(window.live_screen(), Some(second.id.as_str()));
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_id(
-            &ctx, &output, egui::Id::new(("settings", "mobile", "back")), &mut window, &mut cfg,
+            &ctx, &output, egui::Id::unique(("settings", "mobile", "back")), &mut window, &mut cfg,
         );
         assert_eq!(window.tab(), SettingsTab::Screens);
         assert_eq!(window.live_screen(), Some(second.id.as_str()));
@@ -4232,7 +4349,7 @@ mod tests {
         click_settings_id(
             &ctx,
             &output,
-            egui::Id::new(("settings", "mobile", "back")),
+            egui::Id::unique(("settings", "mobile", "back")),
             &mut window,
             &mut cfg,
         );
@@ -4289,7 +4406,7 @@ mod tests {
             window.select_tab(tab);
             let mut output = egui::FullOutput::default();
             for _ in 0..3 {
-                output = ctx.run(
+                output = crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -4297,15 +4414,15 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |ctx| {
-                        window.show(ctx, &mut cfg);
+                    |ui| {
+                        window.show(ui, &mut cfg);
                     },
                 );
             }
             click_settings_id(
                 &ctx,
                 &output,
-                egui::Id::new(("settings", "mobile", "back")),
+                egui::Id::unique(("settings", "mobile", "back")),
                 &mut window,
                 &mut cfg,
             );
@@ -4381,7 +4498,7 @@ mod tests {
         window.open();
         let mut output = egui::FullOutput::default();
         for _ in 0..3 {
-            output = ctx.run(
+            output = crate::settings::test_frame(&ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -4389,8 +4506,8 @@ mod tests {
                     )),
                     ..Default::default()
                 },
-                |ctx| {
-                    window.show(ctx, &mut cfg);
+                |ui| {
+                    window.show(ui, &mut cfg);
                 },
             );
         }
@@ -4400,8 +4517,8 @@ mod tests {
             "opening confirmation must not dismiss"
         );
         assert!(window.is_open());
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            window.show(ctx, &mut cfg);
+        let output = crate::settings::test_frame(&ctx,egui::RawInput::default(), |ui| {
+            window.show(ui, &mut cfg);
         });
         click_settings_label(&ctx, &output, "收起并还原窗口", &mut window, &mut cfg);
         assert_eq!(window.take_actions(), vec![SettingsAction::DismissScreen]);
@@ -4470,6 +4587,16 @@ mod tests {
         after.sunlogin_enabled = true;
         assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
         assert!(AppConfig::from_json_or_default(&after.to_json()).sunlogin_enabled);
+    }
+
+    #[test]
+    fn todesk_setting_is_opt_in_and_applies_immediately() {
+        let before = AppConfig::from_json_or_default("{}");
+        assert!(!before.todesk_enabled);
+        let mut after = before.clone();
+        after.todesk_enabled = true;
+        assert_eq!(classify_change(&before, &after), ChangeImpact::Screens);
+        assert!(AppConfig::from_json_or_default(&after.to_json()).todesk_enabled);
     }
 
     #[test]
@@ -4723,8 +4850,8 @@ mod tests {
         let before = cfg.clone();
         let mut outcome = SettingsOutcome::Idle;
         let mut actions = Vec::new();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            outcome = window.show(ctx, &mut cfg);
+        let _ = crate::settings::test_frame(&ctx,egui::RawInput::default(), |ui| {
+            outcome = window.show(ui, &mut cfg);
             actions = window.take_actions();
         });
         assert_eq!(outcome, SettingsOutcome::Idle);

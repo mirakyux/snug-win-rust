@@ -119,6 +119,8 @@ pub struct PhoneHomeApp {
     pub tray: Option<Tray>,
     /// 自己那个窗口的句柄（找到后缓存）。
     pub phone_window: Option<u64>,
+    /// 主屏窗口当前已经放到目标位置；设置窗口需等到它稳定后再显示。
+    root_positioned: bool,
     root_zoom: f32,
     applied_root_zoom: f32,
     viewport_scaling_initialized: bool,
@@ -179,7 +181,6 @@ pub struct PreviewState {
 struct PreviewCapture {
     path: std::path::PathBuf,
     started: std::time::Instant,
-    requested: bool,
 }
 
 fn displayed_screen<'a>(
@@ -324,6 +325,7 @@ impl PhoneHomeApp {
             request_exit: false,
             tray,
             phone_window: None,
+            root_positioned: false,
             root_zoom: 1.0,
             applied_root_zoom: 1.0,
             viewport_scaling_initialized: false,
@@ -383,7 +385,8 @@ impl PhoneHomeApp {
     }
 
     /// 画重入胶囊（只有 [`Self::pill_mode`] 为真时才走这里）。
-    fn draw_pill(&mut self, ctx: &egui::Context) {
+    fn draw_pill(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let palette = self.palette;
         egui::CentralPanel::default()
             .frame(
@@ -395,7 +398,7 @@ impl PhoneHomeApp {
                         crate::theme::tokens::SPACE_S as i8,
                     )),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let enter = ui.add(
                         egui::Button::new(
@@ -815,7 +818,6 @@ impl PhoneHomeApp {
             preview.capture = Some(PreviewCapture {
                 path,
                 started: std::time::Instant::now(),
-                requested: false,
             });
         }
     }
@@ -824,29 +826,22 @@ impl PhoneHomeApp {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        let Some(capture) = &mut preview.capture else {
+        let Some(capture) = &preview.capture else {
             return;
         };
-        let image = ctx.input(|input| {
-            input.events.iter().find_map(|event| {
-                if let egui::Event::Screenshot { image, .. } = event {
-                    Some(image.clone())
-                } else {
-                    None
-                }
-            })
-        });
-        if let Some(image) = image {
+        if capture.started.elapsed() >= std::time::Duration::from_secs(3) {
             let path = capture.path.clone();
             preview.capture = None;
+            let repaint_ctx = ctx.clone();
+            ctx.request_screenshot(move |image| {
             let rgba = image
-                .pixels
+                .pixels()
                 .iter()
                 .flat_map(|pixel| pixel.to_array())
                 .collect();
             if let Some(image) = snug_win::screenshot::PixelImage::new(
-                image.size[0] as i32,
-                image.size[1] as i32,
+                image.resolution()[0] as i32,
+                image.resolution()[1] as i32,
                 rgba,
             ) {
                 match std::fs::write(&path, snug_win::screenshot::encode_png(&image)) {
@@ -854,11 +849,8 @@ impl PhoneHomeApp {
                     Err(error) => crate::warn!("预览截图写入失败：{error}"),
                 }
             }
-        } else if !capture.requested
-            && capture.started.elapsed() >= std::time::Duration::from_secs(3)
-        {
-            capture.requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            repaint_ctx.request_repaint();
+            });
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1173,8 +1165,8 @@ impl PhoneHomeApp {
     ///
     /// 这一条要**一直盖在被铺开的窗口上面**，否则用户没法回到资源库；所以它由我们
     /// 自己的置顶窗口承担（`PlacementRequest` 默认 `topmost`）。
-    fn draw_home_bar(&mut self, ctx: &egui::Context) {
-        self.draw_mobile_bar(ctx);
+    fn draw_home_bar(&mut self, ui: &mut egui::Ui) {
+        self.draw_mobile_bar(ui);
     }
 
     /// 手机屏当前阶段的简短文案。
@@ -1206,7 +1198,7 @@ impl eframe::App for PhoneHomeApp {
         if !self.viewport_scaling_initialized {
             // Keyboard zoom in egui is global, so it would also resize the other windows.
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
-            ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(scale_viewport_ime));
+            ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(|ui| scale_viewport_ime(ui.ctx())));
             self.viewport_scaling_initialized = true;
         }
 
@@ -1223,7 +1215,7 @@ impl eframe::App for PhoneHomeApp {
         self.finish();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.library.lock().expect("library").set_pins(&self.config.pinned_apps);
         // 主题：每帧核对一次（`Auto` 还要看系统设置变没变），变了才重建样式。
         let dark = crate::theme::resolve_dark(self.config.theme);
@@ -1250,7 +1242,6 @@ impl eframe::App for PhoneHomeApp {
         if self.launch_mode == LaunchMode::Update {
             self.poll_update_check();
             self.poll_install_update();
-            self.settings.show_update_only(ctx);
             for action in self.settings.take_actions() {
                 match action {
                     SettingsAction::CheckUpdate => self.start_update_check(),
@@ -1266,9 +1257,6 @@ impl eframe::App for PhoneHomeApp {
             }
             return;
         }
-        // 数据目录里的 `quit.request`：给脚本/外部程序一个"体面退出"的入口。
-        // 真机上 `CloseMainWindow` 会让进程直接消失、不走任何 Rust 收尾，这条才是
-        // 能保证"撤屏 + 归位窗口"的路。
         let quit_flag = self.paths.data_dir().join("quit.request");
         if quit_flag.exists() {
             let _ = std::fs::remove_file(&quit_flag);
@@ -1283,47 +1271,75 @@ impl eframe::App for PhoneHomeApp {
             self.follow_uu_panel(self.controller.uu_streamed_panel());
         }
         self.poll_preview_capture(ctx);
-        // 手势钩子跟着手机屏与配置走（区域没变时什么都不做）。
-        // 缩放、摆窗和触控共享本帧的显示器快照，避免每帧重复全量枚举。
         let state = self.state();
-        let phone_id = if state.screen_phase == PhoneScreenPhase::Ready { state.display_id } else { None };
+        let phone_id = if state.screen_phase == PhoneScreenPhase::Ready {
+            state.display_id
+        } else {
+            None
+        };
         let secondary = self.secondary_screens();
-        let mut ids: Vec<_> = phone_id.into_iter().chain(secondary.iter().filter_map(|(_, state)| state.display_id)).collect();
+        let mut ids: Vec<_> = phone_id
+            .into_iter()
+            .chain(secondary.iter().filter_map(|(_, state)| state.display_id))
+            .collect();
         ids.sort_unstable();
         ids.dedup();
         self.display_layout.refresh(self.desktop_settings.is_open(), &ids);
         let phone_layout = phone_id.and_then(|id| self.display_layout.phone_bounds(id));
-        let computer_screen = (phone_id.is_some() || self.preview.is_some()) && self.selected_computer_screen();
+        let computer_screen =
+            (phone_id.is_some() || self.preview.is_some()) && self.selected_computer_screen();
         if !computer_screen {
             self.computer_library.expanded = false;
         }
 
-        // 选区结束 → 在选区上方弹"复制"气泡（C# `ShowCopySelectionBubble`）。
+        // A selection is eligible only while its owning window is still placed on
+        // the same ready display; this prevents sending a stale copy shortcut.
         let selection_target = |at| {
-            std::iter::once(&state).chain(secondary.iter().map(|(_, state)| state)).find_map(|state| {
-                let layout = state.display_id.and_then(|id| self.display_layout.phone_bounds(id))?;
-                if state.screen_phase == PhoneScreenPhase::Ready && !state.list_visible && layout.0.contains(at) {
-                    state.placed.as_ref().map(|placed| placed.window.key)
-                } else {
-                    None
-                }
-            })
+            std::iter::once(&state)
+                .chain(secondary.iter().map(|(_, state)| state))
+                .find_map(|state| {
+                    let layout = state
+                        .display_id
+                        .and_then(|id| self.display_layout.phone_bounds(id))?;
+                    if state.screen_phase == PhoneScreenPhase::Ready
+                        && !state.list_visible
+                        && layout.0.contains(at)
+                    {
+                        state.placed.as_ref().map(|placed| placed.window.key)
+                    } else {
+                        None
+                    }
+                })
         };
         for event in self.controller.take_selection_events() {
             match event {
                 TouchEvent::SelectionCompleted(at) if self.config.copy_after_selection => {
                     self.copy_target = selection_target(at);
-                    if self.copy_target.is_some() { self.bubble.show_at(at); } else { self.bubble.hide(); }
+                    if self.copy_target.is_some() {
+                        self.bubble.show_at(at);
+                    } else {
+                        self.bubble.hide();
+                    }
                 }
-                _ => { self.copy_target = None; self.bubble.hide(); }
+                _ => {
+                    self.copy_target = None;
+                    self.bubble.hide();
+                }
             }
         }
         if let Some(at) = self.bubble.poll(ctx, self.applied_root_zoom) {
-            let copied = self.copy_target.take().filter(|&key| selection_target(at) == Some(key))
+            let copied = self
+                .copy_target
+                .take()
+                .filter(|&key| selection_target(at) == Some(key))
                 .is_some_and(|key| self.controller.copy_selection_at(at, key));
             crate::info!(
                 "复制气泡：{}",
-                if copied { "已发送复制快捷键" } else { "未能复制（前台窗口不符或注入被挡）" }
+                if copied {
+                    "已发送复制快捷键"
+                } else {
+                    "未能复制（前台窗口不符或注入被挡）"
+                }
             );
         }
 
@@ -1389,25 +1405,15 @@ impl eframe::App for PhoneHomeApp {
         // 让 `poll` 有节奏地跑起来（200ms 足够，不是每帧空转）。
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
 
-        // 界面窗口跟着手机屏走（对应 C# 里 PhoneHomeWindow 一直待在虚拟屏上）。
-        let root_positioned = self.sync_window(ctx, phone_layout, computer_screen);
-        let mut touch = self.show_secondary_screens(ctx, &secondary);
-        if !computer_screen
-            && let (Some((full, _)), Some(panel)) = (phone_layout, self.last_phone_rect)
-            && let Some(region) = crate::controller::TouchPane::for_display(&state, full, panel)
-        {
-            touch.push(region);
+        // Keep placement and all non-painting work in `logic`; egui 0.38 invokes this
+        // even while the root window is hidden, which is how tray and recovery work.
+        self.root_positioned = self.sync_window(ctx, phone_layout, computer_screen);
+        if self.finished {
+            return;
         }
-        self.controller.sync_touch(&self.config, &touch, self.bubble.screen_bounds(ctx.pixels_per_point() as f64));
-
-        // 截图覆盖层：过期检查 + 画在最上层。
         self.shots.poll();
-        self.shots.show(ctx);
-
-        // 设置窗：先执行上一帧排出的动作，再画这一帧（动作会影响配置和控制器状态）。
         self.poll_update_check();
         self.poll_install_update();
-        // 资源库：收扫描结果；手机屏就绪或太久没扫就重扫一次。
         {
             let mut library = self.library.lock().expect("library");
             library.poll();
@@ -1419,114 +1425,86 @@ impl eframe::App for PhoneHomeApp {
             self.apply_setting(action, ctx);
         }
         self.poll_driver_retry();
+        self.poll_driver_probe(ctx, self.settings.needs_logs());
         self.poll_display_diagnostics();
-        if let Some(trigger) = automatic_capture_trigger(&state, &mut self.captured_display_failure) {
+        if let Some(trigger) =
+            automatic_capture_trigger(&state, &mut self.captured_display_failure)
+        {
             self.start_display_diagnostics(ctx, trigger);
         }
-        let settings_open = self.settings.is_open() || self.desktop_settings.is_open()
-            || self.secondary.values().any(|pane| pane.lock().expect("secondary pane").settings.is_open());
+        let settings_open = self.settings.is_open()
+            || self.desktop_settings.is_open()
+            || self
+                .secondary
+                .values()
+                .any(|pane| pane.lock().expect("secondary pane").settings.is_open());
         self.poll_autostart(ctx, settings_open);
         if settings_open {
             self.refresh_settings_status(ctx);
         }
-        if !self.request_exit && self.desktop_settings.is_open() {
-            let state = self.state();
-            let display_id = state.display_id.filter(|_| {
-                state.screen_phase == PhoneScreenPhase::Ready
-                    && self.config.phone_screen_mode() != PhoneScreenMode::Off
-            });
-            self.desktop_settings.show(ctx, self.display_layout.desktop_monitors(), display_id);
-        }
-        // 设置窗画在手机屏这块界面上：用户是在手机（UU 远程）上操作的，独立窗口开在
-        // 电脑主屏反而看不见。顶部有「返回」可以关掉，标题栏的 X 也能关。
-        let showing_settings = self.settings.is_open();
         if self.settings.live_screen().is_some_and(|screen| {
-            crate::controller::selected_screen_id(&self.config, self.active_screen.as_deref()).as_deref() != Some(screen)
+            crate::controller::selected_screen_id(&self.config, self.active_screen.as_deref())
+                .as_deref()
+                != Some(screen)
         }) {
             self.settings.close();
             ctx.request_repaint();
-            return;
         }
-        if showing_settings && !root_positioned {
-            self.library_ui.hide();
-            self.computer_library.hide();
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        }
-        let before = self.config.clone();
-        let outcome = self.settings.show(ctx, &mut self.config);
-        self.apply_settings_change(ctx, &before, outcome);
-        if self.request_exit {
-            // 同样先收尾：关窗之后 Rust 侧可能一行都跑不到。
-            self.finish();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if showing_settings || self.settings.is_open() {
-            self.library_ui.hide();
-            self.computer_library.hide();
-            if !self.settings.is_open() {
-                ctx.request_repaint();
-            }
-            return;
-        }
+    }
 
-        // 手机屏被收起、还能重进：窗口缩成主屏右下角的小胶囊（C# `PhoneReentryWindow`）。
-        if self.pill_mode() {
-            self.library_ui.hide();
-            self.computer_library.hide();
-            self.draw_pill(ctx);
-            return;
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.finished { return; }
+        let ctx = ui.ctx().clone();
+        if self.launch_mode == LaunchMode::Update { self.settings.show_update_only(ui); return; }
+        if ctx.input(|i| i.viewport().close_requested()) { self.finish(); }
+        if self.finished { return; }
+        if self.request_exit { self.finish(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
+        let state = self.state();
+        let phone_id = if state.screen_phase == PhoneScreenPhase::Ready { state.display_id } else { None };
+        let secondary = self.secondary_screens();
+        let phone_layout = phone_id.and_then(|id| self.display_layout.phone_bounds(id));
+        let computer_screen = (phone_id.is_some() || self.preview.is_some()) && self.selected_computer_screen();
+        let mut touch = self.show_secondary_screens(&ctx, &secondary);
+        if !computer_screen && let (Some((full, _)), Some(panel)) = (phone_layout, self.last_phone_rect)
+            && let Some(region) = crate::controller::TouchPane::for_display(&state, full, panel) { touch.push(region); }
+        self.controller.sync_touch(&self.config, &touch, self.bubble.screen_bounds(ctx.pixels_per_point() as f64));
+        self.shots.show(&ctx);
+        if !self.request_exit && self.desktop_settings.is_open() {
+            let display_id = state.display_id.filter(|_| state.screen_phase == PhoneScreenPhase::Ready && self.config.phone_screen_mode() != PhoneScreenMode::Off);
+            self.desktop_settings.show(&ctx, self.display_layout.desktop_monitors(), display_id);
         }
-        let computer_bounds = phone_layout.map(|(full, _)| full)
-            .or_else(|| self.preview.as_ref().and(self.last_phone_rect));
+        let showing_settings = self.settings.is_open();
+        if showing_settings && !self.root_positioned { self.library_ui.hide(); self.computer_library.hide(); ctx.request_repaint_after(std::time::Duration::from_millis(100)); return; }
+        let before = self.config.clone();
+        let outcome = self.settings.show(ui, &mut self.config);
+        self.apply_settings_change(&ctx, &before, outcome);
+        if self.request_exit { self.finish(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
+        if showing_settings || self.settings.is_open() { self.library_ui.hide(); self.computer_library.hide(); return; }
+        if self.pill_mode() { self.library_ui.hide(); self.computer_library.hide(); self.draw_pill(ui); return; }
+        let computer_bounds = phone_layout.map(|(full, _)| full).or_else(|| self.preview.as_ref().and(self.last_phone_rect));
         if computer_screen && let Some(screen) = computer_bounds {
             self.library_ui.hide();
-            if self.mobile_sheet.is_some() {
-                self.computer_library.hide();
-                self.draw_screen_picker(ctx);
-            } else {
-                let state = self.controller.state_of(displayed_screen(&self.active_screen, &self.preview));
-                if let Some(config) = selected_screen_config(&self.config, displayed_screen(&self.active_screen, &self.preview)) {
-                    self.computer_library.screen_name = crate::controller::screen_label(&config);
-                }
-                let action = self.computer_library.show(
-                    ctx, &mut self.library.lock().expect("library"), screen, &state, self.preview.is_some(),
-                );
+            if self.mobile_sheet.is_some() { self.computer_library.hide(); self.draw_screen_picker(ui); }
+            else {
+                let action = self.computer_library.show(ui, &mut self.library.lock().expect("library"), screen, &state, self.preview.is_some());
                 match action {
-                    Some(ComputerAction::Focus(window)) if self.preview.is_none() => {
-                        self.controller.focus_window(window.key, screen);
-                    }
-                    Some(ComputerAction::Return(key)) if self.preview.is_none() => {
-                        self.controller.return_borrowed(self.active_screen.as_deref(), key);
-                    }
-                    Some(ComputerAction::Focus(_) | ComputerAction::Return(_)) => {}
-                    Some(ComputerAction::Library(action)) => self.apply_library_action(action, ctx),
+                    Some(ComputerAction::Focus(window)) if self.preview.is_none() => self.controller.focus_window(window.key, screen),
+                    Some(ComputerAction::Return(key)) if self.preview.is_none() => self.controller.return_borrowed(self.active_screen.as_deref(), key),
+                    Some(ComputerAction::Focus(_) | ComputerAction::Return(_)) => {},
+                    Some(ComputerAction::Library(action)) => self.apply_library_action(action, &ctx),
                     None => {}
                 }
             }
             return;
         }
-
         self.computer_library.hide();
-        // 有窗口铺在手机屏上时，界面只剩底部指示条（C#：PhoneHomeWindow 隐、HomeBarWindow 显）。
-        // 和 `sync_window` 同一个条件：点了「‹ 资源库」之后 `list_visible=true`，即使窗口
-        // 还铺在手机屏上，也必须回到资源库列表。
         let bar_state = self.state();
-        if self.preview.is_none() && bar_state.placed.is_some()
-            && !bar_state.list_visible
-            && !self.settings.is_open()
-            && self.mobile_sheet.is_none()
-        {
-            self.library_ui.hide();
-            if !self.shots.is_open() {
-                self.draw_home_bar(ctx);
-            }
-            return;
+        if bar_state.placed.is_some() && !bar_state.list_visible && !self.settings.is_open() && self.mobile_sheet.is_none() {
+            self.library_ui.hide(); if !self.shots.is_open() { self.draw_home_bar(ui); } return;
         }
-
-        self.draw_mobile_home(ctx);
+        self.draw_mobile_home(ui);
     }
+
 }
 
 impl PhoneHomeApp {
@@ -1589,7 +1567,7 @@ impl PhoneHomeApp {
         ctx.request_repaint();
     }
 
-    fn draw_mobile_bar(&mut self, ctx: &egui::Context) {
+    fn draw_mobile_bar(&mut self, ui: &mut egui::Ui) {
         let state = self.state();
         let constrained = matches!(
             state.notice,
@@ -1598,7 +1576,7 @@ impl PhoneHomeApp {
         let mut action = None;
         egui::CentralPanel::default()
             .frame(crate::theme::home_bar_frame(self.palette))
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.add_enabled_ui(state.work.is_none(), |ui| {
                     action = return_bar(
                         ui,
@@ -1632,10 +1610,10 @@ impl PhoneHomeApp {
         }
     }
 
-    fn draw_mobile_home(&mut self, ctx: &egui::Context) {
+    fn draw_mobile_home(&mut self, ui: &mut egui::Ui) {
         if self.mobile_sheet.is_some() {
             self.library_ui.hide();
-            self.draw_screen_picker(ctx);
+            self.draw_screen_picker(ui);
             return;
         }
         let state = self.controller.state_of(displayed_screen(&self.active_screen, &self.preview));
@@ -1643,7 +1621,7 @@ impl PhoneHomeApp {
             .map(|screen| crate::controller::screen_label(&screen))
             .unwrap_or_else(|| "没有已启用的屏幕".into());
         let action = self.library_ui.show(
-            ctx,
+            ui,
             &mut self.library.lock().expect("library"),
             &state,
             self.palette,
@@ -1651,27 +1629,28 @@ impl PhoneHomeApp {
             &name,
         );
         if let Some(action) = action {
-            self.apply_library_action(action, ctx);
+            self.apply_library_action(action, ui.ctx());
         }
-        self.draw_screen_picker(ctx);
+        self.draw_screen_picker(ui);
     }
 
-    fn draw_screen_picker(&mut self, ctx: &egui::Context) {
+    fn draw_screen_picker(&mut self, ui: &mut egui::Ui) {
         if self.mobile_sheet.is_none() {
             return;
         }
+        let ctx = ui.ctx().clone();
         let selected = crate::controller::selected_screen_id(
             &self.config, displayed_screen(&self.active_screen, &self.preview),
         );
         let matched = self.preview.is_none().then(|| self.controller.screen_for_current_uu_device()).flatten();
-        let Some(choice) = screen_picker(ctx, self.controller.enabled_screens(), selected.as_deref(), matched.as_deref()) else {
+        let Some(choice) = screen_picker(ui, self.controller.enabled_screens(), selected.as_deref(), matched.as_deref()) else {
             return;
         };
         self.mobile_sheet = None;
         match choice {
             ScreenChoice::Cancel => {}
-            ScreenChoice::Settings => self.apply_library_action(LibraryAction::Settings, ctx),
-            ScreenChoice::Select(id) => self.select_screen(ctx, id),
+            ScreenChoice::Settings => self.apply_library_action(LibraryAction::Settings, &ctx),
+            ScreenChoice::Select(id) => self.select_screen(&ctx, id),
         }
     }
 
@@ -1779,7 +1758,7 @@ fn apply_touch_viewport_zoom(
     } else {
         1.0
     };
-    ctx.data_mut(|data| data.insert_temp(egui::Id::new((VIEWPORT_ZOOM, id)), zoom));
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique((VIEWPORT_ZOOM, id)), zoom));
     if zoom == 1.0 {
         return zoom;
     }
@@ -1806,7 +1785,7 @@ fn apply_touch_viewport_zoom(
 const VIEWPORT_ZOOM: &str = "snug-viewport-zoom";
 
 fn scale_viewport_ime(ctx: &egui::Context) {
-    let key = egui::Id::new((VIEWPORT_ZOOM, ctx.viewport_id()));
+    let key = egui::Id::unique((VIEWPORT_ZOOM, ctx.viewport_id()));
     let zoom = ctx.data(|data| data.get_temp::<f32>(key)).unwrap_or(1.0);
     if zoom != 1.0 {
         let to_native = egui::emath::TSTransform::from_scaling(zoom);
@@ -1867,19 +1846,21 @@ enum ScreenChoice {
 
 /// Keep the picker inside the viewport that opened it. Only a row selection commits a switch.
 fn screen_picker(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     screens: Vec<(String, String)>,
     selected: Option<&str>,
     uu_match: Option<&str>,
 ) -> Option<ScreenChoice> {
+    let ctx = ui.ctx().clone();
     let mut choice = None;
-    let id = egui::Id::new(("screen-picker", ctx.viewport_id()));
-    let response = egui::Modal::new(id).show(ctx, |ui| {
-        ui.set_width((ctx.screen_rect().width() - 56.0).clamp(180.0, 440.0));
+    let id = egui::Id::unique(("screen-picker", ctx.viewport_id()));
+    let response = egui::Modal::new(id).show(&ctx, |ui| {
+        let viewport = ctx.viewport_rect();
+        ui.set_width((viewport.width() - 56.0).clamp(180.0, 440.0));
         ui.heading("切换屏幕");
         ui.add_space(8.0);
         egui::ScrollArea::vertical()
-            .max_height((ctx.screen_rect().height() - 156.0).max(60.0))
+            .max_height((viewport.height() - 156.0).max(60.0))
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for (id, name) in screens {
@@ -1969,7 +1950,7 @@ fn return_bar(
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(48.0, height), egui::Sense::click());
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "截图当前窗口")
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "截图当前窗口")
             });
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "截图",
                 egui::FontId::proportional(14.0), palette.text);
@@ -1982,7 +1963,7 @@ fn return_bar(
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "返回 App 资源库")
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "返回 App 资源库")
         });
         let center = rect.center();
         ui.painter().text(center, egui::Align2::CENTER_CENTER, "资源库",
@@ -1996,7 +1977,7 @@ fn return_bar(
                 palette.warn,
             );
         }
-        let swipe = response.hovered() && ui.input(|input| input.raw_scroll_delta.y >= 12.0);
+        let swipe = response.hovered() && ui.input(|input| input.smooth_scroll_delta.y >= 12.0);
         let start_id = response.id.with("swipe-start");
         if response.drag_started() && let Some(start) = ui.input(|i| i.pointer.press_origin()) {
             ui.data_mut(|data| data.insert_temp(start_id, start));
@@ -2275,7 +2256,7 @@ mod mobile_layout_tests {
             crate::theme::apply(&ctx, false);
             let draw = |events: Vec<egui::Event>| {
                 let mut action = None;
-                let _ = ctx.run(
+                ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -2284,15 +2265,16 @@ mod mobile_layout_tests {
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
+                    |ui| {
                         egui::CentralPanel::default()
                             .frame(egui::Frame::NONE)
-                            .show(ctx, |ui| {
+                            .show(ui, |ui| {
                                 action =
                                     return_bar(ui, screenshot, false, None, crate::theme::Palette::LIGHT);
                             });
                     },
-                );
+                )
+                .drop_without_applying_deltas();
                 action
             };
             for _ in 0..3 {
@@ -2324,14 +2306,15 @@ mod mobile_layout_tests {
         };
         let frame = |events: Vec<egui::Event>| {
             let mut action = None;
-            let _ = ctx.run(egui::RawInput {
+            ctx.run_ui(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 52.0))),
                 events, ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+            }, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                     action = return_bar(ui, false, false, Some(&placed), crate::theme::Palette::LIGHT);
                 });
-            });
+            })
+            .drop_without_applying_deltas();
             action
         };
         let at = |x| egui::pos2(x, 26.0);
@@ -2406,7 +2389,7 @@ mod mobile_layout_tests {
     #[test]
     fn touch_zoom_preserves_desktop_dpi_pointer_and_ime_coordinates() {
         let ctx = egui::Context::default();
-        ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(scale_viewport_ime));
+        ctx.on_end_pass("snug-viewport-ime", std::sync::Arc::new(|ui| scale_viewport_ime(ui.ctx())));
         let desktop = egui::ViewportId::from_hash_of("snug-desktop-settings");
 
         let phone = secondary::viewport_id("phone");
@@ -2435,18 +2418,24 @@ mod mobile_layout_tests {
                 else { None };
             let zoom = apply_touch_viewport_zoom(&ctx, &mut raw, requested_zoom, size);
             assert_eq!(zoom, expected_zoom);
-            let output = ctx.run(raw, |ctx| {
+            let mut output = ctx.run_ui(raw, |_ui| {
                 let effective_dpi = ctx.pixels_per_point();
                 let pointer = ctx.input(|input| input.pointer.hover_pos()).unwrap();
                 assert!((effective_dpi - native_dpi * expected_zoom).abs() < 0.001);
-                let screen_rect = ctx.input(|input| input.screen_rect());
+                let screen_rect = ctx.input(|input| input.viewport_rect());
                 assert!((screen_rect.size() * effective_dpi - window_size).length() < 0.001);
                 assert!((pointer.to_vec2() * effective_dpi - pointer_px).length() < 0.001);
                 ctx.output_mut(|output| {
                     let caret = egui::Rect::from_min_size(pointer, egui::vec2(1.0, 20.0));
-                    output.ime = Some(egui::output::IMEOutput { rect: caret, cursor_rect: caret });
+                    output.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect: caret,
+                        cursor_rect: caret,
+                        should_interrupt_composition: false,
+                    });
                 });
             });
+            output.textures_delta.clear();
             let ime_px = output.platform_output.ime.unwrap().rect.min.to_vec2() * native_dpi;
             assert!((ime_px - pointer_px).length() < 0.001);
         }

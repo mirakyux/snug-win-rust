@@ -20,11 +20,11 @@
 
 | 仓库 | 对照版本 | 本轮已吸收或保留 | 仍需对齐或验收 |
 | --- | --- | --- | --- |
-| [zephyr4123/snug](https://github.com/zephyr4123/snug) | v2.16.3（2026-12-12），主线 `ee144779f1` | 逐屏操作模式、窗口归还、字号分档、资源库置顶和排序、远控比例建议。撤屏时复核窗口和目标位置 | 多屏下线与合盖唤醒待硬件验收。ToDesk 尚未接入，RustDesk 1.5.4+ 待双端实测 |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | v2.16.3（2026-12-12），主线 `ee144779f1` | 逐屏操作模式、窗口归还、字号分档、资源库置顶和排序、远控比例建议。撤屏时复核窗口和目标位置 | 多屏下线与合盖唤醒待硬件验收。ToDesk Windows 仅有社区实现参考，RustDesk 1.5.4+ 待双端实测 |
 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | `4d133ac340`，v0.2.52 | Windows 设置、窗口归还和桌面/触摸模式接线的参考；当前候选源码已吸收逐屏模式、设置重开修复和字号跟随 | 远控中的模式切换、焦点和输入仍需真实客户端验证 |
-| [nicocart/snug-win](https://github.com/nicocart/snug-win) | `6d5b6f899c`，v1.9.0 | CrossDesk 1.7.8 的 slot 0 新轮次重枚举、会话断线输入复位，以及已有的显示身份保护和有限重试 | CrossDesk 手机端选屏、键鼠和多屏切换仍需双端实测；严格的进程、输入标记和拓扑身份校验继续保留 |
+| [nicocart/snug-win](https://github.com/nicocart/snug-win) | v1.10.0，`562102b0a0`（Windows ToDesk 提交 `4f1a8a7d5a`） | CrossDesk 1.7.8 的 slot 0 新轮次重枚举、会话断线输入复位、显示身份保护；新增 ToDesk Windows 视频会话进程标记参考 | ToDesk Rust 接入为默认关闭实验项，真实连断、切屏和触摸待验；附属对话框自动改屏幕宽度不采纳；严格的进程、输入标记和拓扑身份校验继续保留 |
 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | `be7d7c1e9c`，v2.7.5 | 向日葵作为独立实验客户端接入；保留按被控桌面会话建屏/收屏和诊断信息的边界 | 不把日志增长单独当成新连接证据；向日葵真实连接、断开和触控仍未完成双端验收 |
-| [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | `f06b3b69a2`，v2.13.0 | 普通 RustDesk 只读会话检测；TangSY 扩展的真实画布可用于显式填写 RustDesk 视口 | 普通 RustDesk 没有画布协议，画布身份不明时显示 Unknown；分辨率只填草稿，必须由用户显式应用 |
+| [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | v2.13.1，`cb98202617` | 普通 RustDesk 只读会话检测；TangSY 扩展的真实画布可用于显式填写 RustDesk 视口 | v2.13.1 主要更新 macOS CI、合盖撤屏和文件面板行为；普通 RustDesk 没有画布协议，画布身份不明时显示 Unknown；分辨率只填草稿，必须由用户显式应用 |
 
 四个社区分支的整合记录见[2026-12-08 整合记录](upstream-integration-20261208.md)。
 
@@ -37,9 +37,11 @@
 
 ### v2.16.0 ToDesk 与 v2.16.1 RustDesk 更新评估
 
-原版 [v2.16.0 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)将 ToDesk 支持列为新增功能，并报告 iPhone 真机与 Android 模拟器全流程测试。原版通过 macOS 上的 `ToDesk_Session` 会话进程判断是否有人进入桌面；推流日志只用于识别当前投射屏幕，不独立证明会话。该进程名、ScreenCaptureKit 日志及其输入信号都不能直接假定适用于 Windows。
+原版 [v2.16.0 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.0)将 ToDesk 支持列为新增功能，并报告 iPhone 真机与 Android 模拟器全流程测试。原版 macOS 适配用 `ToDesk_Session` 和 ScreenCaptureKit 信号，这些不能直接假定适用于 Windows。独立 Windows C# 参考在 [`nicocart/snug-win` v1.10.0 commit `4f1a8a7d5a`](https://github.com/nicocart/snug-win/commit/4f1a8a7d5a)记录了 ToDesk 5.2.3.0 的 `ToDesk.exe --isVideoSession=true`，旧 4.x 可能使用 `ToDesk_Session.exe`；普通 GUI、service、摄像头和 MCP 子进程不应建立桌面会话。推流只供当前屏幕识别，`.xlog` 未解析。参考仓库明确仍需真实 Windows 客户端验证生命周期。
 
-当前 Windows Rust 代码尚无 ToDesk 会话或投射屏适配。继续实现前，需要在 Windows ToDesk 与手机连接时确认可观测的进程生命周期、推流屏幕信号和输入事件来源，并验证断开、后台、切屏及触摸行为。完成这些证据之前，ToDesk 保持“待评估”，README 不将其列为已支持客户端。[原版适配说明](https://github.com/zephyr4123/snug/blob/main/docs/remotes/todesk/README.md) · [信号实现](https://github.com/zephyr4123/snug/blob/main/Sources/Remotes/ToDesk/Logic/ToDeskSignals.swift)
+Rust 候选现以默认关闭的实验项接入专用 Windows 会话进程信号：按当前交互 Windows session 检测，精确解析会话参数，读取失败为 Unknown；不以 ToDesk 安装、普通 GUI 或捕获日志猜测连接，不做自动屏幕分辨率切换。该接入只验证了代码与自动化状态机，不等于真实 ToDesk 连断、当前投射屏幕、输入注入、建撤屏和触摸验收。得到用户授权后需接入真实 Windows 客户端与手机，验证连接、断开、重连、切屏和手势。
+
+v1.10.0 的触摸对话框功能还会按附属模态框尺寸自动改手机屏宽度；它违反“分辨率由用户明确应用”的项目约定，因此不移植自动切档。未来可单独评估不改分辨率的保留可见方案。
 
 v2.16.1 修复 RustDesk 1.5.4+ 拒绝第三方进程访问 macOS/Linux 本机 IPC 后的会话识别，改为从 RustDesk 日志判断推流；官方记录验证了 1.5.3 与 1.5.5。Windows 实现走不同边界：`crates/snug-win/src/rustdesk/pipe.rs` 连接 RustDesk 命名管道，并核对服务端进程镜像、PID 代次和 Windows 会话身份，因此不应照搬 Unix IPC 的日志迁移。RustDesk Windows 1.5.4+ 是否仍可正常建立连接、建撤屏和接收输入尚无双端实测，标记为待验证。[v2.16.1 发布说明](https://github.com/zephyr4123/snug/releases/tag/v2.16.1) · [本地管道校验](../crates/snug-win/src/rustdesk/pipe.rs)
 

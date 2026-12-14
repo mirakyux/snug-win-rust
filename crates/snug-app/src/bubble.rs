@@ -167,14 +167,15 @@ impl CopyBubble {
         ctx.show_viewport_deferred(
             Self::viewport_id(),
             builder,
-            move |ctx, _class| {
-                let p = crate::theme::palette(ctx.style().visuals.dark_mode);
+            move |ui, _class| {
+                let ctx = ui.ctx().clone();
+                let p = crate::theme::palette(ui.visuals().dark_mode);
                 egui::CentralPanel::default()
                     .frame(
                         crate::theme::card_frame(p, crate::theme::tokens::SPACE_L)
                             .stroke(egui::Stroke::new(1.0_f32, p.text_weak))
                     )
-                    .show(ctx, |ui| {
+                    .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = crate::theme::tokens::SPACE_S;
                             if ui.add_sized(COPY_SIZE, egui::Button::new("复制")).clicked() {

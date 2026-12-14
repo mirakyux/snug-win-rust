@@ -145,9 +145,9 @@ pub(crate) fn home_bar_frame(palette: Palette) -> egui::Frame {
         ))
 }
 
-/// Draw the shared compact segmented control used for touch navigation and
-/// mutually exclusive settings choices. Text stays visible; selection is shown
-/// by the raised segment rather than by changing label color alone.
+/// Draw mutually exclusive choices with the surface's existing control density.
+/// Touch controls keep their full-width 56 pt targets; desktop choices only use
+/// the width needed by the longest label.
 pub(crate) fn segmented_control(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -156,14 +156,41 @@ pub(crate) fn segmented_control(
     accented: Option<usize>,
     palette: Palette,
 ) -> (egui::Rect, Option<usize>) {
-    let height = tokens::SEGMENTED_HEIGHT;
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    let track = rect.shrink2(egui::vec2(0.0, 3.0));
-    ui.painter()
-        .rect_filled(track, tokens::PILL_RADIUS, palette.touch_fill);
+    let compact = ui.spacing().interact_size.y < tokens::TOUCH_TARGET;
+    let height = if compact {
+        tokens::DESKTOP_TARGET
+    } else {
+        tokens::SEGMENTED_HEIGHT
+    };
+    let font = egui::FontId::proportional(if compact {
+        tokens::FONT_DESKTOP
+    } else {
+        tokens::FONT_TOUCH_LABEL
+    });
+    let width = if compact {
+        let label_width = labels
+            .iter()
+            .map(|label| {
+                ui.painter()
+                    .layout_no_wrap((*label).to_owned(), font.clone(), palette.text)
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max);
+        ((label_width + 2.0 * tokens::SPACE_L) * labels.len() as f32).min(ui.available_width())
+    } else {
+        ui.available_width()
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let visual_height = if compact { 32.0 } else { 40.0 };
+    let track =
+        egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), visual_height));
+    let radius = if compact {
+        tokens::DESKTOP_CONTROL_RADIUS
+    } else {
+        8
+    };
+    ui.painter().rect_filled(track, radius, palette.field);
 
     let width = rect.width() / labels.len() as f32;
     let mut clicked = None;
@@ -176,7 +203,7 @@ pub(crate) fn segmented_control(
         let is_selected = selected == index;
         response.widget_info(|| {
             egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
+                egui::Role::RadioButton,
                 ui.is_enabled(),
                 is_selected,
                 *label,
@@ -184,18 +211,21 @@ pub(crate) fn segmented_control(
         });
 
         if is_selected || response.hovered() || response.has_focus() {
-            let surface = segment.shrink2(egui::vec2(2.0, 3.0));
+            let surface = egui::Rect::from_min_max(
+                egui::pos2(segment.left() + 2.0, track.top() + 2.0),
+                egui::pos2(segment.right() - 2.0, track.bottom() - 2.0),
+            );
             let fill = if is_selected {
                 palette.segment
             } else {
                 palette.card_hover
             };
             ui.painter()
-                .rect_filled(surface, tokens::CONTROL_RADIUS, fill);
+                .rect_filled(surface, radius.saturating_sub(2), fill);
             if is_selected {
                 ui.painter().rect_stroke(
                     surface,
-                    tokens::CONTROL_RADIUS,
+                    radius.saturating_sub(2),
                     egui::Stroke::new(1.0_f32, palette.separator),
                     egui::StrokeKind::Inside,
                 );
@@ -203,8 +233,11 @@ pub(crate) fn segmented_control(
         }
         if response.has_focus() {
             ui.painter().rect_stroke(
-                segment.shrink2(egui::vec2(2.0, 3.0)),
-                tokens::CONTROL_RADIUS,
+                egui::Rect::from_min_max(
+                    egui::pos2(segment.left() + 2.0, track.top() + 2.0),
+                    egui::pos2(segment.right() - 2.0, track.bottom() - 2.0),
+                ),
+                radius.saturating_sub(2),
                 focus_stroke(palette),
                 egui::StrokeKind::Inside,
             );
@@ -213,7 +246,7 @@ pub(crate) fn segmented_control(
             segment.center(),
             egui::Align2::CENTER_CENTER,
             *label,
-            egui::FontId::proportional(tokens::FONT_TOUCH_LABEL),
+            font.clone(),
             if accented == Some(index) {
                 palette.accent
             } else {
@@ -282,11 +315,12 @@ pub fn palette(dark: bool) -> Palette {
 
 /// 把这一档主题应用到 egui（控件默认外观 + 共享触控圆角与间距）。
 pub fn apply(ctx: &egui::Context, dark: bool) {
-    ctx.set_theme(if dark {
+    let theme = if dark {
         egui::Theme::Dark
     } else {
         egui::Theme::Light
-    });
+    };
+    ctx.set_theme(theme);
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
@@ -318,9 +352,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     // 选中态用强调色，和原版页签的蓝一致。
     visuals.selection.bg_fill = p.selected_fill;
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, p.accent);
-    ctx.set_visuals(visuals);
+    ctx.set_visuals_of(theme, visuals);
     // 控件沿用原版 12 点圆角，避免卡片和按钮各自一套形状。
-    let mut style = (*ctx.style()).clone();
+    let mut style = (*ctx.style_of(theme)).clone();
     style.spacing.interact_size = egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET);
     style.spacing.button_padding = egui::vec2(tokens::SPACE_M, 10.0);
     style.spacing.item_spacing = egui::vec2(tokens::SPACE_S, tokens::SPACE_S);
@@ -347,21 +381,36 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
     style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(tokens::CONTROL_RADIUS);
-    ctx.set_style(style);
+    ctx.set_style_of(theme, style);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn run_ui_clean(
+        ctx: &egui::Context,
+        mut input: egui::RawInput,
+        f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        if let Some(rect) = input.screen_rect {
+            let viewport = input.viewports.entry(input.viewport_id).or_default();
+            viewport.inner_rect = Some(rect);
+            viewport.outer_rect = Some(rect);
+        }
+        let mut output = ctx.run_ui(input, f);
+        output.textures_delta.clear();
+        output
+    }
+
     #[test]
     fn explicit_theme_keeps_the_same_visuals_on_subsequent_frames() {
         let ctx = egui::Context::default();
         for dark in [false, true, false] {
             apply(&ctx, dark);
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                assert_eq!(ctx.style().visuals.dark_mode, dark);
-                assert_eq!(ctx.style().visuals.panel_fill, palette(dark).bg);
+            let _ = run_ui_clean(&ctx, egui::RawInput::default(), |ui| {
+                assert_eq!(ui.visuals().dark_mode, dark);
+                assert_eq!(ui.visuals().panel_fill, palette(dark).bg);
             });
         }
     }
@@ -408,8 +457,13 @@ mod tests {
         assert_eq!(tokens::FONT_TOUCH_LABEL, 15.0);
         assert_eq!(tokens::TOUCH_ACTION_ICON, 24.0);
         assert_eq!(tokens::TOUCH_ACTION_SURFACE, 44.0);
-        assert!((tokens::FONT_TITLE_LARGE / tokens::FONT_TOUCH_APP_TITLE - 40.0 / 22.0).abs() < 0.01);
-        assert!((tokens::FONT_TOUCH_APP_TITLE / tokens::FONT_TOUCH_APP_SUBTITLE - 22.0 / 18.0).abs() < 0.01);
+        assert!(
+            (tokens::FONT_TITLE_LARGE / tokens::FONT_TOUCH_APP_TITLE - 40.0 / 22.0).abs() < 0.01
+        );
+        assert!(
+            (tokens::FONT_TOUCH_APP_TITLE / tokens::FONT_TOUCH_APP_SUBTITLE - 22.0 / 18.0).abs()
+                < 0.01
+        );
         assert_eq!(tokens::TOUCH_APP_ICON, 40.0);
     }
 
@@ -417,15 +471,16 @@ mod tests {
     fn shared_segments_keep_a_56_point_hit_area_and_switch_on_tap() {
         let ctx = egui::Context::default();
         apply(&ctx, false);
-        let id = egui::Id::new(("test", "segments"));
+        let id = egui::Id::unique(("test", "segments"));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 120.0));
-        let _ = ctx.run(
+        let _ = run_ui_clean(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(screen),
                 ..Default::default()
             },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let (rect, clicked) = segmented_control(
                         ui,
                         id,
@@ -445,7 +500,8 @@ mod tests {
 
         let mut clicked = None;
         for pressed in [true, false] {
-            let _ = ctx.run(
+            let _ = run_ui_clean(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events: vec![
@@ -459,8 +515,8 @@ mod tests {
                     ],
                     ..Default::default()
                 },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         let (_, selected) = segmented_control(
                             ui,
                             id,
@@ -475,6 +531,49 @@ mod tests {
             );
         }
         assert_eq!(clicked, Some(1));
+    }
+
+    #[test]
+    fn desktop_segments_fit_their_labels_without_stretching_the_page() {
+        let ctx = egui::Context::default();
+        apply(&ctx, false);
+        let id = egui::Id::unique(("test", "desktop-segments"));
+        let output = run_ui_clean(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760.0, 120.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    compact_controls(ui);
+                    let available = ui.available_width();
+                    let (rect, clicked) = segmented_control(
+                        ui,
+                        id,
+                        &["关闭", "连接时显示", "始终显示"],
+                        1,
+                        None,
+                        Palette::LIGHT,
+                    );
+                    assert!(rect.width() < available * 0.75);
+                    assert_eq!(rect.height(), tokens::DESKTOP_TARGET);
+                    assert_eq!(clicked, None);
+                });
+            },
+        );
+        let first = ctx.read_response(id.with(0)).unwrap().rect;
+        for index in 1..3 {
+            let rect = ctx.read_response(id.with(index)).unwrap().rect;
+            assert!((rect.width() - first.width()).abs() < 0.01);
+        }
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == Palette::LIGHT.field && rect.rect.height() == 32.0)));
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == Palette::LIGHT.segment && rect.rect.height() == 28.0)));
     }
 
     #[test]
@@ -576,8 +675,8 @@ mod tests {
     #[test]
     fn compact_controls_keep_desktop_density_and_corner_radius() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_ui_clean(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 compact_controls(ui);
                 assert_eq!(ui.spacing().interact_size, egui::vec2(32.0, 24.0));
                 assert_eq!(
@@ -592,8 +691,8 @@ mod tests {
     fn theme_gives_standard_buttons_and_checkboxes_touch_height() {
         let ctx = egui::Context::default();
         apply(&ctx, false);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let _ = run_ui_clean(&ctx, egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let mut checked = false;
                 for response in [ui.button("设置"), ui.checkbox(&mut checked, "自动开屏")] {
                     assert!(

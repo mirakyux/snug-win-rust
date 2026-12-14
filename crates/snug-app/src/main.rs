@@ -26,6 +26,7 @@ mod theme;
 mod shots;
 mod startup;
 mod tray;
+mod todesk_session;
 mod ui;
 
 use eframe::egui;
@@ -210,7 +211,7 @@ fn main() -> eframe::Result<()> {
         viewport,
         persist_window: false,
         // Decouple both windows from the display's next vblank, including an off-screen root.
-        vsync: false,
+        glow_options: eframe::egui_glow::GlowConfiguration { vsync: false, ..Default::default() },
         ..Default::default()
     };
 

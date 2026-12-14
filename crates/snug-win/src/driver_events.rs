@@ -9,7 +9,7 @@ use windows::Win32::System::EventLog::{
     EvtRender, EvtRenderEventXml,
 };
 use windows::Win32::System::Time::FileTimeToSystemTime;
-use windows::core::{HRESULT, PCWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const MAX_RECORDS: usize = 500;
 const MAX_XML_BYTES: usize = 1024 * 1024;
@@ -69,7 +69,7 @@ pub fn read_driver_events(start_ms: u64, end_ms: u64) -> Result<DriverEvents, St
         if let Err(error) =
             unsafe { EvtNext(result.0, &mut raw, EVENT_READ_TIMEOUT_MS, 0, &mut returned) }
         {
-            if error.code() == HRESULT::from_win32(ERROR_NO_MORE_ITEMS.0) {
+            if error.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
                 break;
             }
             return Err(format!("EvtNext System/VirtualDisplayDriver: {error}"));
@@ -112,7 +112,7 @@ fn render_xml(event: &EventHandle) -> Result<Option<String>, String> {
         )
     };
     match render {
-        Err(error) if error.code() == HRESULT::from_win32(ERROR_INSUFFICIENT_BUFFER.0) => {}
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
         Err(error) => return Err(format!("EvtRender buffer size: {error}")),
         Ok(()) => return Err("EvtRender did not size the XML buffer".into()),
     }
