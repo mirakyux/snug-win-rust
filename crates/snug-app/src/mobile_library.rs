@@ -343,6 +343,7 @@ pub struct MobileLibraryUi {
     confirming: Option<Confirm>,
     previous_view: Option<(Option<u32>, bool, bool)>,
     previous_placed: Option<WindowKey>,
+    portrait_notice: Option<DeskNotice>,
     view: LibraryView,
 }
 
@@ -662,6 +663,7 @@ impl MobileLibraryUi {
     pub fn hide(&mut self) {
         self.searching = false;
         self.query.clear();
+        self.portrait_notice = None;
         self.view.hide();
     }
 
@@ -1699,7 +1701,7 @@ impl MobileLibraryUi {
             ui.vertical(|ui| {
                 ui.set_max_width(ui.available_width());
                 egui::ScrollArea::vertical()
-                    .id_salt("library-window-detail")
+                    .id_salt(("library-window-detail", self.selected))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(app) = self
@@ -1748,6 +1750,9 @@ impl MobileLibraryUi {
         let mut action = None;
         let busy = !preview && state.work.is_some();
         let landscape = ctx.screen_rect().width() > ctx.screen_rect().height();
+        if preview || state.notice.is_none() {
+            self.portrait_notice = None;
+        }
         if !self.searching || busy {
             egui::TopBottomPanel::top("library-navigation")
                 .frame(egui::Frame::default().fill(palette.bg).inner_margin(
@@ -1936,6 +1941,7 @@ impl MobileLibraryUi {
                         } else if let Some(notice) = &state.notice {
                             notice_row(ui, notice, &mut action);
                         }
+                        let mut reset_scroll = false;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             let width =
@@ -2012,14 +2018,15 @@ impl MobileLibraryUi {
                                 );
                                 if response.clicked() {
                                     self.query.clear();
-                                    self.confirming = None;
+                                    self.focus_search = true;
                                 }
                             }
+                            reset_scroll = self.focus_search || response.changed();
                             if self.focus_search {
                                 response.request_focus();
                                 self.focus_search = false;
                             }
-                            if response.changed() {
+                            if reset_scroll {
                                 self.confirming = None;
                             }
                             if action_pill(
@@ -2040,69 +2047,71 @@ impl MobileLibraryUi {
                                 self.confirming = None;
                             }
                         });
-                        egui::ScrollArea::vertical()
+                        let mut results = egui::ScrollArea::vertical()
                             .id_salt("library-search")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if preview {
-                                    preview_content(ui);
-                                }
-                                self.search_results(
+                            .auto_shrink([false, false]);
+                        if reset_scroll {
+                            results = results.vertical_scroll_offset(0.0);
+                        }
+                        results.show(ui, |ui| {
+                            if preview {
+                                preview_content(ui);
+                            }
+                            self.search_results(ui, library, &apps, state, palette, &mut action);
+                        });
+                    } else if landscape {
+                        self.landscape(ui, library, &apps, state, preview, &mut action);
+                    } else {
+                        let mut pin_tabs = false;
+                        let notice = state.notice.as_ref().filter(|_| !preview);
+                        // Keep long notices scrollable without losing the original list position.
+                        let mut content = egui::ScrollArea::vertical().id_salt((
+                            "library-content",
+                            self.tab == Tab::All,
+                            notice.is_some(),
+                        ));
+                        if notice != self.portrait_notice.as_ref() {
+                            self.portrait_notice.clone_from(&state.notice);
+                            content = content.vertical_scroll_offset(0.0);
+                        }
+                        let scroll = content.auto_shrink([false, false]).show(ui, |ui| {
+                            if let Some(notice) = notice {
+                                notice_row(ui, notice, &mut action);
+                            }
+                            self.header(ui, palette, false);
+                            ui.add_space(theme::tokens::SPACE_M - theme::tokens::SPACE_XS);
+                            let should_pin =
+                                ui.cursor().top() <= ui.clip_rect().top() + theme::tokens::SPACE_M;
+                            pin_tabs = should_pin;
+                            let tabs = if should_pin {
+                                ui.allocate_exact_size(
+                                    egui::vec2(
+                                        ui.available_width(),
+                                        theme::tokens::SEGMENTED_HEIGHT,
+                                    ),
+                                    egui::Sense::hover(),
+                                )
+                                .0
+                            } else {
+                                self.segments(ui, palette)
+                            };
+                            ui.add_space(theme::tokens::SPACE_M);
+                            if preview {
+                                preview_content(ui);
+                            }
+                            match self.tab {
+                                Tab::Running => self.running_page(
                                     ui,
                                     library,
                                     &apps,
                                     state,
                                     palette,
                                     &mut action,
-                                );
-                            });
-                    } else if landscape {
-                        self.landscape(ui, library, &apps, state, preview, &mut action);
-                    } else {
-                        let mut pin_tabs = false;
-                        let scroll = egui::ScrollArea::vertical()
-                            .id_salt(("library-content", self.tab == Tab::All))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                if !preview && let Some(notice) = &state.notice {
-                                    notice_row(ui, notice, &mut action);
-                                }
-                                self.header(ui, palette, false);
-                                ui.add_space(theme::tokens::SPACE_M - theme::tokens::SPACE_XS);
-                                let should_pin = ui.cursor().top()
-                                    <= ui.clip_rect().top() + theme::tokens::SPACE_M;
-                                pin_tabs = should_pin;
-                                let tabs = if should_pin {
-                                    ui.allocate_exact_size(
-                                        egui::vec2(
-                                            ui.available_width(),
-                                            theme::tokens::SEGMENTED_HEIGHT,
-                                        ),
-                                        egui::Sense::hover(),
-                                    )
-                                    .0
-                                } else {
-                                    self.segments(ui, palette)
-                                };
-                                ui.add_space(theme::tokens::SPACE_M);
-                                if preview {
-                                    preview_content(ui);
-                                }
-                                match self.tab {
-                                    Tab::Running => self.running_page(
-                                        ui,
-                                        library,
-                                        &apps,
-                                        state,
-                                        palette,
-                                        &mut action,
-                                    ),
-                                    Tab::All => {
-                                        self.all_grid(ui, library, state, palette, &mut action)
-                                    }
-                                }
-                                tabs
-                            });
+                                ),
+                                Tab::All => self.all_grid(ui, library, state, palette, &mut action),
+                            }
+                            tabs
+                        });
                         if pin_tabs {
                             egui::Area::new(control_id("sticky-tabs", ()))
                                 .order(egui::Order::Foreground)
@@ -2156,6 +2165,9 @@ pub(crate) fn notice_row(
         DeskNotice::OpenFailed { app } => format!("无法打开 {app}"),
         DeskNotice::NoNewWindow { app } => format!("{app} 没有打开新窗口"),
         DeskNotice::NoWindow { app } => format!("未找到 {app} 的窗口"),
+        DeskNotice::QuitRestoreFailed { app } => {
+            format!("未能还原 {app} 的窗口，已取消退出。请稍后重试。")
+        }
         DeskNotice::QuitStalled { app, pid } => {
             format!(
                 "{app}（PID {pid}）尚未退出。请先处理保存对话框。强制退出会结束该进程及其子进程。"
@@ -3448,6 +3460,142 @@ mod tests {
                 .all(|rect| rect.top() >= app_title.top() + TARGET / 2.0),
             "narrow cards stack all action pills below the readable app title: {app_title:?} {action_rows:?}"
         );
+    }
+
+    fn scroll_fixture() -> Library {
+        let template = fixture().running()[0].clone();
+        let running = (0..2)
+            .map(|index| {
+                let mut app = template.clone();
+                app.pid += index;
+                app.app.name = format!("Editor {index}");
+                app.app.app_id = format!("editor{index}.exe");
+                app.windows = (1..=24)
+                    .map(|handle| WindowInfo {
+                        key: WindowKey::new(app.pid, handle),
+                        app_name: app.app.name.clone(),
+                        app_id: Some(app.app.app_id.clone()),
+                        title: format!("Document {index}-{handle}"),
+                        minimized: false,
+                    })
+                    .collect();
+                app
+            })
+            .collect();
+        Library::with_data(Vec::new(), running)
+    }
+
+    fn scroll_down(
+        ctx: &egui::Context,
+        view: &mut MobileLibraryUi,
+        library: &mut Library,
+        state: &DeskState,
+        size: egui::Vec2,
+    ) -> egui::FullOutput {
+        let pointer = egui::Event::PointerMoved(egui::pos2(size.x * 0.75, size.y * 0.6));
+        frame(ctx, view, library, state, size, vec![pointer]);
+        // Small, smooth deltas avoid a wheel animation spilling into the next interaction.
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -6.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(ctx, view, library, state, size, vec![wheel; 80]);
+        frame(ctx, view, library, state, size, vec![]).0
+    }
+
+    fn visible(output: &egui::FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|shape| {
+            text_rect(&shape.shape, label)
+                .is_some_and(|rect| shape.clip_rect.contains(rect.center()))
+        })
+    }
+
+    #[test]
+    fn portrait_scroll_reveals_new_failure_once_and_restores_the_list_on_dismiss() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi::default();
+        let mut library = scroll_fixture();
+        let state = DeskState::default();
+        let size = egui::vec2(280.0, 420.0);
+        let scrolled = scroll_down(&ctx, &mut view, &mut library, &state, size);
+        assert!(!visible(&scrolled, "搜索 App"));
+        let failed = state
+            .clone()
+            .with_notice(Some(DeskNotice::QuitRestoreFailed {
+                app: "Editor 0".into(),
+            }));
+        let (output, _) = frame(&ctx, &mut view, &mut library, &failed, size, vec![]);
+        assert!(visible(
+            &output,
+            "未能还原 Editor 0 的窗口，已取消退出。请稍后重试。"
+        ));
+        assert!(visible(&output, "稍后"));
+        let more = scroll_down(&ctx, &mut view, &mut library, &failed, size);
+        assert!(!visible(&more, "稍后"));
+        let next = state.clone().with_notice(Some(DeskNotice::ScreenNotReady));
+        assert_eq!(
+            click("稍后", &ctx, &mut view, &mut library, &next, size),
+            Some(LibraryAction::DismissNotice)
+        );
+        let (restored, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert!(!visible(&restored, "搜索 App"));
+    }
+
+    #[test]
+    fn landscape_scroll_stays_with_each_selected_app() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi::default();
+        let mut library = scroll_fixture();
+        let state = DeskState::default();
+        let size = egui::vec2(940.0, 525.0);
+        let scrolled = scroll_down(&ctx, &mut view, &mut library, &state, size);
+        assert!(!visible(&scrolled, "Document 0-1"));
+        click("Editor 1", &ctx, &mut view, &mut library, &state, size);
+        let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert!(visible(&output, "Document 1-1"));
+        click("Editor 0", &ctx, &mut view, &mut library, &state, size);
+        let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert!(!visible(&output, "Document 0-1"));
+    }
+
+    #[test]
+    fn search_scroll_resets_on_typing_and_clearing() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut view = MobileLibraryUi::default();
+        let template = fixture().running()[0].app.clone();
+        let apps = (0..24)
+            .map(|i| AppInfo {
+                name: format!("Editor {i:02}"),
+                app_id: format!("app{i}.exe"),
+                ..template.clone()
+            })
+            .collect();
+        let mut library = Library::with_data(apps, Vec::new());
+        let state = DeskState::default();
+        let size = egui::vec2(375.0, 600.0);
+        click("搜索 App", &ctx, &mut view, &mut library, &state, size);
+        let scrolled = scroll_down(&ctx, &mut view, &mut library, &state, size);
+        assert!(!visible(&scrolled, "Editor 00"));
+        let events = vec![egui::Event::Text("Editor".into())];
+        let (results, _) = frame(&ctx, &mut view, &mut library, &state, size, events);
+        assert_eq!(view.query, "Editor");
+        assert!(visible(&results, "Editor 00"));
+        let scrolled = scroll_down(&ctx, &mut view, &mut library, &state, size);
+        assert!(!visible(&scrolled, "Editor 00"));
+        click_id(
+            control_id("clear-search", ()),
+            &ctx,
+            &mut view,
+            &mut library,
+            &state,
+            size,
+        );
+        let (cleared, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+        assert!(visible(&cleared, "Editor 00"));
     }
 
     #[test]

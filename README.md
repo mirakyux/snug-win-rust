@@ -46,7 +46,7 @@ Snug 装在被控 Windows 电脑上，为手机、平板或另一台电脑准备
 
 ## 与 Snug 原项目的功能跟进
 
-本项目是 [Snug 原项目](https://github.com/zephyr4123/snug) 的 Windows Rust 实现。功能跟进基线已更新至原项目 **v2.16.1**（2026-12-10）。资源库置顶、逐屏操作模式、窗口归还和远控比例建议等共通能力已接入；Windows 的显式应用分辨率、UU 超级屏复用和系统主屏控制按本平台行为保留。
+本项目是 [Snug 原项目](https://github.com/zephyr4123/snug) 的 Windows Rust 实现，已跟进至原项目 **v2.16.3**（2026-12-12）。Windows 版保留显式应用分辨率、UU 超级屏复用和系统主屏控制。
 
 | Snug 原项目功能 | Windows 开发分支（dev） |
 | --- | --- |
@@ -57,6 +57,7 @@ Snug 装在被控 Windows 电脑上，为手机、平板或另一台电脑准备
 | 按远控画面比例适配 | 为 UU、CrossDesk、RustDesk 和连连控提供比例建议；Windows 先填入分辨率草稿，点击「应用分辨率」后生效。 |
 | v2.16.0 ToDesk 接入 | Windows 版尚未接入。上游依赖 macOS 专属的会话进程和推流信号；Windows ToDesk 的可靠会话、屏幕识别与输入信号仍待确认，当前不宣称支持。 |
 | v2.16.1 RustDesk 1.5.4+ | 上游为 macOS/Linux 改用日志识别会话；Windows 继续使用自身具名管道与进程、会话身份校验。RustDesk 1.5.4+ 的 Windows 双端兼容仍待实测。 |
+| v2.16.2–v2.16.3 撤屏时保护窗口 | 撤掉电脑副屏前，按窗口当前大小搬回主屏，跳过已移走或最小化的窗口。多屏先后下线时，跳过已不在活动屏上的旧位置。合盖行为由 Windows 电源设置决定。 |
 
 Windows 使用自己的虚拟显示驱动和托盘；macOS Dock 等平台专属功能不适用。ToDesk 的上游实现与 Windows 评估边界见[功能跟进记录](docs/macos-feature-gaps.md)和[上游清单](docs/upstream-watch.md)。[完整更新记录](CHANGELOG.md)
 

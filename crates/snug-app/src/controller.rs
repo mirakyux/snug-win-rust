@@ -1079,6 +1079,11 @@ impl Controller {
             .clone()
     }
 
+    /// 手动选择的建屏目标，独立于 UU 暂时显示的面板。
+    pub(crate) fn manual_screen(&self) -> Option<String> {
+        self.active_screen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// 切换界面当前显示哪块屏（`None` = 主触控屏）。
     ///
     /// 默认切换建屏目标；启用多屏时只切换主面板。

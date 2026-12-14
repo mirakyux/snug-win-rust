@@ -61,6 +61,7 @@ pub enum DeskNotice {
     OpenFailed { app: String },
     NoNewWindow { app: String },
     NoWindow { app: String },
+    QuitRestoreFailed { app: String },
     QuitStalled { app: String, pid: i32 },
     Reshaped,
     ReshapeFailed,

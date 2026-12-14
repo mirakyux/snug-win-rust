@@ -877,19 +877,15 @@ impl<S: AppSystem> AppControl for Apps<S> {
             .is_some_and(|target| self.request_new_window(target))
     }
 
-    /// C# `QuitAsync`：先给主窗口发 `WM_CLOSE`，没有窗口也算成功。
-    ///
-    /// C# 是 `MainWindowHandle != 0` 时 `CloseMainWindow()`，否则枚举可见窗口逐个
-    /// `PostMessage(WM_CLOSE)`。真机上 `MainWindowHandle == 0` 又存在可见窗口的情况
-    /// 极少，这里统一为"给第一个可见窗口发关闭"，其余窗口由应用自己收尾。
+    /// 优先给可见主窗口发 WM_CLOSE。还原后可能只剩最小化窗口，仍然可以请求关闭。
     fn quit(&self, pid: i32) -> bool {
         if !self.system.process_alive(pid) {
             return true;
         }
-        if let Some(first) = self.shown_windows(pid).into_iter().next() {
-            self.system.post_close(first.key.handle);
-        }
-        true
+        self.system.standard_windows(true).into_iter()
+            .filter(|window| window.key.pid == pid)
+            .min_by_key(|window| window.minimized)
+            .is_some_and(|window| self.system.post_close(window.key.handle))
     }
 
     /// C# `ForceQuitAsync`。
@@ -2068,6 +2064,7 @@ mod tests {
         start_behavior: StartBehavior,
         started: std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>,
         closed: std::sync::Mutex<Vec<u64>>,
+        reject_close: bool,
         focused: std::sync::Mutex<Vec<WindowKey>>,
         focus_lost: bool,
         ctrl_n: std::sync::Mutex<Vec<bool>>,
@@ -2153,7 +2150,7 @@ mod tests {
 
         fn post_close(&self, handle: u64) -> bool {
             self.closed.lock().unwrap().push(handle);
-            true
+            !self.reject_close
         }
 
         fn focus(&self, window: WindowKey) {
@@ -2444,6 +2441,31 @@ mod tests {
 
         assert!(apps.force_quit(10));
         assert_eq!(*apps.system().killed.lock().unwrap(), vec![10]);
+    }
+
+    #[test]
+    fn quit_prefers_visible_windows_and_can_close_a_minimized_app() {
+        let mut system = FakeSystem::default();
+        system.alive = vec![10];
+        system.window(10, 101, "Code", Some("Code.exe"), "a.rs");
+        system.window(10, 102, "Code", Some("Code.exe"), "b.rs");
+        system.windows[0].minimized = true;
+        let mut apps = Apps::with_system(system);
+        assert!(apps.quit(10));
+        apps.system.windows[1].minimized = true;
+        assert!(apps.quit(10));
+        assert_eq!(*apps.system().closed.lock().unwrap(), vec![102, 101]);
+    }
+
+    #[test]
+    fn quit_reports_failure_if_windows_rejects_the_close_request() {
+        let mut system = FakeSystem::default();
+        system.alive = vec![10];
+        system.window(10, 101, "Code", Some("Code.exe"), "a.rs");
+        system.reject_close = true;
+        let apps = Apps::with_system(system);
+        assert!(!apps.quit(10));
+        assert_eq!(*apps.system().closed.lock().unwrap(), vec![101]);
     }
 
     #[test]

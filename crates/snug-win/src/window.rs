@@ -25,7 +25,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -375,6 +376,10 @@ pub trait WindowApi: Send + Sync {
     fn root_of(&self, handle: u64) -> Option<u64>;
     /// 窗口所在显示器的矩形（C# `IsLikelyFullScreen` 里的 `GetMonitorInfoW`）。
     fn monitor_rect_of(&self, handle: u64) -> Option<Rect>;
+    fn has_monitor_at(&self, point: snug_core::Point) -> bool {
+        let pixel = POINT { x: point.x.floor() as i32, y: point.y.floor() as i32 };
+        !unsafe { MonitorFromPoint(pixel, MONITOR_DEFAULTTONULL) }.is_invalid()
+    }
 }
 
 /// `ShowWindow` 的三个用途，对应 C# 的 `SW_*`。
@@ -699,13 +704,14 @@ impl<A: WindowApi> WindowControl for Windows<A> {
             let Some(probe) = self.api.probe(key.handle) else {
                 continue;
             };
-            if probe.minimized {
+            if probe.pid != key.pid || probe.minimized || !probe.visible || probe.cloak_flags != 0 {
                 continue;
             }
             let Some(now) = self.api.visible_bounds(key.handle) else {
                 continue;
             };
-            if now.matches(*saved, RESTORE_TOLERANCE) {
+            // 一块屏延迟下线时，快照里的另一块屏可能也已经撤掉了。
+            if now.matches(*saved, RESTORE_TOLERANCE) || !self.api.has_monitor_at(saved.center()) {
                 continue;
             }
             let _ = self.move_window(*key, *saved);
@@ -1766,6 +1772,10 @@ mod tests {
         fn monitor_rect_of(&self, _handle: u64) -> Option<Rect> {
             Some(Rect::new(0.0, 0.0, 1920.0, 1080.0))
         }
+
+        fn has_monitor_at(&self, point: snug_core::Point) -> bool {
+            (0.0..1920.0).contains(&point.x) && (0.0..1080.0).contains(&point.y)
+        }
     }
 
     fn fast_timings() -> WindowTimings {
@@ -2060,6 +2070,21 @@ mod tests {
         assert_eq!(input_outcome(3, 4), ZoomOutcome::Uncertain);
         assert_eq!(input_outcome(4, 4), ZoomOutcome::Applied);
         assert_eq!(input_outcome(5, 4), ZoomOutcome::Uncertain);
+    }
+
+    #[test]
+    fn delayed_restore_keeps_windows_off_a_retired_screen() {
+        let now = Rect::new(100.0, 100.0, 500.0, 400.0);
+        let (service, state) = make(vec![
+            fake_window(0x10, 100, now),
+            fake_window(0x11, 100, now),
+        ]);
+        let snapshot = HashMap::from([
+            (WindowKey::new(100, 0x10), Rect::new(1950.0, 10.0, 500.0, 400.0)),
+            (WindowKey::new(100, 0x11), Rect::new(200.0, 50.0, 500.0, 400.0)),
+        ]);
+        service.restore(&snapshot, None);
+        assert_eq!(state.lock().unwrap().set_calls, vec![(0x11, 200, 50, 500, 400)]);
     }
 
     #[test]

@@ -1206,7 +1206,9 @@ impl Desk {
 
     /// 对应 C# `ReturnWindowIfPlacedAsync`：铺着的窗口属于这个 pid 就先还回原位再对宽度。
     pub fn return_window_if_placed(&self, pid: i32) {
-        self.inner.slot.run(move |core: &mut DeskCore| core.return_window_if_placed(pid));
+        self.inner.slot.run(move |core: &mut DeskCore| {
+            core.return_window_if_placed(pid);
+        });
     }
 
     /// 对应 C# `EvacuateComputerScreenWindowsAsync`：电脑副屏撤掉前，把落在它矩形内的
@@ -2623,9 +2625,10 @@ impl DeskCore {
         false
     }
 
-    pub(crate) fn return_borrowed_for_pid(&mut self, pid: i32) -> bool {
+    pub(crate) fn return_windows_before_quit(&mut self, pid: i32) -> bool {
         let keys: Vec<_> = self.state().borrowed.into_iter().filter(|w| w.pid == pid).collect();
         keys.into_iter().all(|key| self.return_borrowed_windows(Some(key)))
+            && self.return_window_if_placed(pid)
     }
 
     /// Persist successful returns together. Any unsuccessful entry remains available
@@ -2895,7 +2898,11 @@ impl DeskCore {
             *record = after;
         }
         let Some(offset) = self.original_offset(record.anchor.as_ref()) else { return Some(record.clone()) };
-        if self.shared.windows.move_window(record.window, offset_frame(record.original, offset)).is_none() {
+        // Windows 可能只返回最后一次观测到的位置，即使窗口仍停在别处。
+        let original = offset_frame(record.original, offset);
+        if !self.shared.windows.move_window(record.window, original)
+            .is_some_and(|frame| frame.matches(original, 4.0))
+        {
             return self.stuck_or_gone(record, "挪不动");
         }
 
@@ -3541,28 +3548,19 @@ impl DeskCore {
         }
     }
 
+    pub(crate) fn report_quit_restore_failure(&mut self, app: String) {
+        self.warn(format!("窗口放不回去，先不退出 {app}"));
+        self.set_state(self.state().with_notice(Some(DeskNotice::QuitRestoreFailed { app })));
+    }
+
     /// 对应 C# `Quit` 里排进队列的那段。
     pub(crate) fn quit_app(&mut self, app: RunningApp) {
         let pid = app.pid;
-        if !self.return_borrowed_for_pid(pid) { return; }
-        self.set_state(self.state().with_notice(None).with_quitting_added(pid));
-
-        if let Some(placement) = self.placement.clone()
-            && placement.window.key.pid == pid
-        {
-            if !self.return_to_original(&placement, true) {
-                self.warn(format!(
-                    "{} 放不回去，先不退出 {}",
-                    placement.window.label(),
-                    app.app.name
-                ));
-                self.remove_quitting(pid);
-                let name = placement.window.app_name.clone();
-                self.set_state(self.state().with_notice(Some(DeskNotice::WindowUnresponsive { app: name })));
-                return;
-            }
-            self.match_width();
+        if !self.return_windows_before_quit(pid) {
+            self.report_quit_restore_failure(app.app.name);
+            return;
         }
+        self.set_state(self.state().with_notice(None).with_quitting_added(pid));
 
         self.log(format!("请 {} 退出", app.app.name));
         if !self.shared.apps.quit(pid) {
@@ -3932,15 +3930,15 @@ impl DeskCore {
     }
 
     /// 对应 C# `ReturnWindowIfPlacedAsync`：铺着的窗口属于这个 pid 就先还回原位再对宽度。
-    pub(crate) fn return_window_if_placed(&mut self, pid: i32) {
-        let Some(placement) = self.placement.clone() else {
-            return;
+    fn return_window_if_placed(&mut self, pid: i32) -> bool {
+        let Some(placement) = self.placement.clone().filter(|p| p.window.key.pid == pid) else {
+            return true;
         };
-        if placement.window.key.pid != pid {
-            return;
+        if !self.return_to_original(&placement, true) {
+            return false;
         }
-        self.return_to_original(&placement, true);
         self.match_width();
+        true
     }
 
     /// 对应 C# `EvacuateComputerScreenWindowsAsync`：电脑副屏撤掉前把落在它矩形内的窗口
@@ -3958,8 +3956,16 @@ impl DeskCore {
         let Some(main) = self.shared.displays.main_area() else {
             return;
         };
-        for (key, frame) in self.shared.windows.snapshot() {
-            if !bounds.contains(frame.center()) {
+        for (key, candidate) in self.shared.windows.snapshot() {
+            if !bounds.contains(candidate.center()) {
+                continue;
+            }
+            // 前面的窗口可能要等系统多次调整。轮到这一扇时，以当前屏幕和尺寸为准。
+            let Some(current) = self.shared.windows.look(key) else {
+                continue;
+            };
+            let frame = current.frame;
+            if current.minimized || !bounds.contains(frame.center()) || !self.shared.windows.is_shown(key) {
                 continue;
             }
             let w = frame.width.min(main.width);
@@ -3968,11 +3974,6 @@ impl DeskCore {
             let y = main.y + (main.height - h).max(0.0) / 2.0;
             self.shared.windows.move_window(key, Rect::new(x, y, w, h));
         }
-    }
-
-    /// 对应 C# `Quit` 里"先在别的屏上把这个 App 的窗口还回去"的前置判断。
-    pub(crate) fn placed_pid(&self) -> Option<i32> {
-        self.placement.as_ref().map(|placement| placement.window.key.pid)
     }
 
     /// 对应 C# `PlacedWindowKey`。

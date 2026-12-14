@@ -36,6 +36,12 @@ enum MobileSheet {
     Screens,
 }
 
+enum PrimaryRetry {
+    Edit(Box<AppConfig>),
+    Unpin(String),
+    Dismiss(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelDestination { Remote, Preview, Reentry, Offscreen }
 
@@ -70,6 +76,7 @@ pub(crate) enum LaunchMode {
 
 pub struct PhoneHomeApp {
     pub config: AppConfig,
+    primary_retry: Option<PrimaryRetry>,
     pub paths: Paths,
     /// 虚拟屏驱动管道是否就绪。
     ///
@@ -117,7 +124,6 @@ pub struct PhoneHomeApp {
     viewport_scaling_initialized: bool,
     /// 上次把窗口摆到的手机屏矩形，用来避免每帧重复 `SetWindowPos`。
     last_uu_panel: Option<String>,
-    before_uu_panel: Option<String>,
     pub last_phone_rect: Option<snug_core::Rect>,
     /// 日志框已经显示到文件的第几个字节（增量追加用；日志轮换时归零重来）。
     pub log_seen_len: u64,
@@ -201,25 +207,21 @@ fn select_displayed_screen(
     }
 }
 
-/// A deleted selection cannot be reached by the picker once its virtual screen is gone.
-fn repair_removed_screen_selection(active: &mut Option<String>, config: &AppConfig) -> bool {
-    let screens = config.effective_screens();
-    if active
-        .as_ref()
-        .is_none_or(|id| screens.iter().any(|screen| &screen.id == id))
-    {
+/// Repair navigation only. A queued operation for a disabled screen must never be redirected.
+fn repair_screen_selection(active: &mut Option<String>, config: &AppConfig) -> bool {
+    if active.is_none() {
         return false;
     }
-    *active = config
-        .primary_touch_screen()
-        .filter(|screen| screen.enabled)
-        .or_else(|| screens.into_iter().find(|screen| screen.enabled))
-        .map(|screen| screen.id);
+    let selected = enabled_selection(config, active.as_deref());
+    if selected == *active {
+        return false;
+    }
+    *active = selected;
     true
 }
 
-/// A preview can only navigate enabled screens. Keep its fallback local to the preview.
-fn preview_selection(config: &AppConfig, selected: Option<&str>) -> Option<String> {
+/// Choose an enabled screen for navigation, without changing the live selection in preview.
+fn enabled_selection(config: &AppConfig, selected: Option<&str>) -> Option<String> {
     let screens = config.effective_screens();
     let enabled = |id: &str| screens.iter().any(|screen| screen.enabled && screen.id == id);
     selected.filter(|id| enabled(id)).map(str::to_owned)
@@ -291,6 +293,7 @@ impl PhoneHomeApp {
             .unwrap_or(false);
         Self {
             config,
+            primary_retry: None,
             paths,
             pipe_ready,
             driver_probe_checked: None,
@@ -326,7 +329,6 @@ impl PhoneHomeApp {
             viewport_scaling_initialized: false,
             last_phone_rect: None,
             last_uu_panel: None,
-            before_uu_panel: None,
             log_seen_len: 0,
             update_rx: None,
             last_update: None,
@@ -497,6 +499,8 @@ impl PhoneHomeApp {
     }
 
     fn report_config_save(&mut self, file: &std::path::Path, result: std::io::Result<()>) -> bool {
+        // A later edit supersedes a rolled-back operation, even if the new write also fails.
+        self.primary_retry = None;
         let error = match result {
             Ok(()) => {
                 crate::info!("配置已保存 {}", file.display());
@@ -785,7 +789,7 @@ impl PhoneHomeApp {
         self.last_phone_rect = None;
         self.last_offscreen = None;
         self.preview = Some(PreviewState {
-            active_screen: preview_selection(&self.config, self.active_screen.as_deref()),
+            active_screen: enabled_selection(&self.config, self.active_screen.as_deref()),
             position: self.last_preview_position,
             dragging: false,
             capture: None,
@@ -1023,6 +1027,7 @@ impl PhoneHomeApp {
                 pane.lock().expect("secondary pane").settings.sync_committed_screens(&attempted, &self.config);
             }
             self.desktop_settings.sync_config(&self.config);
+            self.primary_retry = Some(PrimaryRetry::Edit(Box::new(attempted)));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
         }
@@ -1036,13 +1041,17 @@ impl PhoneHomeApp {
             pane.lock().expect("secondary pane").settings.sync_committed_screens(before, &self.config);
         }
         self.desktop_settings.sync_config(&self.config);
-        if repair_removed_screen_selection(&mut self.active_screen, &self.config) {
-            self.controller.set_active_screen(self.active_screen.clone());
+        let mut manual = self.controller.manual_screen();
+        if repair_screen_selection(&mut manual, &self.config) {
+            self.controller.set_active_screen(manual.clone());
+        }
+        if repair_screen_selection(&mut self.active_screen, &self.config) {
+            self.active_screen = manual;
             self.last_phone_rect = None;
             self.last_offscreen = None;
         }
         if let Some(preview) = &mut self.preview {
-            let selected = preview_selection(&self.config, preview.active_screen.as_deref());
+            let selected = enabled_selection(&self.config, preview.active_screen.as_deref());
             if preview.active_screen != selected {
                 preview.active_screen = selected;
                 self.settings.close();
@@ -1143,9 +1152,15 @@ impl PhoneHomeApp {
             SettingsAction::DismissScreenById(id) => {
                 if self.launch_mode == LaunchMode::Normal { self.dismiss_displayed_screen(Some(&id), ctx); }
             }
-            SettingsAction::RetrySaveConfig => {
-                self.save_config();
-            }
+            SettingsAction::RetrySaveConfig => match self.primary_retry.take() {
+                Some(PrimaryRetry::Edit(config)) => {
+                    let before = std::mem::replace(&mut self.config, *config);
+                    self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
+                }
+                Some(PrimaryRetry::Unpin(id)) => self.clear_primary_screen(&id, ctx),
+                Some(PrimaryRetry::Dismiss(id)) => self.dismiss_displayed_screen(Some(&id), ctx),
+                None => { self.save_config(); }
+            },
             SettingsAction::DismissScreen => self.dismiss_active_screen(ctx),
             SettingsAction::ApplyGestureSettings => {
                 crate::info!("设置：手势配置已变，重建钩子");
@@ -1265,18 +1280,7 @@ impl eframe::App for PhoneHomeApp {
         self.apply_desktop_settings(ctx);
         self.apply_secondary_actions(ctx);
         if self.preview.is_none() {
-            let target = self.controller.uu_streamed_panel();
-            if target != self.last_uu_panel {
-                if self.last_uu_panel.is_none() {
-                    self.before_uu_panel = self.active_screen.clone();
-                }
-                if target.is_some() || self.active_screen == self.last_uu_panel {
-                    self.active_screen = target.clone().or_else(|| self.before_uu_panel.take());
-                    self.last_phone_rect = None;
-                    self.last_offscreen = None;
-                }
-                self.last_uu_panel = target;
-            }
+            self.follow_uu_panel(self.controller.uu_streamed_panel());
         }
         self.poll_preview_capture(ctx);
         // 手势钩子跟着手机屏与配置走（区域没变时什么都不做）。
@@ -1551,7 +1555,10 @@ impl PhoneHomeApp {
                 ctx.request_repaint();
             }
             Ok(false) => {}
-            Err(error) => { self.report_config_save(&file, Err(error)); }
+            Err(error) => {
+                self.report_config_save(&file, Err(error));
+                self.primary_retry = Some(PrimaryRetry::Unpin(id.to_owned()));
+            }
         }
     }
 
@@ -1571,6 +1578,7 @@ impl PhoneHomeApp {
             }
             Err(error) => {
                 self.report_config_save(&file, Err(error));
+                self.primary_retry = Some(PrimaryRetry::Dismiss(id));
                 return;
             }
             Ok(false) => {}
@@ -1664,6 +1672,18 @@ impl PhoneHomeApp {
             ScreenChoice::Cancel => {}
             ScreenChoice::Settings => self.apply_library_action(LibraryAction::Settings, ctx),
             ScreenChoice::Select(id) => self.select_screen(ctx, id),
+        }
+    }
+
+    fn follow_uu_panel(&mut self, target: Option<String>) {
+        let target = target.filter(|id| {
+            selected_screen_config(&self.config, Some(id)).is_some_and(|screen| screen.enabled)
+        });
+        if target != self.last_uu_panel {
+            self.active_screen = target.clone().or_else(|| self.controller.manual_screen());
+            self.last_uu_panel = target;
+            self.last_phone_rect = None;
+            self.last_offscreen = None;
         }
     }
 
@@ -2008,6 +2028,87 @@ fn return_bar(
 mod mobile_layout_tests {
     use super::*;
 
+    fn isolated_settings_app(ctx: &egui::Context, config: AppConfig) -> PhoneHomeApp {
+        let dir = std::env::temp_dir().join(format!("snug-settings-{}", snug_core::config::new_guid()));
+        let paths = Paths::with_data_dir(&dir);
+        let controller = Controller::start(&config, &paths, LaunchMode::Preview, || {}, |_| {}).unwrap();
+        let layout = crate::display_layout::DisplayLayout::start(controller.display_service(), ctx.clone()).unwrap();
+        let heartbeat = UiHeartbeat::start_with_wake(ctx.clone(), || {}).unwrap();
+        PhoneHomeApp::new(config, paths, false, controller, heartbeat, layout, LaunchMode::Update)
+    }
+
+    #[test]
+    fn uu_following_never_overwrites_the_last_manual_choice() {
+        let ctx = egui::Context::default();
+        let mut config = AppConfig::default().sanitize();
+        let screen = config.effective_screens().remove(0);
+        config.screens = Some(["a", "b", "c"].map(|id| snug_core::ScreenConfig {
+            id: id.into(), ..screen.clone()
+        }).to_vec());
+        let mut app = isolated_settings_app(&ctx, config.clone());
+        app.select_screen(&ctx, "a".into());
+        app.follow_uu_panel(Some("b".into()));
+        app.select_screen(&ctx, "c".into());
+        app.follow_uu_panel(Some("c".into()));
+        app.follow_uu_panel(None);
+        assert_eq!(app.active_screen.as_deref(), Some("c"));
+        app.follow_uu_panel(Some("b".into()));
+        app.select_screen(&ctx, "b".into());
+        app.config.screens.as_mut().unwrap()[1].enabled = false;
+        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.follow_uu_panel(Some("b".into()));
+        assert_eq!(app.active_screen.as_deref(), Some("a"));
+        assert_eq!(app.active_screen, app.controller.manual_screen());
+        let file = app.paths.config_file();
+        drop(app);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn retry_saves_and_applies_only_the_latest_failed_primary_operation() {
+        let ctx = egui::Context::default();
+        let config = AppConfig::default().sanitize();
+        let id = config.effective_screens()[0].id.clone();
+        let mut app = isolated_settings_app(&ctx, config.clone());
+        let path = app.paths.config_file();
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::create_dir_all(&path).unwrap();
+        app.config.windows_primary_screen = Some(id.clone());
+        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.apply_setting(SettingsAction::RetrySaveConfig, &ctx);
+        assert_eq!(app.config, config);
+        std::fs::remove_dir(&path).unwrap();
+        app.apply_setting(SettingsAction::RetrySaveConfig, &ctx);
+        let read = || AppConfig::from_json_or_default(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(read().windows_primary_screen, Some(id.clone()));
+        assert_eq!(app.config.windows_primary_screen, Some(id.clone()));
+        assert!(app.primary_retry.is_none());
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.clear_primary_screen(&id, &ctx);
+        assert_eq!(app.config.windows_primary_screen, Some(id.clone()));
+        std::fs::remove_dir(&path).unwrap();
+        app.apply_setting(SettingsAction::RetrySaveConfig, &ctx);
+        assert_eq!(read().windows_primary_screen, None);
+        assert_eq!(app.controller.unpinned_screen(), Some(id.clone()));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        app.config.windows_primary_screen = Some(id);
+        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.config.screenshot = !config.screenshot;
+        assert!(!app.save_config());
+        std::fs::remove_dir(&path).unwrap();
+        app.apply_setting(SettingsAction::RetrySaveConfig, &ctx);
+        assert_eq!(read().windows_primary_screen, None);
+        assert_eq!(read().screenshot, !config.screenshot);
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn unsaved_primary_changes_restore_the_associated_screen_and_mode_together() {
         let mut before = AppConfig::default().sanitize();
@@ -2082,14 +2183,14 @@ mod mobile_layout_tests {
         let tablet = snug_core::ScreenConfig { id: "tablet".into(), ..phone.clone() };
         config.screens = Some(vec![phone, tablet]);
         let active = Some("tablet".to_string());
-        assert_eq!(preview_selection(&config, active.as_deref()), active);
+        assert_eq!(enabled_selection(&config, active.as_deref()), active);
         config.screens.as_mut().unwrap()[1].enabled = false;
-        let id = preview_selection(&config, active.as_deref());
+        let id = enabled_selection(&config, active.as_deref());
         assert_eq!(id.as_deref(), Some("phone"));
         assert_eq!(selected_screen_config(&config, id.as_deref()).unwrap().id, "phone");
         assert_eq!(crate::controller::selected_screen_id(&config, active.as_deref()), active);
         config.screens.as_mut().unwrap()[0].enabled = false;
-        assert_eq!(preview_selection(&config, active.as_deref()), None);
+        assert_eq!(enabled_selection(&config, active.as_deref()), None);
     }
 
     #[test]
@@ -2101,21 +2202,40 @@ mod mobile_layout_tests {
         second.id = "second".into();
         config.screens = Some(vec![first, second]);
         let mut active = Some("first".into());
-        assert!(!repair_removed_screen_selection(&mut active, &config));
+        assert!(!repair_screen_selection(&mut active, &config));
         assert_eq!(active.as_deref(), Some("first"));
         config = config.with_screen_removed("first");
-        assert!(repair_removed_screen_selection(&mut active, &config));
+        assert!(repair_screen_selection(&mut active, &config));
         assert_eq!(active.as_deref(), Some("second"));
-        assert!(!repair_removed_screen_selection(&mut active, &config));
+        assert!(!repair_screen_selection(&mut active, &config));
 
         let mut implicit = None;
-        assert!(!repair_removed_screen_selection(&mut implicit, &config));
+        assert!(!repair_screen_selection(&mut implicit, &config));
         assert!(implicit.is_none());
         config.screens.as_mut().unwrap()[0].enabled = false;
-        assert!(!repair_removed_screen_selection(&mut active, &config));
-        active = Some("deleted".into());
-        assert!(repair_removed_screen_selection(&mut active, &config));
+        assert!(repair_screen_selection(&mut active, &config));
         assert!(active.is_none());
+        active = Some("deleted".into());
+        assert!(repair_screen_selection(&mut active, &config));
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn disabled_selection_follows_enabled_primary_and_never_redirects_queued_actions() {
+        let mut config = AppConfig::default().sanitize();
+        let screen = config.effective_screens().remove(0);
+        let enabled = |id: &str| snug_core::ScreenConfig { id: id.into(), ..screen.clone() };
+        config.screens = Some(vec![enabled("a"), enabled("b"), enabled("c")]);
+        config.windows_primary_screen = Some("c".into());
+        let mut active = Some("b".into());
+        config.screens.as_mut().unwrap()[1].enabled = false;
+        assert!(repair_screen_selection(&mut active, &config));
+        assert_eq!(active.as_deref(), Some("c"));
+        assert!(!selected_screen_config(&config, Some("b")).unwrap().enabled);
+        config.windows_primary_screen = None;
+        config.screens.as_mut().unwrap()[2].enabled = false;
+        assert!(repair_screen_selection(&mut active, &config));
+        assert_eq!(active.as_deref(), Some("a"));
     }
 
     #[test]

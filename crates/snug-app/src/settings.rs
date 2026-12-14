@@ -593,6 +593,8 @@ pub(super) struct ResolutionDraft {
     fit_remote: Option<snug_core::remote_viewport::FitRemote>,
     width: String,
     height: String,
+    // Keep the editing direction while a custom width or height is incomplete.
+    last_direction: snug_core::ScreenOrientation,
     custom: bool,
     // Keep the same ratio while successive slider updates round to driver-compatible pixels.
     scale_basis: Option<(ScreenResolution, ScreenResolution)>,
@@ -615,6 +617,7 @@ impl ResolutionDraft {
             other: None,
             width: resolution.width.to_string(),
             height: resolution.height.to_string(),
+            last_direction: resolution.orientation(),
             custom: !RESOLUTION_PRESETS
                 .iter()
                 .any(|&(width, height, _)| resolution == ScreenResolution { width, height }),
@@ -714,7 +717,7 @@ impl ResolutionDraft {
     }
 
     fn load_default_for_screen(&mut self, screen: &ScreenConfig) {
-        let orientation = screen.applied_resolution().orientation();
+        let orientation = self.resolution().map_or(self.last_direction, ScreenResolution::orientation);
         self.fill_size(screen.default_resolution_for_editor(orientation));
     }
 
@@ -773,7 +776,9 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
                 );
             });
         });
-        if draft.resolution().is_none() {
+        if let Some(size) = draft.resolution() {
+            draft.last_direction = size.orientation();
+        } else {
             ui.label("宽高需为 320–8192 之间的偶数。");
         }
     }
@@ -916,7 +921,7 @@ pub(super) fn screen_resolution_editor(
         });
 
         if screen.device.model.is_some() {
-            draft.model_suggestion(ui, &screen.device, current.orientation(), target_height);
+            draft.model_suggestion(ui, &screen.device, draft.last_direction, target_height);
         }
         resolution_fields(ui, draft, &id);
         let candidate = draft.resolution();
@@ -3746,6 +3751,34 @@ mod tests {
                         "page {page} painted outside {width} points: {painted:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn restoring_default_keeps_the_other_draft_even_during_invalid_input() {
+        for pending in [
+            ScreenResolution { width: 1440, height: 2560 },
+            ScreenResolution { width: 2560, height: 1440 },
+        ] {
+            let mut screen = ScreenConfig::default();
+            let applied = ScreenResolution::default_for(pending.orientation());
+            screen.apply_resolution(applied);
+            let editing = pending.rotated().orientation();
+            let mut draft = ResolutionDraft::from_resolution(pending);
+            draft.select_direction(&screen, editing);
+            for invalid in [false, true] {
+                draft.fill_size(pending.rotated());
+                if invalid {
+                    draft.width.clear();
+                    assert!(draft.resolution().is_none());
+                }
+                draft.load_default_for_screen(&screen);
+                let expected = ScreenResolution::default_for(editing);
+                assert_eq!(draft.resolution(), Some(expected));
+                assert_eq!(draft.select_direction(&screen, pending.orientation()), pending);
+                assert_eq!(draft.select_direction(&screen, editing), expected);
+                assert_eq!(screen.applied_resolution(), applied);
             }
         }
     }

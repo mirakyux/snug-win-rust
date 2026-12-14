@@ -25,7 +25,7 @@ impl UiHeartbeat {
         })
     }
 
-    fn start_with_wake(
+    pub(super) fn start_with_wake(
         ctx: egui::Context,
         mut wake: impl FnMut() + Send + 'static,
     ) -> std::io::Result<Self> {
