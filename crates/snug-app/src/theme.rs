@@ -62,7 +62,7 @@ impl Palette {
         text_weak: egui::Color32::from_rgb(184, 184, 192),
         accent: egui::Color32::from_rgb(151, 198, 255),
         warn: egui::Color32::from_rgb(255, 196, 120),
-        home_bar: egui::Color32::from_rgb(28, 28, 30),
+        home_bar: egui::Color32::BLACK,
         dark: true,
     };
 
@@ -80,7 +80,7 @@ impl Palette {
         text_weak: egui::Color32::from_rgb(96, 99, 107),
         accent: egui::Color32::from_rgb(0, 96, 184),
         warn: egui::Color32::from_rgb(145, 80, 0),
-        home_bar: egui::Color32::from_rgb(255, 255, 255),
+        home_bar: egui::Color32::from_rgb(242, 242, 247),
         dark: false,
     };
 }
@@ -95,7 +95,7 @@ pub(crate) mod tokens {
     pub const PAGE_MARGIN: f32 = 20.0;
     pub const SPACE_XL: f32 = 24.0;
     pub const CARD_PADDING: f32 = 12.0;
-    pub const HOME_BAR_PADDING_Y: f32 = 6.0;
+    pub const HOME_BAR_PADDING_Y: f32 = 2.0;
     pub const CARD_RADIUS: u8 = 12;
     pub const CONTROL_RADIUS: u8 = 12;
     pub const PILL_RADIUS: u8 = 28;
@@ -579,9 +579,11 @@ mod tests {
     #[test]
     fn shared_surfaces_follow_upstream_grouped_colors() {
         assert_eq!(Palette::LIGHT.bg, egui::Color32::from_rgb(242, 242, 247));
+        assert_eq!(Palette::LIGHT.home_bar, Palette::LIGHT.bg);
         assert_eq!(Palette::LIGHT.card, egui::Color32::WHITE);
         assert_eq!(Palette::LIGHT.segment, egui::Color32::WHITE);
         assert_eq!(Palette::DARK.bg, egui::Color32::BLACK);
+        assert_eq!(Palette::DARK.home_bar, Palette::DARK.bg);
         assert_eq!(Palette::DARK.card, egui::Color32::from_rgb(28, 28, 30));
         assert_eq!(Palette::DARK.touch_fill, Palette::DARK.card);
         assert_eq!(Palette::DARK.segment, egui::Color32::from_rgb(99, 99, 102));

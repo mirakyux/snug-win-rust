@@ -1943,9 +1943,6 @@ fn return_bar(
                 ui.data_mut(|data| data.insert_temp(id, placed.zoom));
             }
         }
-        if placed.is_some_and(|window| !window.zoomable()) {
-            ui.small("应用内调字号").on_hover_text("可在应用的“视图”或“设置”中调整，浏览器支持 Ctrl + 加号或减号。");
-        }
         if screenshot {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(48.0, height), egui::Sense::click());
@@ -1966,8 +1963,49 @@ fn return_bar(
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "返回 App 资源库")
         });
         let center = rect.center();
-        ui.painter().text(center, egui::Align2::CENTER_CENTER, "资源库",
-            egui::FontId::proportional(14.0), palette.text);
+        let start_id = response.id.with("swipe-start");
+        if response.drag_started() && let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+            ui.data_mut(|data| data.insert_temp(start_id, start));
+        }
+        let drag_delta = ui
+            .data(|data| data.get_temp::<egui::Pos2>(start_id))
+            .zip(response.interact_pointer_pos())
+            .map_or(egui::Vec2::ZERO, |(start, current)| current - start);
+        let handle_offset = if response.dragged()
+            && drag_delta.y < 0.0
+            && -drag_delta.y > drag_delta.x.abs()
+        {
+            drag_delta.y.clamp(-14.0, 0.0)
+        } else {
+            0.0
+        };
+        let handle = egui::Rect::from_center_size(
+            center + egui::vec2(0.0, handle_offset),
+            egui::vec2(48.0, 28.0),
+        );
+        let handle_fill = if handle_offset < 0.0 {
+            palette.card_hover
+        } else {
+            palette.field
+        };
+        ui.painter().rect_filled(handle, 14, handle_fill);
+        ui.painter().rect_stroke(
+            handle,
+            14,
+            egui::Stroke::new(1.0, palette.separator),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            handle.center(),
+            egui::Align2::CENTER_CENTER,
+            egui_phosphor::regular::ARROW_UP,
+            egui::FontId::proportional(20.0),
+            if handle_offset < 0.0 {
+                palette.accent
+            } else {
+                palette.text_weak
+            },
+        );
         if constrained {
             ui.painter().text(
                 rect.right_center() - egui::vec2(18.0, 0.0),
@@ -1978,10 +2016,6 @@ fn return_bar(
             );
         }
         let swipe = response.hovered() && ui.input(|input| input.smooth_scroll_delta.y >= 12.0);
-        let start_id = response.id.with("swipe-start");
-        if response.drag_started() && let Some(start) = ui.input(|i| i.pointer.press_origin()) {
-            ui.data_mut(|data| data.insert_temp(start_id, start));
-        }
         let drag = if response.drag_stopped() {
             let start = ui.data_mut(|data| data.remove_temp::<egui::Pos2>(start_id));
             start.zip(response.interact_pointer_pos()).map(|(start, end)| end - start)
@@ -1993,8 +2027,10 @@ fn return_bar(
         let previous = drag.is_some_and(|d| d.x.abs() >= 30.0 && d.x.abs() > d.y.abs());
         response.on_hover_text(if constrained {
             "尺寸受限；返回资源库查看详情"
+        } else if placed.is_some_and(|window| !window.zoomable()) {
+            "上滑或点按返回 App 资源库；浏览器支持 Ctrl + 加号或减号调整字号"
         } else {
-            "点按或上滑返回资源库，横滑切换上一个窗口"
+            "上滑或点按返回 App 资源库，横滑切换上一个窗口"
         });
         if previous {
             action = Some(ReturnBarAction::Previous);
@@ -2333,6 +2369,81 @@ mod mobile_layout_tests {
         frame(press(130.0, true));
         assert!(frame(vec![egui::Event::PointerMoved(at(225.0))]).is_none());
         assert!(matches!(frame(press(225.0, false)), Some(ReturnBarAction::Zoom(1..=8))));
+    }
+
+    #[test]
+    fn return_bar_handle_follows_an_upward_drag_before_opening_the_library() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let frame = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 60.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            action = return_bar(
+                                ui,
+                                false,
+                                false,
+                                None,
+                                crate::theme::Palette::LIGHT,
+                            );
+                        });
+                },
+            );
+            let handle_center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if (rect.rect.width() - 48.0).abs() < 0.01
+                            && (rect.rect.height() - 28.0).abs() < 0.01 =>
+                    {
+                        Some(rect.rect.center())
+                    }
+                    _ => None,
+                })
+                .expect("the compact return handle is rendered");
+            output.drop_without_applying_deltas();
+            (action, handle_center)
+        };
+
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let start = egui::pos2(200.0, 30.0);
+        let (action, resting) = frame(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(action, None);
+
+        let (action, following) = frame(vec![egui::Event::PointerMoved(egui::pos2(200.0, 15.0))]);
+        assert_eq!(action, None);
+        assert!(following.y < resting.y, "the arrow handle should follow the finger");
+
+        let end = egui::pos2(200.0, 15.0);
+        let (action, _) = frame(vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(action, Some(ReturnBarAction::Library));
     }
 
     #[test]

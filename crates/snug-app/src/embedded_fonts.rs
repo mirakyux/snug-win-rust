@@ -213,6 +213,7 @@ mod tests {
                     egui_phosphor::regular::PUSH_PIN_SIMPLE
                 ));
                 assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_LEFT));
+                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_UP));
                 assert!(fonts.has_glyphs(
                     &proportional,
                     egui_phosphor::regular::MAGNIFYING_GLASS
