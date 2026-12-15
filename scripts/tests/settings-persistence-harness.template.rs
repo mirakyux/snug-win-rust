@@ -4,6 +4,7 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 #[macro_export]
 macro_rules! info { ($($value:tt)*) => {{ let _ = format_args!($($value)*); }} }
@@ -48,12 +49,19 @@ impl Paths {
         self.0.join("config.json")
     }
 }
+mod controller {
+    use super::AppConfig;
+    /* SCREEN_POLICY */
+}
 #[derive(Default)]
 struct Controller {
     mode: Cell<u8>,
     active_screen: std::cell::RefCell<Option<String>>,
 }
 impl Controller {
+    fn manual_screen(&self) -> Option<String> {
+        self.active_screen.borrow().clone()
+    }
     fn set_active_screen(&self, active: Option<String>) {
         *self.active_screen.borrow_mut() = active;
     }
@@ -69,6 +77,7 @@ struct SettingsWindow {
     config_save_error: Option<String>,
 }
 impl SettingsWindow {
+    fn close(&mut self) {}
     fn sync_committed_screens(&mut self, _: &AppConfig, _: &AppConfig) {}
     fn sync_runtime_from(&mut self, source: &SettingsWindow) {
         self.config_save_error.clone_from(&source.config_save_error);
@@ -121,7 +130,10 @@ struct PhoneHomeApp {
     paths: Paths,
     controller: Controller,
     settings: SettingsWindow,
-    secondary: std::collections::HashMap<String, SecondaryPane>,
+    secondary: std::collections::HashMap<String, Mutex<SecondaryPane>>,
+    primary_retry: Option<PrimaryRetry>,
+    mobile_sheet: Option<()>,
+    computer_library: ComputerLibrary,
     desktop_settings: DesktopSettings,
     active_screen: Option<String>,
     preview: Option<PreviewState>,
@@ -131,11 +143,18 @@ struct PhoneHomeApp {
 struct PreviewState {
     active_screen: Option<String>,
 }
+#[derive(Default)]
+struct ComputerLibrary {
+    expanded: bool,
+}
 struct SecondaryPane {
     settings: SettingsWindow,
 }
 /* PRODUCTION_HELPERS */
 impl PhoneHomeApp {
+    fn selected_computer_screen(&self) -> bool {
+        false // The fixture uses touch screens.
+    }
     /* PRODUCTION_METHODS */
 }
 struct Fixture(PhoneHomeApp);
@@ -154,6 +173,9 @@ impl Fixture {
             controller: Controller::default(),
             settings: SettingsWindow::default(),
             secondary: Default::default(),
+            primary_retry: None,
+            mobile_sheet: None,
+            computer_library: ComputerLibrary::default(),
             desktop_settings: DesktopSettings,
             active_screen: None,
             preview: None,
@@ -237,7 +259,7 @@ fn failed_save_is_reported_and_successful_retry_clears_it() {
     let mut fixture = Fixture::new();
     fixture.0.secondary.insert(
         "tablet".into(),
-        SecondaryPane { settings: SettingsWindow::default() },
+        Mutex::new(SecondaryPane { settings: SettingsWindow::default() }),
     );
     let before = fixture.0.config.clone();
     fixture.0.config.screen = 2;
@@ -251,11 +273,11 @@ fn failed_save_is_reported_and_successful_retry_clears_it() {
         fixture.0.settings.config_save_error.is_some(),
         "save failure must reach settings UI"
     );
-    assert!(fixture.0.secondary["tablet"].settings.config_save_error.is_some());
+    assert!(fixture.0.secondary["tablet"].lock().unwrap().settings.config_save_error.is_some());
     std::fs::remove_dir(&path).unwrap();
     fixture.0.save_config();
     assert!(fixture.0.settings.config_save_error.is_none());
-    assert!(fixture.0.secondary["tablet"].settings.config_save_error.is_none());
+    assert!(fixture.0.secondary["tablet"].lock().unwrap().settings.config_save_error.is_none());
     fixture.assert_saved();
 }
 
@@ -273,6 +295,7 @@ fn deletion_repairs_the_real_selection_and_controller_independently_of_preview()
         },
     ];
     fixture.0.active_screen = Some("first".into());
+    fixture.0.controller.set_active_screen(fixture.0.active_screen.clone());
     fixture.0.preview = Some(PreviewState {
         active_screen: Some("first".into()),
     });
