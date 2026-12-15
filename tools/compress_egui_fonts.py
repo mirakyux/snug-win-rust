@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Losslessly store egui 0.32.3's default fonts as Windows XPRESS_HUFF buffers.
+"""Losslessly store egui 0.38.0's default fonts as Windows XPRESS_HUFF buffers.
 
 Example:
-  py tools/compress_egui_fonts.py --fonts-dir <cargo-registry>/epaint_default_fonts-0.32.3/fonts
+  py tools/compress_egui_fonts.py --fonts-dir <cargo-registry>/epaint_default_fonts-0.38.0/fonts
   py tools/compress_egui_fonts.py --fonts-dir <...> --check
 
 The installed EXE expands these exact bytes with the Windows Compression API.
@@ -27,7 +27,7 @@ FONTS = (
     ("Hack-Regular.ttf", "hack.xpress", "Hack-Regular.txt", "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125"),
     ("Ubuntu-Light.ttf", "ubuntu-light.xpress", "UFL.txt", "80307b8da7649aa4ee4d484b232140e3ce1ec0ca093073d3c53c8f5a5ced7a70"),
     ("NotoEmoji-Regular.ttf", "noto-emoji.xpress", "OFL.txt", "415dc6290378574135b64c808dc640c1df7531973290c4970c51fdeb849cb0c5"),
-    ("emoji-icon-font.ttf", "emoji-icon.xpress", "emoji-icon-font-mit-license.txt", "3a706840d2f888b83c184f7d41900dbaa0151a806c4d130cc88539d53fedef0a"),
+    ("emoji-icon-font.ttf", "emoji-icon.xpress", "emoji-icon-font-mit-license.txt", "f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca"),
 )
 
 NOTO_ATTRIBUTION = (
@@ -80,11 +80,11 @@ def compress(dll, plain: bytes) -> bytes:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fonts-dir", required=True, type=Path,
-                        help="fonts/ directory from epaint_default_fonts 0.32.3")
+                        help="fonts/ directory from epaint_default_fonts 0.38.0")
     parser.add_argument("--check", action="store_true", help="verify outputs without modifying them")
     args = parser.parse_args()
     if args.fonts_dir.name != "fonts" or not args.fonts_dir.is_dir():
-        parser.error("--fonts-dir must be the existing fonts/ directory from epaint_default_fonts 0.32.3")
+        parser.error("--fonts-dir must be the existing fonts/ directory from epaint_default_fonts 0.38.0")
     dll = cabinet_api()
     OUTPUT.mkdir(parents=True, exist_ok=True)
     license_dir = OUTPUT / "licenses"

@@ -2,14 +2,14 @@ use std::{
     collections::BTreeMap,
     mem::size_of,
     ptr::{addr_of_mut, NonNull},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
 
 use driver_ipc::{
-    merge_snug_update, validate_monitors, Dimen, DriverCommand, EventCommand, Mode, Monitor,
-    RefreshRate, ReplyCommand, RequestCommand, ServerCommand, SnugUpdateResult,
+    merge_snug_update, validate_monitors, Dimen, DisplayTarget, DriverCommand, EventCommand, Mode,
+    Monitor, RefreshRate, ReplyCommand, RequestCommand, ServerCommand, SnugUpdateResult,
 };
 use log::{error, warn};
 use tokio::{
@@ -44,7 +44,16 @@ static MONITOR_MUTATIONS: Mutex<()> = Mutex::new(());
 struct Reservation {
     owner: String,
     expires_at: Instant,
+    dpi_pin: Weak<DpiPin>,
 }
+
+// Only the owning pipe task holds a strong reference. End, disconnect, a
+// failed reply and task cancellation all release the pin without a timeout.
+struct DpiPin {
+    owner: String,
+    id: u32,
+}
+
 static MONITOR_RESERVATIONS: LazyLock<Mutex<BTreeMap<u32, Reservation>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
@@ -56,6 +65,7 @@ unsafe impl Send for AdapterObject {}
 #[derive(Debug)]
 pub struct MonitorObject {
     pub object: Option<NonNull<IDDCX_MONITOR__>>,
+    pub target: Option<DisplayTarget>,
     pub data: Monitor,
 }
 unsafe impl Sync for MonitorObject {}
@@ -91,6 +101,7 @@ fn buffer_message(message: &mut Vec<u8>, input: &mut &[u8]) -> Result<bool, ()> 
 async fn process_message(
     id: usize,
     server: &mut NamedPipeServer,
+    dpi_pin: &mut Option<Arc<DpiPin>>,
     tx: &Sender<(usize, Vec<Monitor>)>,
     buf: &[u8],
     iter: impl Iterator<Item = usize>,
@@ -181,6 +192,24 @@ async fn process_message(
                 {
                     return Err(());
                 }
+            }
+            ServerCommand::Request(RequestCommand::SnugBeginDpiScale { owner, id, percent }) => {
+                let outcome = diagnostics::with_request(request_seq, || {
+                    snug_begin_dpi_scale(dpi_pin, &owner, id, percent)
+                });
+                let reply = ReplyCommand::SnugBeginDpiScale {
+                    owner,
+                    result: outcome.err().unwrap_or(SnugUpdateResult::Applied),
+                    id,
+                    percent,
+                    target: outcome.ok(),
+                };
+                write_owned_reply(server, &reply, request_seq).await?;
+            }
+            ServerCommand::Request(RequestCommand::SnugEndDpiScale { owner, id }) => {
+                let result = snug_end_dpi_scale(dpi_pin, &owner, id);
+                let reply = ReplyCommand::SnugEndDpiScale { owner, result };
+                write_owned_reply(server, &reply, request_seq).await?;
             }
             ServerCommand::Request(RequestCommand::SnugReserve {
                 owner,
@@ -277,6 +306,8 @@ async fn write_owned_reply(
     // Select only the result: the reply also contains the owner capability, which must not be logged.
     match reply {
         ReplyCommand::SnugCheck { result, .. }
+        | ReplyCommand::SnugBeginDpiScale { result, .. }
+        | ReplyCommand::SnugEndDpiScale { result, .. }
         | ReplyCommand::SnugReserve { result, .. }
         | ReplyCommand::SnugCreate { result, .. }
         | ReplyCommand::SnugReplace { result, .. }
@@ -306,6 +337,8 @@ fn command_name(command: &ServerCommand) -> &'static str {
         ServerCommand::Request(RequestCommand::State) => "State",
         ServerCommand::Request(RequestCommand::SnugUpdate { .. }) => "SnugUpdate",
         ServerCommand::Request(RequestCommand::SnugCheck { .. }) => "SnugCheck",
+        ServerCommand::Request(RequestCommand::SnugBeginDpiScale { .. }) => "SnugBeginDpiScale",
+        ServerCommand::Request(RequestCommand::SnugEndDpiScale { .. }) => "SnugEndDpiScale",
         ServerCommand::Request(RequestCommand::SnugReserve { .. }) => "SnugReserve",
         ServerCommand::Request(RequestCommand::SnugCreate { .. }) => "SnugCreate",
         ServerCommand::Request(RequestCommand::SnugReplace { .. }) => "SnugReplace",
@@ -332,6 +365,8 @@ fn log_request_summary(request_seq: u64, command: &ServerCommand) {
             }
         }
         ServerCommand::Request(RequestCommand::SnugCheck { id, .. })
+        | ServerCommand::Request(RequestCommand::SnugBeginDpiScale { id, .. })
+        | ServerCommand::Request(RequestCommand::SnugEndDpiScale { id, .. })
         | ServerCommand::Request(RequestCommand::SnugReserve { id, .. }) => {
             diagnostics::record(
                 "ipc_monitor",
@@ -384,6 +419,58 @@ fn snug_check(owner: &str, id: u32) -> SnugUpdateResult {
     }
 }
 
+// Only the interactive desktop can access CCD. Pin the exact arrived target
+// during that operation without holding a driver mutex across pipe I/O.
+fn snug_begin_dpi_scale(
+    pin: &mut Option<Arc<DpiPin>>,
+    owner: &str,
+    id: u32,
+    percent: i32,
+) -> Result<DisplayTarget, SnugUpdateResult> {
+    if !valid_owner(owner)
+        || id >= 16
+        || !matches!(
+            percent,
+            100 | 125 | 150 | 175 | 200 | 225 | 250 | 300 | 350 | 400 | 450 | 500
+        )
+    {
+        return Err(SnugUpdateResult::InvalidData);
+    }
+    let _mutation = MONITOR_MUTATIONS.lock().unwrap();
+    let mut reservations = MONITOR_RESERVATIONS.lock().unwrap();
+    let reservation = reservations
+        .get_mut(&id)
+        .filter(|r| r.owner == owner)
+        .ok_or(SnugUpdateResult::NotFound)?;
+    if pin.is_some() || reservation.dpi_pin.strong_count() != 0 {
+        return Err(SnugUpdateResult::AlreadyExists);
+    }
+    let monitors = MONITOR_MODES.lock().unwrap();
+    let monitor = monitors
+        .iter()
+        .find(|m| m.data.id == id)
+        .ok_or(SnugUpdateResult::NotFound)?;
+    let target = monitor.target.ok_or(SnugUpdateResult::ApplyFailed)?;
+    let guard = Arc::new(DpiPin {
+        owner: owner.into(),
+        id,
+    });
+    reservation.dpi_pin = Arc::downgrade(&guard);
+    *pin = Some(guard);
+    Ok(target)
+}
+
+fn snug_end_dpi_scale(pin: &mut Option<Arc<DpiPin>>, owner: &str, id: u32) -> SnugUpdateResult {
+    if !valid_owner(owner) || id >= 16 {
+        return SnugUpdateResult::InvalidData;
+    }
+    if !pin.as_ref().is_some_and(|p| p.id == id && p.owner == owner) {
+        return SnugUpdateResult::NotFound;
+    }
+    *pin = None;
+    SnugUpdateResult::Applied
+}
+
 fn expire_pending_reservations(now: Instant) {
     let current = monitor_state();
     MONITOR_RESERVATIONS
@@ -414,6 +501,7 @@ fn snug_reserve(owner: &str, id: u32) -> SnugUpdateResult {
         Reservation {
             owner: owner.into(),
             expires_at: Instant::now() + Duration::from_secs(30),
+            dpi_pin: Weak::new(),
         },
     );
     SnugUpdateResult::Applied
@@ -441,35 +529,36 @@ fn snug_release(owner: &str, ids: &[u32]) -> SnugUpdateResult {
     if !valid_owner(owner) || ids.len() > 16 || ids.iter().any(|id| *id >= 16) {
         return SnugUpdateResult::InvalidData;
     }
-    let owned: Vec<_> = {
+    let matching_ids = {
         let reservations = MONITOR_RESERVATIONS.lock().unwrap();
-        ids.iter()
-            .copied()
-            .filter(|id| {
-                reservations
-                    .get(id)
-                    .map(|reservation| reservation.owner.as_str())
-                    == Some(owner)
-            })
-            .collect()
+        let mut matching_ids = Vec::new();
+        for id in ids {
+            if let Some(reservation) = reservations.get(id).filter(|r| r.owner == owner) {
+                if reservation.dpi_pin.strong_count() != 0 {
+                    return SnugUpdateResult::ApplyFailed;
+                }
+                matching_ids.push(*id);
+            }
+        }
+        matching_ids
     };
-    if owned.is_empty() {
+    if matching_ids.is_empty() {
         // The caller can discard stale local bindings without waiting for a
         // foreign monitor that reused this connector to go offline.
         return SnugUpdateResult::NotFound;
     }
     let had_monitor = monitor_state()
         .iter()
-        .any(|monitor| owned.contains(&monitor.id));
-    remove_owned(&owned);
+        .any(|monitor| matching_ids.contains(&monitor.id));
+    remove_owned(&matching_ids);
     let current = monitor_state();
     let mut reservations = MONITOR_RESERVATIONS.lock().unwrap();
-    for id in &owned {
+    for id in &matching_ids {
         if !current.iter().any(|monitor| monitor.id == *id) {
             reservations.remove(id);
         }
     }
-    if owned
+    if matching_ids
         .iter()
         .any(|id| current.iter().any(|monitor| monitor.id == *id))
     {
@@ -486,15 +575,17 @@ fn snug_replace(owner: &str, monitors: Vec<Monitor>) -> SnugUpdateResult {
     if !valid_owner(owner) || monitors.is_empty() || validate_monitors(&monitors).is_err() {
         return SnugUpdateResult::InvalidData;
     }
-    if monitors.iter().any(|monitor| {
-        MONITOR_RESERVATIONS
-            .lock()
-            .unwrap()
-            .get(&monitor.id)
-            .map(|reservation| reservation.owner.as_str())
-            != Some(owner)
-    }) {
-        return SnugUpdateResult::NotFound;
+    {
+        let reservations = MONITOR_RESERVATIONS.lock().unwrap();
+        for monitor in &monitors {
+            let Some(reservation) = reservations.get(&monitor.id).filter(|r| r.owner == owner)
+            else {
+                return SnugUpdateResult::NotFound;
+            };
+            if reservation.dpi_pin.strong_count() != 0 {
+                return SnugUpdateResult::ApplyFailed;
+            }
+        }
     }
     // Preserve the token through mode changes, including a failed native arrival
     // that still leaves this owner's accepted configuration in the driver cache.
@@ -574,6 +665,7 @@ pub fn startup() {
                 let mut rx = tx.subscribe();
 
                 task::spawn(async move {
+                    let mut dpi_pin = None;
                     loop {
                         tokio::select! {
                             val = server.read(&mut buf) =>  {
@@ -592,7 +684,7 @@ pub fn startup() {
                                     };
                                     if complete {
                                         let end = std::iter::once(msg_buf.len() - 1);
-                                        if process_message(id, &mut server, &tx, &msg_buf, end).await.is_err() {
+                                        if process_message(id, &mut server, &mut dpi_pin, &tx, &msg_buf, end).await.is_err() {
                                             return;
                                         }
                                         msg_buf.clear();
@@ -730,7 +822,7 @@ fn apply_snug_update(
 }
 
 fn depart_monitor(monitor: &mut MonitorObject) -> bool {
-    if let Some(mut object) = monitor.object {
+    if let Some(object) = monitor.object {
         // The existing mutation owns this live handle. Copy identity before departure can clean it up.
         let identity = unsafe { MonitorContext::diagnostic_identity(object.as_ptr().cast()) };
         diagnostics::record(
@@ -742,7 +834,7 @@ fn depart_monitor(monitor: &mut MonitorObject) -> bool {
                 OptionalIdentity(identity)
             ),
         );
-        let result = unsafe { IddCxMonitorDeparture(object.as_mut()) };
+        let result = unsafe { IddCxMonitorDeparture(object.as_ptr()) };
         diagnostics::record(
             "monitor_departure_end",
             format_args!(
@@ -757,6 +849,7 @@ fn depart_monitor(monitor: &mut MonitorObject) -> bool {
             return false;
         }
         monitor.object = None;
+        monitor.target = None;
     }
     true
 }
@@ -808,6 +901,7 @@ fn notify_locked(lock: &mut Vec<MonitorObject>, monitors: Vec<Monitor>) -> Vec<(
 
                 lock.push(MonitorObject {
                     object: None,
+                    target: None,
                     data: monitor,
                 });
             }

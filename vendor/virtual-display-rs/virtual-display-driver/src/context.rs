@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::anyhow;
+use driver_ipc::DisplayTarget;
 use log::{error, warn};
 use wdf_umdf::{
     IddCxAdapterInitAsync, IddCxError, IddCxMonitorArrival, IddCxMonitorCreate,
@@ -408,6 +409,17 @@ impl DeviceContext {
             );
             let arrival_result = unsafe { IddCxMonitorArrival(object.as_ptr(), &mut arrival_out) };
             if arrival_result.is_ok() {
+                // Cache the OS target with the exact object that arrived. Do not
+                // hold MONITOR_MODES across the reentrant IddCx call above.
+                if let Ok(mut monitors) = MONITOR_MODES.lock() {
+                    if let Some(monitor) = monitors.iter_mut().find(|m| m.object == Some(object)) {
+                        monitor.target = Some(DisplayTarget {
+                            adapter_low: arrival_out.OsAdapterLuid.LowPart,
+                            adapter_high: arrival_out.OsAdapterLuid.HighPart,
+                            target_id: arrival_out.OsTargetId,
+                        });
+                    }
+                }
                 // These are the OS CCD identities; ConnectorIndex is not an OS target ID.
                 diagnostics::record("monitor_arrival_end", format_args!(
                     "{identity} monitor={:p} success=true os_adapter_luid_high={} os_adapter_luid_low={} os_target_id={}",
@@ -435,6 +447,7 @@ impl DeviceContext {
                 for monitor in &mut *lock {
                     if monitor.object == Some(object) {
                         monitor.object = None;
+                        monitor.target = None;
                     }
                 }
             }

@@ -158,7 +158,15 @@ fn string_property(row: &IWbemClassObject, name: PCWSTR) -> Option<String> {
         return None;
     }
     // The checked VT_BSTR stays owned by the VARIANT for this entire copy.
-    let value = unsafe { property.Anonymous.Anonymous.Anonymous.bstrVal.to_string() };
+    let value = unsafe {
+        property
+            .Anonymous
+            .Anonymous
+            .Anonymous
+            .bstrVal
+            .display()
+            .to_string()
+    };
     (!value.is_empty()).then_some(value)
 }
 

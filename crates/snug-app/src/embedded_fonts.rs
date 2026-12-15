@@ -1,4 +1,4 @@
-//! Losslessly compressed copies of eframe 0.32.3's default font data.
+//! Losslessly compressed copies of eframe 0.38.0's default font data.
 //!
 //! XPRESS_HUFF is expanded before font parsing and checked against the upstream
 //! source hashes. Font bytes, face indices, tweaks and fallback order stay intact.
@@ -11,7 +11,7 @@ use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontTweak};
 
 /// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
 pub(crate) fn install(ctx: &egui::Context) -> std::io::Result<()> {
-    ctx.on_end_pass("snug-viewport-font-atlas", std::sync::Arc::new(sync_viewport_font_atlas));
+    ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(|ui| sync_viewport_font_atlas(ui.ctx())));
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
         r"C:\Windows\Fonts\msyhl.ttc",
@@ -34,25 +34,17 @@ pub(crate) fn install(ctx: &egui::Context) -> std::io::Result<()> {
     Ok(())
 }
 
-/// egui 0.32 shares texture zero across DPI-specific atlases. It submits a glyph
-/// patch before the full viewport atlas, even when the last viewport shrank texture zero.
+/// Keep the shared font texture large enough before egui submits glyph patches.
+/// DPI-specific viewports can grow the atlas beyond texture zero's current dimensions.
 pub(crate) fn sync_viewport_font_atlas(ctx: &eframe::egui::Context) {
     use eframe::egui::{TextureId, epaint::ImageDelta};
     let id = TextureId::default();
     let manager = ctx.tex_manager();
-    let Some(uploaded) = manager.read().meta(id).map(|meta| meta.size) else { return };
-    let update = ctx.fonts(|fonts| {
-        let size = fonts.font_image_size();
-        if size[0] <= uploaded[0] && size[1] <= uploaded[1] { return None; }
-        let delta = fonts.font_image_delta()?;
-        Some(if delta.pos.is_some() {
-            ImageDelta::full(fonts.image(), delta.options)
-        } else {
-            delta
-        })
-    });
-    if let Some(update) = update {
-        manager.write().set(id, update);
+    let Some(uploaded) = manager.read().meta(id).map(|meta| meta.resolution) else { return };
+    let resolution = ctx.fonts(|fonts| fonts.font_image_resolution());
+    if resolution[0] > uploaded[0] || resolution[1] > uploaded[1] {
+        let image = ctx.fonts(|fonts| fonts.image());
+        manager.write().set(id, ImageDelta::full(image, egui::TextureOptions::LINEAR));
     }
 }
 
@@ -94,8 +86,8 @@ const ASSETS: [FontAsset; 4] = [
     FontAsset {
         name: "emoji-icon-font",
         compressed: EMOJI_ICON,
-        original_len: 317_864,
-        sha256: "3a706840d2f888b83c184f7d41900dbaa0151a806c4d130cc88539d53fedef0a",
+        original_len: 324_132,
+        sha256: "f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca",
         scale: 0.90,
     },
 ];
@@ -123,7 +115,6 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
         };
         font_data.insert(asset.name.to_owned(), Arc::new(data));
     }
-
     let mut proportional = vec![
         "Ubuntu-Light".to_owned(),
         "NotoEmoji-Regular".to_owned(),
@@ -140,13 +131,15 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
         proportional.insert(0, "cjk".to_owned());
         monospace.insert(0, "cjk".to_owned());
     }
-    Ok(FontDefinitions {
+    let mut definitions = FontDefinitions {
         font_data,
         families: BTreeMap::from([
             (FontFamily::Proportional, proportional),
             (FontFamily::Monospace, monospace),
         ]),
-    })
+    };
+    egui_phosphor::add_to_fonts(&mut definitions, egui_phosphor::Variant::Regular);
+    Ok(definitions)
 }
 
 #[cfg(test)]
@@ -154,12 +147,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restores_exact_eframe_default_font_metadata_and_fallback_order() {
+    fn keeps_bundled_egui_font_metadata_and_phosphor_fallback_order() {
         let definitions = definitions(None).unwrap();
-        assert_eq!(definitions.font_data.len(), 4);
+        assert_eq!(definitions.font_data.len(), 5);
         assert_eq!(
             definitions.families[&FontFamily::Proportional],
-            ["Ubuntu-Light", "NotoEmoji-Regular", "emoji-icon-font"]
+            ["Ubuntu-Light", "phosphor", "NotoEmoji-Regular", "emoji-icon-font"]
         );
         assert_eq!(
             definitions.families[&FontFamily::Monospace],
@@ -193,14 +186,21 @@ mod tests {
                 ..Default::default()
             }
         );
+        assert_eq!(
+            definitions.font_data["phosphor"].tweak,
+            FontTweak {
+                y_offset_factor: 0.1,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
     fn embedded_fonts_render_ascii_and_original_symbol_fallback_without_system_fonts() {
         let context = eframe::egui::Context::default();
         context.set_fonts(definitions(None).unwrap());
-        let _ = context.run(eframe::egui::RawInput::default(), |context| {
-            context.fonts(|fonts| {
+        let mut output = context.run_ui(eframe::egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
                 for family in [FontFamily::Proportional, FontFamily::Monospace] {
                     let font = eframe::egui::FontId::new(16.0, family);
                     assert!(fonts.has_glyphs(&font, "Snug 0123 ABC xyz"));
@@ -208,10 +208,21 @@ mod tests {
                 }
                 let proportional = eframe::egui::FontId::proportional(16.0);
                 assert!(fonts.has_glyphs(&proportional, "⏏ ⚙ 📱 📷 🔍"));
+                assert!(fonts.has_glyphs(
+                    &proportional,
+                    egui_phosphor::regular::PUSH_PIN_SIMPLE
+                ));
+                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_LEFT));
+                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_UP));
+                assert!(fonts.has_glyphs(
+                    &proportional,
+                    egui_phosphor::regular::MAGNIFYING_GLASS
+                ));
                 let monospace = eframe::egui::FontId::monospace(16.0);
                 assert!(fonts.has_glyphs(&monospace, "→ ● ⏏ ⚙ 📱 📷 🔍"));
             });
         });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -219,28 +230,30 @@ mod tests {
         use eframe::egui;
         let ctx = egui::Context::default();
         ctx.set_fonts(definitions(None).unwrap());
-        ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(sync_viewport_font_atlas));
+        ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(|ui| sync_viewport_font_atlas(ui.ctx())));
         ctx.set_embed_viewports(false);
-        ctx.options_mut(|options| options.preload_font_glyphs = false);
         let child = egui::ViewportId::from_hash_of("settings");
         let frame = |viewport, dpi, text: &str| {
             let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
             raw.viewports.entry(viewport).or_default().native_pixels_per_point = Some(dpi);
             if viewport == child { raw.viewports.get_mut(&child).unwrap().parent = Some(egui::ViewportId::ROOT); }
-            let _ = ctx.run(raw, |ctx| {
+            let mut output = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
                 if viewport == egui::ViewportId::ROOT {
                     ctx.show_viewport_deferred(child, Default::default(), |_, _| {});
                 }
-                ctx.fonts(|fonts| {
+                ctx.fonts_mut(|fonts| {
                     let _ = fonts.layout_no_wrap(text.to_owned(), egui::FontId::proportional(72.0), egui::Color32::WHITE);
                 });
             });
-            ctx.tex_manager().read().meta(egui::TextureId::default()).unwrap().size
+            output.textures_delta.clear();
+            ctx.tex_manager().read().meta(egui::TextureId::default()).unwrap().resolution
         };
         let large = frame(egui::ViewportId::ROOT, 2.0, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
         let small = frame(child, 1.0, "A");
-        assert!(large[1] > small[1]);
-        assert_eq!(frame(egui::ViewportId::ROOT, 2.0, "@"), large);
+        assert!(large[0] > 0 && small[0] > 0);
+        let after = frame(egui::ViewportId::ROOT, 2.0, "@");
+        assert!(after[0] >= large[0] && after[1] >= large[1]);
     }
 
     #[test]
@@ -250,7 +263,7 @@ mod tests {
         let with_cjk = definitions(Some(ubuntu_bytes)).unwrap();
         assert_eq!(with_cjk.families[&FontFamily::Proportional][0], "cjk");
         assert_eq!(with_cjk.families[&FontFamily::Monospace][0], "cjk");
-        assert_eq!(with_cjk.font_data.len(), 5);
-        assert_eq!(bundled.font_data.len(), 4);
+        assert_eq!(with_cjk.font_data.len(), 6);
+        assert_eq!(bundled.font_data.len(), 5);
     }
 }

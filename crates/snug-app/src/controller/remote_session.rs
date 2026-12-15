@@ -33,11 +33,11 @@ pub(super) struct CrossDeskSession {
 /// Identifies the exact interruptions the tray offered to end.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ReconnectTicket {
-    since: [Option<f64>; 5],
+    since: [Option<f64>; 6],
 }
 
 impl ReconnectTicket {
-    fn current(episodes: [&SessionEpisode; 5]) -> Option<Self> {
+    fn current(episodes: [&SessionEpisode; 6]) -> Option<Self> {
         if episodes
             .iter()
             .any(|e| e.is_active() && e.interrupted_since().is_none())
@@ -64,6 +64,7 @@ impl ReconnectControl {
         sunlogin: &mut SessionEpisode,
         asklink: &mut SessionEpisode,
         rustdesk: &mut SessionEpisode,
+        todesk: &mut SessionEpisode,
     ) -> bool {
         self.offered = ReconnectTicket::current([
             uu.episode(),
@@ -71,6 +72,7 @@ impl ReconnectControl {
             sunlogin,
             asklink,
             rustdesk,
+            todesk,
         ]);
         let Some(requested) = self.requested.take() else {
             return false;
@@ -83,6 +85,7 @@ impl ReconnectControl {
         sunlogin.end_if_interrupted();
         asklink.end_if_interrupted();
         rustdesk.end_if_interrupted();
+        todesk.end_if_interrupted();
         self.offered = None;
         true
     }
@@ -196,19 +199,24 @@ mod tests {
     #[test]
     fn interruptions_clear_input_before_the_display_grace_ends() {
         assert!(super::input_session_reset(
-            [false; 5],
-            [false, true, false, false, false],
-            [false; 5]
+            [false; 6],
+            [false, true, false, false, false, false],
+            [false; 6]
         ));
         assert!(!super::input_session_reset(
-            [false, true, false, false, false],
-            [false, true, false, false, false],
-            [false; 5]
+            [false, true, false, false, false, false],
+            [false, true, false, false, false, false],
+            [false; 6]
         ));
         assert!(super::input_session_reset(
-            [false; 5],
-            [false; 5],
-            [false, false, false, false, true]
+            [false; 6],
+            [false; 6],
+            [false, false, false, false, true, false]
+        ));
+        assert!(super::input_session_reset(
+            [false; 6],
+            [false, false, false, false, false, true],
+            [false; 6]
         ));
     }
 
@@ -220,19 +228,92 @@ mod tests {
         let mut sun = SessionEpisode::default();
         let mut ask = SessionEpisode::default();
         let mut rust = SessionEpisode::default();
+        let mut todesk = SessionEpisode::default();
         let mut control = ReconnectControl::default();
         rust.connected(0.);
         rust.disconnected(1.);
-        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
+        control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk,
+        );
         control.requested = control.offered;
         rust.connected(2.);
-        assert!(!control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
+        assert!(!control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk
+        ));
         assert!(rust.is_active());
         rust.disconnected(3.);
-        control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust);
+        control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk,
+        );
         control.requested = control.offered;
-        assert!(control.reconcile(&mut uu, &mut cross, &mut sun, &mut ask, &mut rust));
+        assert!(control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk
+        ));
         assert!(!rust.is_active());
+    }
+
+    #[test]
+    fn todesk_reconnect_ticket_cannot_end_while_a_session_is_live() {
+        let mut uu = snug_core::RemoteSession::default();
+        let mut cross = CrossDeskSession::default();
+        let mut sun = SessionEpisode::default();
+        let mut ask = SessionEpisode::default();
+        let mut rust = SessionEpisode::default();
+        let mut todesk = SessionEpisode::default();
+        let mut control = ReconnectControl::default();
+        cross.update(true, CrossDeskActivity::Active, 0.);
+        cross.update(true, CrossDeskActivity::Inactive, 1.);
+        todesk.connected(0.5);
+        assert!(!control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk
+        ));
+        assert!(control.offered.is_none());
+        todesk.disconnected(2.);
+        control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk,
+        );
+        let ticket = control.offered.expect("all sessions are now interrupted");
+        control.requested = Some(ticket);
+        assert!(control.reconcile(
+            &mut uu,
+            &mut cross,
+            &mut sun,
+            &mut ask,
+            &mut rust,
+            &mut todesk
+        ));
+        assert!(!cross.episode.is_active());
+        assert!(!todesk.is_active());
     }
 
     #[test]
@@ -257,6 +338,7 @@ mod tests {
         let mut other = CrossDeskSession::default();
         let mut asklink = super::SessionEpisode::default();
         let mut rustdesk = super::SessionEpisode::default();
+        let mut todesk = super::SessionEpisode::default();
         let mut control = super::ReconnectControl::default();
         let mut sunlogin = super::SessionEpisode::default();
         let mut signals = UUSignals {
@@ -274,6 +356,7 @@ mod tests {
             &mut sunlogin,
             &mut asklink,
             &mut rustdesk,
+            &mut todesk,
         );
         let first = control.offered.expect("UU is waiting for reconnection");
         control.requested = Some(first);
@@ -284,7 +367,8 @@ mod tests {
                 &mut other,
                 &mut sunlogin,
                 &mut asklink,
-                &mut rustdesk
+                &mut rustdesk,
+                &mut todesk
             ),
             "a live remote has priority"
         );
@@ -298,6 +382,7 @@ mod tests {
             &mut sunlogin,
             &mut asklink,
             &mut rustdesk,
+            &mut todesk,
         );
         let both = control.offered.unwrap();
         control.requested = Some(first);
@@ -307,7 +392,8 @@ mod tests {
                 &mut other,
                 &mut sunlogin,
                 &mut asklink,
-                &mut rustdesk
+                &mut rustdesk,
+                &mut todesk
             ),
             "the set of interrupted sessions changed"
         );
@@ -317,7 +403,8 @@ mod tests {
             &mut other,
             &mut sunlogin,
             &mut asklink,
-            &mut rustdesk
+            &mut rustdesk,
+            &mut todesk
         ));
         assert!(
             !control.reconcile(
@@ -325,7 +412,8 @@ mod tests {
                 &mut other,
                 &mut sunlogin,
                 &mut asklink,
-                &mut rustdesk
+                &mut rustdesk,
+                &mut todesk
             ),
             "only one cleanup transition"
         );
@@ -346,7 +434,8 @@ mod tests {
                 &mut other,
                 &mut sunlogin,
                 &mut asklink,
-                &mut rustdesk
+                &mut rustdesk,
+                &mut todesk
             ),
             "a new UU interruption is distinct"
         );
@@ -360,7 +449,8 @@ mod tests {
                 &mut other,
                 &mut sunlogin,
                 &mut asklink,
-                &mut rustdesk
+                &mut rustdesk,
+                &mut todesk
             ),
             "a resumed session wins a race with a tray click"
         );
@@ -374,7 +464,8 @@ mod tests {
             &mut other,
             &mut sunlogin,
             &mut asklink,
-            &mut rustdesk
+            &mut rustdesk,
+            &mut todesk,
         ));
         assert!(control.offered.is_none(), "Sunlogin desktop remains live");
         sunlogin.disconnected(12.);
@@ -384,6 +475,7 @@ mod tests {
             &mut sunlogin,
             &mut asklink,
             &mut rustdesk,
+            &mut todesk,
         );
         control.requested = Some(control.offered.unwrap());
         assert!(control.reconcile(
@@ -391,7 +483,8 @@ mod tests {
             &mut other,
             &mut sunlogin,
             &mut asklink,
-            &mut rustdesk
+            &mut rustdesk,
+            &mut todesk
         ));
         assert!(!sunlogin.is_active());
     }

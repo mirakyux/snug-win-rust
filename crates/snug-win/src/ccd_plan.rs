@@ -273,28 +273,14 @@ impl std::fmt::Display for CcdPlanError {
 
 impl std::error::Error for CcdPlanError {}
 
-/// Plan one source-mode delta without mutating or applying CCD data.
-///
-/// The virtual ID, target device path, and adapter/target pair must each be
-/// unique among active paths. Physical, unknown, and shared sources fail closed.
-/// The complete input configuration is cloned without modification, and its
-/// deterministic fingerprint is computed over every retained record and field.
-pub fn plan_source_mode(
+/// Resolve one connector to a dedicated source. A clone shares its DPI with every target.
+pub(crate) fn unique_virtual_path(
     snapshot: &CcdSnapshot,
-    candidate: &CcdCandidate,
-    width: u32,
-    height: u32,
-) -> Result<CcdModePlan, CcdPlanError> {
-    if width == 0 || height == 0 {
-        return Err(CcdPlanError::InvalidRequestedSize);
-    }
-    if candidate.target_device_path.is_empty() {
-        return Err(CcdPlanError::StaleTargetIdentity);
-    }
-
+    virtual_display_id: u32,
+) -> Result<(usize, &CcdPathRecord), CcdPlanError> {
     let mut matches =
         snapshot.paths.iter().enumerate().filter(|(_, path)| {
-            path.target.virtual_display_id == Some(candidate.virtual_display_id)
+            path.target.virtual_display_id == Some(virtual_display_id)
         });
     let (path_index, path) = matches.next().ok_or(CcdPlanError::MissingVirtualTarget)?;
     if matches.next().is_some() {
@@ -321,16 +307,6 @@ pub fn plan_source_mode(
     {
         return Err(CcdPlanError::AmbiguousTargetIdentity);
     }
-    if path.source != candidate.source
-        || path.target.adapter != candidate.target_adapter
-        || path.target.target_id != candidate.target_id
-        || !path
-            .target
-            .device_path
-            .eq_ignore_ascii_case(&candidate.target_device_path)
-    {
-        return Err(CcdPlanError::StaleTargetIdentity);
-    }
     if snapshot
         .paths
         .iter()
@@ -341,6 +317,39 @@ pub fn plan_source_mode(
         return Err(CcdPlanError::SharedSource);
     }
 
+    Ok((path_index, path))
+}
+
+/// Plan one source-mode delta without mutating or applying CCD data.
+///
+/// The virtual ID, target device path, and adapter/target pair must each be
+/// unique among active paths. Physical, unknown, and shared sources fail closed.
+/// The complete input configuration is cloned without modification, and its
+/// deterministic fingerprint is computed over every retained record and field.
+pub fn plan_source_mode(
+    snapshot: &CcdSnapshot,
+    candidate: &CcdCandidate,
+    width: u32,
+    height: u32,
+) -> Result<CcdModePlan, CcdPlanError> {
+    if width == 0 || height == 0 {
+        return Err(CcdPlanError::InvalidRequestedSize);
+    }
+    if candidate.target_device_path.is_empty() {
+        return Err(CcdPlanError::StaleTargetIdentity);
+    }
+
+    let (path_index, path) = unique_virtual_path(snapshot, candidate.virtual_display_id)?;
+    if path.source != candidate.source
+        || path.target.adapter != candidate.target_adapter
+        || path.target.target_id != candidate.target_id
+        || !path
+            .target
+            .device_path
+            .eq_ignore_ascii_case(&candidate.target_device_path)
+    {
+        return Err(CcdPlanError::StaleTargetIdentity);
+    }
     let mode_index = path
         .source_mode_index
         .ok_or(CcdPlanError::InvalidModeIndex)?;

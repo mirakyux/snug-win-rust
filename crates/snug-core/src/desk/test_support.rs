@@ -596,6 +596,7 @@ pub struct FakeApps {
     force_quit_result: AtomicBool,
     open_result: Mutex<Option<i32>>,
     new_window_result: AtomicBool,
+    pub new_window_source: Mutex<Option<WindowKey>>,
     pids_by_app: Mutex<HashMap<String, Vec<i32>>>,
     windows_by_app: Mutex<HashMap<String, Vec<WindowInfo>>>,
     /// 新建窗口时回调（测试用它模拟"新窗口出现了"）。
@@ -611,6 +612,7 @@ impl Default for FakeApps {
             force_quit_result: AtomicBool::new(true),
             open_result: Mutex::new(None),
             new_window_result: AtomicBool::new(false),
+            new_window_source: Mutex::new(None),
             pids_by_app: Mutex::new(HashMap::new()),
             windows_by_app: Mutex::new(HashMap::new()),
             on_new_window: Mutex::new(None),
@@ -676,6 +678,11 @@ impl AppControl for FakeApps {
             hook();
         }
         self.new_window_result.load(Ordering::SeqCst)
+    }
+
+    fn new_window_from(&self, window: WindowKey) -> bool {
+        *self.new_window_source.lock().unwrap() = Some(window);
+        self.new_window(window.pid)
     }
 
     fn quit(&self, pid: i32) -> bool {

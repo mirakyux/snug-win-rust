@@ -63,7 +63,7 @@ pub fn restart_elevated(extra_args: &[String]) -> windows::core::Result<()> {
     } else {
         // 返回值 <= 32 本身就是错误码（UAC 被取消时是 5 / ERROR_ACCESS_DENIED）。
         Err(windows::core::Error::from_hresult(
-            windows::core::HRESULT::from_win32(result.0 as u32),
+            windows::core::WIN32_ERROR(result.0 as u32).to_hresult(),
         ))
     }
 }

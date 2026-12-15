@@ -87,7 +87,7 @@ fn check_definition(
         principal.UserId(&mut user).map_err(windows_error)?;
         principal.LogonType(&mut logon).map_err(windows_error)?;
         principal.RunLevel(&mut level).map_err(windows_error)?;
-        if logon != TASK_LOGON_INTERACTIVE_TOKEN || !account_matches(&user.to_string(), sid) {
+        if logon != TASK_LOGON_INTERACTIVE_TOKEN || !account_matches(&user.display().to_string(), sid) {
             return Ok(false);
         }
 
@@ -133,18 +133,20 @@ fn check_definition(
 
         if let Some(executable) = executable {
             return Ok(level == TASK_RUNLEVEL_HIGHEST
-                && account_matches(&trigger_user.to_string(), sid)
+                && account_matches(&trigger_user.display().to_string(), sid)
                 && delay == STARTUP_DELAY
                 && path
+                    .display()
                     .to_string()
                     .eq_ignore_ascii_case(path_text(executable)?)
                 && working
+                    .display()
                     .to_string()
                     .eq_ignore_ascii_case(path_text(executable.parent().unwrap())?));
         }
         // Legacy C# and Rust tasks both used an unrestricted logon trigger. The
         // principal still has to match the account that is performing migration.
-        Ok(trigger_user.is_empty() || account_matches(&trigger_user.to_string(), sid))
+        Ok(trigger_user.is_empty() || account_matches(&trigger_user.display().to_string(), sid))
     }
 }
 

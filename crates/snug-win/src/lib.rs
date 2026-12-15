@@ -33,6 +33,7 @@ pub mod screenshot;
 pub mod selection_action;
 pub mod startup;
 pub mod sunlogin;
+pub mod todesk;
 pub mod system_paths;
 mod theme;
 pub mod touch;

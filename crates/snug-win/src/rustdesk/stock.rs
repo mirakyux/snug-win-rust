@@ -260,7 +260,7 @@ fn string(row: &IWbemClassObject, name: PCWSTR) -> Option<String> {
     let mut value = VARIANT::default();
     unsafe { row.Get(name, 0, &mut value, None, None) }.ok()?;
     (value.vt() == VT_BSTR)
-        .then(|| unsafe { value.Anonymous.Anonymous.Anonymous.bstrVal.to_string() })
+        .then(|| unsafe { value.Anonymous.Anonymous.Anonymous.bstrVal.display().to_string() })
 }
 
 fn number(row: &IWbemClassObject, name: PCWSTR) -> Option<u32> {

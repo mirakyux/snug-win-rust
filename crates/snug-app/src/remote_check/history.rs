@@ -111,7 +111,7 @@ fn snug_event(remote: Remote, msg: &str) -> Option<Event> {
             }
             _ => None,
         },
-        Remote::AskLink | Remote::Sunlogin | Remote::RustDesk => {
+        Remote::AskLink | Remote::Sunlogin | Remote::RustDesk | Remote::ToDesk => {
             let (name, action) = msg.split_once('：')?;
             if name != remote.name() {
                 return None;
@@ -408,5 +408,14 @@ mod tests {
             ),
             Some(Event::UuControllers(2))
         );
+        assert_eq!(
+            snug_event(Remote::ToDesk, "ToDesk：检测到被控桌面会话"),
+            Some(Event::SnugStart)
+        );
+        assert_eq!(
+            snug_event(Remote::ToDesk, "ToDesk：本次远程会话结束"),
+            Some(Event::SnugStop)
+        );
+        assert_eq!(snug_event(Remote::ToDesk, "RustDesk：检测到被控桌面会话"), None);
     }
 }

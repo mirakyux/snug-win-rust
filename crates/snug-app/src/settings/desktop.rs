@@ -5,17 +5,17 @@ mod general;
 mod screens;
 
 impl SettingsWindow {
-    pub(super) fn desktop_layout(&mut self, ctx: &egui::Context, cfg: &mut AppConfig) {
-        let palette = crate::theme::palette(ctx.style().visuals.dark_mode);
-        egui::SidePanel::left("desktop-settings-navigation")
-            .exact_width(144.0)
+    pub(super) fn desktop_layout(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        let palette = crate::theme::palette(ui.visuals().dark_mode);
+        egui::Panel::left("desktop-settings-navigation")
+            .exact_size(144.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette.card)
-                    .inner_margin(egui::Margin::same(12)),
+                    .inner_margin(egui::Margin::same(crate::theme::tokens::CARD_PADDING as i8)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 compact_controls(ui);
                 for tab in SettingsTab::ALL {
                     let button = egui::Button::new(tab.nav_title())
@@ -31,12 +31,16 @@ impl SettingsWindow {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg)
-                    .inner_margin(egui::Margin::same(18)),
+                    .inner_margin(egui::Margin::same(crate::theme::tokens::PAGE_MARGIN as i8)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 compact_controls(ui);
                 ui.heading(self.tab.page_title());
-                self.show_config_save_error(ui);
+                if self.read_only {
+                    ui.label(egui::RichText::new("只读预览 · 正常启动后可修改设置").color(palette.accent));
+                } else {
+                    self.show_config_save_error(ui);
+                }
                 ui.add_space(6.0);
                 let mut scroll = egui::ScrollArea::vertical()
                     .id_salt(("desktop-settings-page", self.tab.index()))
@@ -55,7 +59,8 @@ impl SettingsWindow {
     }
 
     fn desktop_gestures(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        ui.checkbox(&mut cfg.gestures, "翻译手机屏手势");
+        self.editing_controls(ui);
+        ui.checkbox(&mut cfg.gestures, "开启触控手势");
         ui.add_enabled_ui(cfg.gestures, |ui| {
             ui.indent("desktop-gesture-options", |ui| {
                 ui.checkbox(&mut cfg.gesture_scroll, "单指滑动与惯性滚动");
@@ -66,6 +71,6 @@ impl SettingsWindow {
         });
         ui.add_space(8.0);
         ui.separator();
-        ui.checkbox(&mut cfg.screenshot, "手机屏底栏显示截图按钮");
+        ui.checkbox(&mut cfg.screenshot, "在底栏显示截图按钮");
     }
 }

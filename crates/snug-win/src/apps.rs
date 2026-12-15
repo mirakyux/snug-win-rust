@@ -52,10 +52,7 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 use windows::Win32::System::Variant::VARIANT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_N, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_N;
 use windows::Win32::UI::Shell::{
     ExtractIconExW, SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath,
     ShellExecuteExW, ShellWindows, BHID_EnumItems, CSIDL_DESKTOP, FOLDERID_AppsFolder,
@@ -633,8 +630,9 @@ pub trait AppSystem: Send + Sync {
     fn post_close(&self, handle: u64) -> bool;
     /// `WindowControl::focus`（会先还原最小化窗口）。
     fn focus(&self, window: WindowKey);
+    fn is_foreground(&self, window: WindowKey) -> bool;
     /// `UiaHelper.TryInvokeNewWindowMenu`。
-    fn invoke_new_window(&self, handle: u64) -> bool;
+    fn invoke_new_window(&self, window: WindowKey) -> bool;
     /// `WindowService.SendCtrlShortcut(VK_N, withShift)`。
     fn send_ctrl_n(&self, with_shift: bool);
     /// `Process.Kill(entireProcessTree: true)`。
@@ -789,6 +787,20 @@ impl<S: AppSystem> Apps<S> {
             .filter(|window| window.key.pid == pid)
             .collect()
     }
+
+    fn request_new_window(&self, target: WindowInfo) -> bool {
+        self.system.focus(target.key);
+        std::thread::sleep(Duration::from_millis(80));
+        if self.system.invoke_new_window(target.key) {
+            return true;
+        }
+        // UIA 遍历期间焦点可能已转到别的应用。快捷键只发给仍在前台的目标。
+        if !self.system.is_foreground(target.key) {
+            return false;
+        }
+        self.system.send_ctrl_n(new_window_needs_shift(target.app_id.as_deref()));
+        true
+    }
 }
 
 impl Apps<WinSystem> {
@@ -856,33 +868,24 @@ impl<S: AppSystem> AppControl for Apps<S> {
 
     /// C# `NewWindowAsync`：聚焦已有窗口 → UIA 菜单 → Ctrl(+Shift)+N。
     fn new_window(&self, pid: i32) -> bool {
-        let Some(target) = self.shown_windows(pid).into_iter().next() else {
-            return false;
-        };
-        self.system.focus(target.key);
-        std::thread::sleep(Duration::from_millis(80));
-
-        if self.system.invoke_new_window(target.key.handle) {
-            return true;
-        }
-        self.system
-            .send_ctrl_n(new_window_needs_shift(target.app_id.as_deref()));
-        true
+        self.shown_windows(pid).into_iter().next().is_some_and(|target| self.request_new_window(target))
     }
 
-    /// C# `QuitAsync`：先给主窗口发 `WM_CLOSE`，没有窗口也算成功。
-    ///
-    /// C# 是 `MainWindowHandle != 0` 时 `CloseMainWindow()`，否则枚举可见窗口逐个
-    /// `PostMessage(WM_CLOSE)`。真机上 `MainWindowHandle == 0` 又存在可见窗口的情况
-    /// 极少，这里统一为"给第一个可见窗口发关闭"，其余窗口由应用自己收尾。
+    fn new_window_from(&self, window: WindowKey) -> bool {
+        self.system.standard_windows(true).into_iter()
+            .find(|target| target.key == window)
+            .is_some_and(|target| self.request_new_window(target))
+    }
+
+    /// 优先给可见主窗口发 WM_CLOSE。还原后可能只剩最小化窗口，仍然可以请求关闭。
     fn quit(&self, pid: i32) -> bool {
         if !self.system.process_alive(pid) {
             return true;
         }
-        if let Some(first) = self.shown_windows(pid).into_iter().next() {
-            self.system.post_close(first.key.handle);
-        }
-        true
+        self.system.standard_windows(true).into_iter()
+            .filter(|window| window.key.pid == pid)
+            .min_by_key(|window| window.minimized)
+            .is_some_and(|window| self.system.post_close(window.key.handle))
     }
 
     /// C# `ForceQuitAsync`。
@@ -1486,40 +1489,20 @@ impl AppSystem for WinSystem {
         WindowControl::focus(&self.windows, window);
     }
 
-    fn invoke_new_window(&self, handle: u64) -> bool {
-        crate::uia::Uia::new()
-            .map(|uia| uia.invoke_new_window(handle))
-            .unwrap_or(false)
+    fn is_foreground(&self, window: WindowKey) -> bool {
+        use crate::window::{WinDesktop, WindowApi};
+        self.windows.exists(window) && WinDesktop.is_foreground(window.handle)
+    }
+
+    fn invoke_new_window(&self, window: WindowKey) -> bool {
+        crate::uia::with_thread_uia(|uia| {
+            self.windows.exists(window) && uia.invoke_new_window(window.handle)
+        }).unwrap_or(false)
     }
 
     fn send_ctrl_n(&self, with_shift: bool) {
-        fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: vk,
-                        wScan: 0,
-                        dwFlags: KEYBD_EVENT_FLAGS(if up { KEYEVENTF_KEYUP.0 } else { 0 }),
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        }
-        let mut inputs = vec![key(VK_CONTROL, false)];
-        if with_shift {
-            inputs.push(key(VK_SHIFT, false));
-        }
-        inputs.push(key(VK_N, false));
-        inputs.push(key(VK_N, true));
-        if with_shift {
-            inputs.push(key(VK_SHIFT, true));
-        }
-        inputs.push(key(VK_CONTROL, true));
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        use crate::window::{WinDesktop, WindowApi};
+        WinDesktop.send_ctrl_key(VK_N.0, with_shift);
     }
 
     fn kill_tree(&self, pid: i32) -> bool {
@@ -2081,7 +2064,9 @@ mod tests {
         start_behavior: StartBehavior,
         started: std::sync::Mutex<Vec<(String, Option<String>, Option<String>)>>,
         closed: std::sync::Mutex<Vec<u64>>,
+        reject_close: bool,
         focused: std::sync::Mutex<Vec<WindowKey>>,
+        focus_lost: bool,
         ctrl_n: std::sync::Mutex<Vec<bool>>,
         killed: std::sync::Mutex<Vec<i32>>,
         roots: Vec<String>,
@@ -2165,14 +2150,18 @@ mod tests {
 
         fn post_close(&self, handle: u64) -> bool {
             self.closed.lock().unwrap().push(handle);
-            true
+            !self.reject_close
         }
 
         fn focus(&self, window: WindowKey) {
             self.focused.lock().unwrap().push(window);
         }
 
-        fn invoke_new_window(&self, _handle: u64) -> bool {
+        fn is_foreground(&self, window: WindowKey) -> bool {
+            !self.focus_lost && self.focused.lock().unwrap().last() == Some(&window)
+        }
+
+        fn invoke_new_window(&self, _window: WindowKey) -> bool {
             false
         }
 
@@ -2452,6 +2441,49 @@ mod tests {
 
         assert!(apps.force_quit(10));
         assert_eq!(*apps.system().killed.lock().unwrap(), vec![10]);
+    }
+
+    #[test]
+    fn quit_prefers_visible_windows_and_can_close_a_minimized_app() {
+        let mut system = FakeSystem::default();
+        system.alive = vec![10];
+        system.window(10, 101, "Code", Some("Code.exe"), "a.rs");
+        system.window(10, 102, "Code", Some("Code.exe"), "b.rs");
+        system.windows[0].minimized = true;
+        let mut apps = Apps::with_system(system);
+        assert!(apps.quit(10));
+        apps.system.windows[1].minimized = true;
+        assert!(apps.quit(10));
+        assert_eq!(*apps.system().closed.lock().unwrap(), vec![102, 101]);
+    }
+
+    #[test]
+    fn quit_reports_failure_if_windows_rejects_the_close_request() {
+        let mut system = FakeSystem::default();
+        system.alive = vec![10];
+        system.window(10, 101, "Code", Some("Code.exe"), "a.rs");
+        system.reject_close = true;
+        let apps = Apps::with_system(system);
+        assert!(!apps.quit(10));
+        assert_eq!(*apps.system().closed.lock().unwrap(), vec![101]);
+    }
+
+    #[test]
+    fn new_window_requires_the_selected_key_and_does_not_send_shortcuts_after_focus_loss() {
+        let mut system = FakeSystem::default();
+        system.window(10, 101, "Code", Some("Code.exe"), "a.rs");
+        system.window(10, 102, "Code", Some("Code.exe"), "b.rs");
+        system.windows[1].minimized = true;
+        let target = WindowKey::new(10, 102);
+        let mut apps = Apps::with_system(system);
+        assert!(!apps.new_window_from(WindowKey::new(10, 103)));
+        assert!(!apps.new_window_from(WindowKey::new(11, 102)));
+        assert!(apps.new_window_from(target));
+        assert_eq!(*apps.system().focused.lock().unwrap(), vec![target]);
+
+        apps.system.focus_lost = true;
+        assert!(!apps.new_window_from(target));
+        assert_eq!(*apps.system().ctrl_n.lock().unwrap(), vec![true]);
     }
 
     #[test]

@@ -591,9 +591,13 @@ impl DeskSet {
                 if id == target_key {
                     continue;
                 }
-                if let Some(core) = hub.core_mut(&id) {
-                    if !core.return_borrowed_for_pid(pid) { return; }
-                    if core.placed_pid() == Some(pid) { core.return_window_if_placed(pid); }
+                if let Some(core) = hub.core_mut(&id)
+                    && !core.return_windows_before_quit(pid)
+                {
+                    if let Some(target) = hub.core_mut(&target_key) {
+                        target.report_quit_restore_failure(app.app.name);
+                    }
+                    return;
                 }
             }
             if let Some(core) = hub.core_mut(&target_key) {
@@ -2179,6 +2183,41 @@ mod tests {
     }
 
     #[test]
+    fn quit_waits_for_other_screens_to_restore_and_allows_retry() {
+        use crate::desk::DeskNotice;
+
+        for computer in [false, true] {
+            let mut harness = DeskSetHarness::new();
+            let source = if computer { harness.computer_wish("a") } else { harness.wish("a") };
+            harness.set.set_wishes(vec![source, harness.wish("b")]);
+            harness.set.idle();
+            let original = Rect::new(150.0, 100.0, 900.0, 700.0);
+            let key = WindowKey::new(77, 0x305);
+            harness.apps.set_running(key.pid, true);
+            harness.windows.insert(key, original);
+            harness.set.pull("a", window(key, Some("Code.exe"), "editor"));
+            harness.set.idle();
+            assert_ne!(harness.windows.frame_of(key), Some(original));
+
+            harness.windows.misplace_moves(1);
+            harness.set.quit("b", running(key.pid, "VS Code", "Code.exe"));
+            harness.set.idle();
+            assert!(harness.apps.is_running(key.pid));
+            let target = harness.set.state_of("b").unwrap();
+            assert_eq!(target.notice, Some(DeskNotice::QuitRestoreFailed { app: "VS Code".into() }));
+            assert!(target.quitting.is_empty());
+            let source = harness.set.state_of("a").unwrap();
+            assert!(source.placed.is_some() || source.borrowed.contains(&key));
+
+            harness.set.quit("b", running(key.pid, "VS Code", "Code.exe"));
+            harness.set.idle();
+            assert!(!harness.apps.is_running(key.pid));
+            assert_eq!(harness.windows.frame_of(key), Some(original));
+            assert!(harness.set.state_of("b").unwrap().notice.is_none());
+        }
+    }
+
+    #[test]
     fn desktop_origin_changes_only_after_live_and_orphaned_window_returns() {
         let mut harness = DeskSetHarness::new();
         let original = Rect::new(25.0, 35.0, 550.0, 425.0);
@@ -2413,6 +2452,38 @@ mod tests {
         desk.evacuate_computer_screen_windows();
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(key), Some(centered), "只搬一次");
+    }
+
+    #[test]
+    fn computer_evacuation_rechecks_size_screen_and_minimization_before_moving() {
+        let mut harness = DeskSetHarness::new();
+        harness.set.set_remote(true);
+        harness.set.set_wishes(vec![harness.computer_wish("pc")]);
+        harness.set.idle();
+        let display = harness.set.state_of("pc").unwrap().display_id.unwrap();
+        let bounds = harness.displays.bounds_of(display).unwrap();
+        let initial = Rect::new(bounds.x + 20.0, bounds.y + 20.0, 300.0, 200.0);
+        let resized = WindowKey::new(60, 0x401);
+        let moved = WindowKey::new(60, 0x402);
+        let minimized = WindowKey::new(60, 0x403);
+        for key in [resized, moved, minimized] {
+            harness.windows.insert(key, initial);
+        }
+        // 模拟枚举完成后、轮到各个窗口之前发生的变化。
+        let windows = Arc::downgrade(&harness.windows);
+        harness.windows.on_look(move |key| {
+            let windows = windows.upgrade().unwrap();
+            if key == resized {
+                windows.insert(key, Rect::new(initial.x, initial.y, 600.0, 400.0));
+            } else if key == moved {
+                windows.insert(key, Rect::new(20.0, 30.0, 300.0, 200.0));
+            } else if key == minimized {
+                windows.mark_minimized(key);
+            }
+        });
+        harness.set.desk_of_display(display).unwrap().evacuate_computer_screen_windows();
+        harness.set.idle();
+        assert_eq!(harness.windows.move_calls(), vec![(resized, Rect::new(660.0, 320.0, 600.0, 400.0))]);
     }
 
     #[test]

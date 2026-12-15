@@ -32,10 +32,7 @@ pub(super) fn remote_controls(
             .clicked()
             && let Some(size) = proposed
         {
-            *draft = ResolutionDraft {
-                fit_remote: draft.fit_remote,
-                ..ResolutionDraft::from_resolution(size)
-            };
+            draft.fill_size(size);
         }
         ui.weak("按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。");
         if draft.fit_remote == Some(FitRemote::RustDesk) {
@@ -54,10 +51,7 @@ pub(super) fn remote_controls(
                 .clicked()
                 && let Some(size) = canvas
             {
-                *draft = ResolutionDraft {
-                    fit_remote: Some(FitRemote::RustDesk),
-                    ..ResolutionDraft::from_resolution(size)
-                };
+                draft.fill_size(size);
             }
             if canvas.is_none() {
                 ui.weak("尚未读取到控制端画布；需启用 RustDesk 检测并使用支持画布协议的版本。");
@@ -142,11 +136,7 @@ pub(super) fn clarity_controls(
                             .clicked()
                             && !selected
                         {
-                            current = screen.resolution_for(direction);
-                            *draft = ResolutionDraft {
-                                fit_remote: draft.fit_remote,
-                                ..ResolutionDraft::from_resolution(current)
-                            };
+                            current = draft.select_direction(screen, direction);
                         }
                     }
                 });
@@ -165,20 +155,19 @@ pub(super) fn clarity_controls(
                 .show_value(false);
             if ui.add(slider).labelled_by(label.id).changed() {
                 current = sizes[index];
-                *draft = ResolutionDraft {
-                    fit_remote: draft.fit_remote,
-                    ..ResolutionDraft::from_resolution(current)
-                };
+                draft.fill_size(current);
                 draft.scale_basis = Some((basis, current));
             }
             if let Some(native) = native {
                 let button = format!("最清晰 · {} × {}（按机型）", native.width, native.height);
-                if ui.selectable_label(current == native, button).clicked() && current != native {
+                let response = ui
+                    .add_sized(
+                        [ui.available_width(), super::tokens::TOUCH_TARGET],
+                        egui::Button::selectable(current == native, button).wrap(),
+                    );
+                if response.clicked() && current != native {
                     current = native;
-                    *draft = ResolutionDraft {
-                        fit_remote: draft.fit_remote,
-                        ..ResolutionDraft::from_resolution(current)
-                    };
+                    draft.fill_size(current);
                     draft.scale_basis = Some((basis, current));
                 }
             }
@@ -228,7 +217,7 @@ mod tests {
             let mut draft = ResolutionDraft::from_screen(&screen);
             draft.fit_remote = Some(FitRemote::RustDesk);
             let mut frame = |events| {
-                ctx.run(
+                crate::settings::test_frame(&ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -237,8 +226,8 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ctx| {
-                        egui::CentralPanel::default().show(ctx, |ui| {
+                    |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
                             remote_controls(ui, &mut draft, &screen, viewport);
                         });
                     },

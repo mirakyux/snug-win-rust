@@ -124,15 +124,21 @@ pub fn package_driver_version(manifest: &[u8]) -> std::io::Result<(String, [u16;
 /// legacy mutations of another client's display. Both the version and owner
 /// protocol must be checked before treating the system driver as ready.
 pub(crate) fn require_owner_safe_device() -> std::io::Result<()> {
-    static MINIMUM: std::sync::OnceLock<Option<[u16; 4]>> = std::sync::OnceLock::new();
-    let minimum = MINIMUM.get_or_init(|| {
-        let lock: serde_json::Value =
-            serde_json::from_str(include_str!("../../../driver/source.lock.json")).ok()?;
-        driver_version_parts(lock.get("minimumDriverVersion")?.as_str()?)
+    require_driver_version("minimumDriverVersion")
+}
+
+pub(crate) fn require_dpi_device() -> std::io::Result<()> {
+    require_driver_version("minimumDpiDriverVersion")
+}
+
+fn require_driver_version(key: &str) -> std::io::Result<()> {
+    static LOCK: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../driver/source.lock.json")).expect("driver version manifest")
     });
+    let minimum = LOCK[key].as_str().and_then(driver_version_parts);
     let health = DriverHealth::device_metadata();
     if let (Some(current), Some(minimum)) = (health.version.as_deref(), minimum)
-        && driver_version_parts(current).is_some_and(|version| version >= *minimum)
+        && driver_version_parts(current).is_some_and(|version| version >= minimum)
         && health.started == Some(true)
         && health.problem_code.is_none()
     {

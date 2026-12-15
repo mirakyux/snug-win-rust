@@ -82,17 +82,33 @@ Replace 必须持有原凭据。Release 只移除凭据匹配的编号，撤离�
 
 该请求不走 `mutate_monitors`，不创建显示、不刷新或清理预留、不修改模式和 WDF 对象，也不广播 `Changed`。`SnugReserve` 继续只用于空编号预留，不能作为已有显示的归属探测。
 
-`SnugCheck` 仅用于读回确认，不能授权随后按可复用 GDI 名或 `(adapter LUID, source_id)` 发起的原生写入。应用对 V2 屏幕只通过带 owner 的 `SnugCreate` / `SnugReplace` 发布当前目标的单一分辨率和刷新率；驱动在 `MONITOR_MUTATIONS` 内完成归属校验、缓存更新与 WDF 操作，拒绝已被其他 owner 接管的编号。应用不再对 V2 屏幕调用原生临时分辨率设置、持久 GDI 回退、DPI 设置或按 GDI 名附加桌面，因此不存在查询后再向复用原生标识写入的窗口。
+`SnugCheck` 仅用于读回确认，不能授权随后按可复用 GDI 名或 `(adapter LUID, source_id)` 发起的原生写入。应用对 V2 屏幕只通过带 owner 的 `SnugCreate` / `SnugReplace` 发布当前目标的单一分辨率和刷新率；驱动在 `MONITOR_MUTATIONS` 内完成归属校验、缓存更新与 WDF 操作，拒绝已被其他 owner 接管的编号。
 
-驱动确认接受之后，应用继续确认 owner 与实际桌面绑定，并等待实测分辨率和刷新率匹配；未自动启用、读回失败、归属丢失或 Windows 未采用唯一目标模式时明确失败，保留清理所需凭据，不进行原生写入回退。`Applied` 仍不代表 Windows 已完成模式切换，真实系统自动收敛须单独进行硬件验收。
+驱动确认接受之后，应用继续确认 owner 与实际桌面绑定，并等待实测分辨率和刷新率匹配。归属丢失、桌面未上线或 Windows 未采用目标模式时，应用保留清理所需凭据，不回退到按 GDI 名设置分辨率或附加桌面。
 
-V2 保持 Windows 当前 DPI，窗口几何使用实际屏幕快照；用户可在 Windows 显示设置中手动调整 DPI。Legacy 为兼容旧驱动保留原生模式、DPI 和附加行为，不具备 V2 的 owner 原子保护。客户端严格匹配应答命令、owner 和 `Applied`；超时、未知应答、旧 helper 或旧 V2 驱动均停止，不自动重放或降级。无令牌绑定只允许 Legacy，归属查询本身不向 Legacy 管道写入命令。
+## 带归属保护的 DPI 缩放（0.4.0.15）
+
+下面是一轮把 1 号虚拟屏调到 200% 的请求与应答。四帧通过同一条 V2 管道传输。
+
+```json
+{"SnugBeginDpiScale":{"owner":"0123456789abcdef0123456789abcdef","id":1,"percent":200}}
+{"SnugBeginDpiScale":{"owner":"0123456789abcdef0123456789abcdef","id":1,"percent":200,"result":"Applied","target":{"adapter_low":17,"adapter_high":0,"target_id":5}}}
+{"SnugEndDpiScale":{"owner":"0123456789abcdef0123456789abcdef","id":1}}
+{"SnugEndDpiScale":{"owner":"0123456789abcdef0123456789abcdef","result":"Applied"}}
+```
+
+1. 驱动在 `MONITOR_MUTATIONS` 内检查编号、凭据、百分比和实际到达的显示对象。Begin 成功后返回 `IddCxMonitorArrival` 给出的 OS adapter LUID 和 target ID。错误 owner 返回 `NotFound`，目标尚未到达返回 `ApplyFailed`，同一连接或同一屏已有缩放操作返回 `AlreadyExists`。拒绝时 `target` 为空。
+2. 从 Begin 成功到当前连接以相同 owner 和编号 End 或断开连接，驱动拒绝包含该屏的替换与归属撤销。其他屏仍可单独操作。驱动不跨管道读写持有全局修改锁。
+3. 应用或同一桌面会话的权限代理校验回包中的命令、凭据、编号、百分比及目标。Windows 要求 [QueryDisplayConfig](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-querydisplayconfig) 和 [DisplayConfigSetDeviceInfo](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-displayconfigsetdeviceinfo) 的调用者能访问当前桌面，因此由交互进程执行。应用将目标与活动路径、虚拟驱动硬件 ID 及 EDID 编号交叉核对。目标或设备路径不唯一、不可用、多个目标共用同一 source 时均拒绝写入。
+4. 应用读取 Windows 当前档位和允许范围。已达目标时跳过写入，超出范围时不改用相邻档位。写入前再次确认独立 source 与原管道仍有效，写入后复查映射并读回百分比。即使 Windows 拒绝设置，也要结束操作。丢失确认时断开原连接，不自动重放。
+
+Begin 和 End 的 `Applied` 分别确认锁定和释放。缩放是否生效以实际读数为准。Windows 的显示配置查询和设置无法合并成一个事务，外部热插拔或同时切换复制模式仍可能在最后一次查询和写入之间改变拓扑。[真机验收](../scripts/tests/driver-hardware-acceptance.md) 会比较操作前后所有既有屏幕的实际 DPI 和路径。
 
 ## 旧协议与代理兼容
 
-旧版 V2 驱动会忽略未知请求。单独调用 `SnugUpdate` 时必须取得明确回复；当前应用还要求上述 5 个归属请求获得确认。不支持时应返回错误，不得回退到读取快照再发送全量 `Notify`。旧版 Legacy 的 `Add` 路径保持独立。
+基础归属操作要求 `0.4.0.9` 及以上版本确认预留、创建、替换、释放和检查。自动缩放单独要求 `0.4.0.15` 及以上版本。版本不足或缩放请求失败时，应用复核归属和分辨率，保留仍有效的显示会话并按实测比例布局，不按旧的 GDI 名或 source ID 补写。UU 超级屏的缩放由 UU 管理。
 
-应用与权限代理之间使用新的 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease` 和 `VerifyOwner` 请求名。已登记的旧版权限代理会拒绝这些未知请求名，无法将它们转成旧的驱动全量写入；升级应用后应重新登记新版权限代理。无令牌替换和删除分别使用 `LegacyOnlyReplace`、`LegacyOnlyRemove`；新 helper 在执行时再次确认 Legacy，旧 helper 拒绝未知名字。
+应用与权限代理之间使用新的 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名。已登记的旧版权限代理会拒绝这些未知请求名，无法将它们转成旧的驱动全量写入；升级应用后应重新登记新版权限代理。无令牌替换和删除分别使用 `LegacyOnlyReplace`、`LegacyOnlyRemove`；新 helper 在执行时再次确认 Legacy，旧 helper 拒绝未知名字。
 
 Legacy 撤屏只能确认请求已提交。桌面下线后允许会话重新建屏，但保留尚未获得驱动确认的编号归属，新建时跳过这些编号。V2 确认编号已从驱动状态移除后，才释放其归属记录。
 

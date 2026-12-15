@@ -222,6 +222,8 @@ pub trait AppControl: Send + Sync {
     fn pids(&self, app_id: &str) -> Vec<i32>;
     fn open(&self, app: &AppInfo) -> Option<i32>;
     fn new_window(&self, pid: i32) -> bool;
+    /// 从指定窗口新建。该窗口消失时不改用同一进程的其他窗口。
+    fn new_window_from(&self, window: WindowKey) -> bool;
     fn quit(&self, pid: i32) -> bool;
     fn force_quit(&self, pid: i32) -> bool;
     fn is_running(&self, pid: i32) -> bool;

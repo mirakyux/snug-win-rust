@@ -6,7 +6,7 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 驱动源码位于 [vendor/virtual-display-rs](../vendor/virtual-display-rs/)。来源是上游 [22fcd2e](https://github.com/MolotovCherry/virtual-display-rs/tree/22fcd2e065aac13745cb27dc869848091b9e3a23)，采用 [MIT 许可证](../vendor/virtual-display-rs/LICENSE)。提交、归档哈希和驱动版本见 [source.lock.json](source.lock.json)。
 
-仓库直接维护驱动、IPC、日志和 WDF 绑定，并将它们作为独立的 Cargo 工作区构建，使用固定的 `nightly-2024-07-26`。当前 Windows 驱动内部版本为 `0.4.0.14`，日期为 `12/10/2026`。用户下载的发布资产使用 Snug 的应用版本。
+仓库直接维护驱动、IPC、日志和 WDF 绑定，并将它们作为独立的 Cargo 工作区构建，使用固定的 `nightly-2024-07-26`。当前驱动版本为 `0.4.0.15`，日期为 `12/15/2026`。本地签名包的来源和签名者指纹见 `source.lock.json`。用户下载的发布资产使用 Snug 的应用版本。
 
 资源管理修复保留 DXGI 设备引用，在完成帧前释放画面表面，管理光标事件与上下文清理，并处理 MMCSS 注册失败时的 swapchain 释放。新增 `SnugUpdate` 原子请求在驱动锁内检查编号、合并并应用指定屏幕，保留其他屏幕；所有修改操作共同串行覆盖 WDF 到达阶段，避免另一客户端提前删除待到达屏幕。旧版 `Notify` 保留全量替换语义。请求、回复和兼容边界见 [原子更新协议](atomic-update.md)。
 
@@ -18,7 +18,7 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 `0.4.0.7` 限制单个管道请求的 JSON 负载为 512 KiB，结束符不计入大小，覆盖当前最大合法监视器配置。多个请求合并读取时逐帧处理，保留未完成的后续帧；超长请求断开该连接，扫描只覆盖新输入。日志初始化后台重试超过五分钟后停止，保留驱动可用，不再将 DriverEntry 的原始驱动对象当作 WDF 设备句柄报告失败；同轮日志成功优先于超时。
 
-`0.4.0.8` 新增只读 `SnugCheck`，在驱动修改锁内确认已接受的显示仍归指定凭据所有。查询不刷新预留、不改变模式或拓扑，也不广播事件。当前应用用它核对 V2 模式调整后的归属，再结合实际桌面模式确认结果。查询不授权后续 Windows 原生写入；V2 模式修改由带 owner 的驱动请求完成，并保留 Windows 当前 DPI。
+`0.4.0.8` 新增只读 `SnugCheck`，在驱动修改锁内确认已接受的显示仍归指定凭据所有。查询不刷新预留、不改变模式或拓扑，也不广播事件。当前应用用它核对 V2 模式调整后的归属，再结合实际桌面模式确认结果。查询不授权后续 Windows 原生写入。分辨率和刷新率由带 owner 的驱动请求修改。
 
 `0.4.0.9` 关闭无凭据旧命令绕过归属保护的入口。`Notify`、`Remove`、`RemoveAll` 和无 owner 的 `SnugUpdate` 在同一修改锁内先检查预留，再调用原生 API。请求触及已拥有或空预留编号时，整批拒绝；拒绝不修改缓存、凭据、租期和 WDF 对象，也不广播事件。全量 `Notify` 不能删除、替换或重试已拥有显示；无凭据 `SnugUpdate` 返回 `NotFound`。旧命令不再事后撤销凭据，也不主动清理过期空预留；过期清理仍由 `SnugReserve` 和 `SnugCreate` 执行。
 
@@ -30,9 +30,11 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 `0.4.0.14` 将 IPC 请求中的显示器短名写入 EDID 的显示器名称描述符。短名修剪首尾空白后可含 1～13 个可打印 ASCII 字符。名称缺失或无效时，驱动继续使用 `VirtuDisplay+`。
 
+`0.4.0.15` 新增 `SnugBeginDpiScale` 和 `SnugEndDpiScale`。建屏或应用分辨率后，Snug 按 `ScreenFit` 选择缩放比例，手机屏通常为 200%。驱动在当前连接上锁定该屏的归属和 Windows 目标，交互桌面进程只对经过核实的独立显示源设置缩放。屏幕处于复制模式、无法确认身份或 Windows 不提供目标档位时，Snug 跳过写入。只要归属、桌面绑定和分辨率仍然有效，缩放失败不会撤掉屏幕。`0.4.0.9` 至 `0.4.0.14` 继续支持建屏、调整分辨率和撤屏，缩放由 Windows 管理。
+
 未拥有、未预留的旧客户端显示继续支持全量更新、空状态清除与恢复、增量修改和撤屏。已有 owner 时，旧版增量请求仍可独立修改其他未拥有编号。V2 应用通过带 owner 的创建和模式替换发布唯一目标模式，不再依赖查询后按可复用原生标识写入。具体行为和兼容限制见 [原子更新协议](atomic-update.md)。
 
-应用要求 V2 驱动支持这些带确认的归属请求。旧 V2 驱动不支持时返回错误，不回退到读取快照后发送全量 `Notify`。Legacy 的 `Add` 路径独立保留。应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease` 和 `VerifyOwner` 请求名，升级后需重新登记新版权限代理；旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号；V2 确认删除或凭据已不再拥有资源后才释放归属。
+应用要求 V2 驱动确认基础归属请求。旧 V2 驱动不支持时返回错误，不回退到读取快照后发送全量 `Notify`。Legacy 的 `Add` 路径独立保留。应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名，升级后需重新登记新版权限代理；旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号；V2 确认删除或凭据已不再拥有资源后才释放归属。
 
 ## 构建与签名
 
@@ -56,6 +58,8 @@ pwsh -File driver/tests/run-input-regressions.ps1
 ```
 
 使用已配置且受目标系统信任的代码签名证书时，传入本机证书存储中的 `-SignerThumbprint`。如果证书在计算机存储中，再加 `-MachineSigner`。脚本依次签名 DLL、生成 CAT、签名 CAT，并校验签名以及 CAT 中的 DLL 和 INF 哈希。公开分发需要符合目标系统的 PnP 驱动签名要求。见 [Windows 驱动签名类别](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/signature-categories-and-driver-installation)。
+
+本机沿用项目自签证书时，若证书只出现在受信任的发布者列表，可使用本地工具 `target/snug-driver-toolchain/local-native-signing-reference.ps1` 中的 `Get-SnugNativeTestKeyReference`。它按公开证书匹配 Windows CNG 容器。用 SignTool 的 `/f`、`/csp` 和 `/kc` 签署 DLL，重新生成并签署 CAT。由 `Read-VerifiedDriverPackage` 校验通过后登记归档和源码版本，运行 `scripts/prepare-driver.ps1`，再编译带 `bundled-driver` 的应用并签署 EXE。完整打包流程见[发布说明](../docs/release.md)。
 
 ## 真机验收
 
