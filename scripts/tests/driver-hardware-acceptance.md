@@ -1,6 +1,6 @@
 # Owner 协议驱动真机验收
 
-本工具用于候选驱动的真实管道及桌面验收。默认 `Prepare` 仅构建独立测试程序、运行纯逻辑测试和显示帮助；这些结果不能作为硬件通过证据。工具不会安装驱动、请求提权、启动 Snug 或发送按键。显式 Smoke 会发送旧协议写入请求，验证候选拒绝绕过 owner 保护；只允许在原驱动 State 为空时执行，清理始终使用带 owner 的 Release。
+本工具用于候选驱动的真实管道及桌面验收。默认 `Prepare` 仅构建独立测试程序、运行纯逻辑测试和显示帮助。这些结果不能作为硬件通过证据。工具不会安装驱动、请求提权、启动 Snug 或发送按键。显式 Smoke 会调整测试虚拟屏的缩放并发送旧协议写入请求，核对所有既有显示器及其他 CCD 路径保持原样。Smoke 只允许在原驱动 State 为空时执行，清理始终使用带 owner 的 Release。
 
 ## 1. 远控风险与装载前准备
 
@@ -36,7 +36,7 @@ wrapper 回归默认包含真实但无害的子进程检查。受命名管道沙
 ./scripts/tests/run-driver-hardware-acceptance.ps1 -Mode Preflight
 ```
 
-该步骤记录设备与加载模块文件，查询 V2 State 和随机 owner 的只读 SnugCheck，并比较前后桌面。旧协议、未支持 SnugCheck、无唯一主屏、重复虚拟 ID 或不稳定桌面均失败。它不预留连接器、不创建屏幕、不启动权限 broker，也不构成完整硬件验收通过。
+该步骤记录设备与加载模块文件，查询 V2 State 和随机 owner 的只读 SnugCheck，并比较前后桌面。旧协议、不支持 SnugCheck、无唯一主屏、重复虚拟 ID、无法读取原屏 DPI 或桌面不稳定均会导致预检失败。预检不预留连接器、不创建屏幕、不启动权限 broker。只有 Smoke 会验证带归属保护的缩放操作。
 
 ## 4. 显式执行真实 smoke
 
@@ -45,7 +45,7 @@ wrapper 回归默认包含真实但无害的子进程检查。受命名管道沙
 ```powershell
 ./scripts/tests/run-driver-hardware-acceptance.ps1 `
   -Mode Smoke -Execute `
-  -ExpectedDriverVersion '0.4.0.13' `
+  -ExpectedDriverVersion '0.4.0.15' `
   -ExpectedDriverSha256 '<签名后候选 DLL 的实际 64 位十六进制 SHA256>'
 ```
 
@@ -55,13 +55,15 @@ wrapper 回归默认包含真实但无害的子进程检查。受命名管道沙
 
 1. 只选 State、活跃桌面与 CCD 路径均未使用的单个高位 ID（4..15），不会占用应用常用的 0..3；CCD 读取失败时拒绝选 ID。
 2. 将随机 owner、错误 owner、ID、初始 State 和所有活跃屏幕快照写入 `owner-journal.json`，并同步文件后才发送 Reserve。
-3. Reserve 必须确认，且不得改变拓扑。空预留的 SnugCheck 必须返回 NotFound；它只检查已接受的显示，不检查空预留。Create 后再要求 SnugCheck 确认所有权，并等待 portrait `1080×1920@60` 在驱动 State、真实桌面、CCD source 尺寸和 target active/刷新率连续两次同时匹配。
-4. 在仅有本轮测试屏的条件下，依次发送旧 Notify（替换、遗漏、相同配置）、Remove、RemoveAll 及无 owner 的 SnugUpdate。每次通过同一连接上的 State 回复确认请求已处理，检查原模式、凭据与所有原屏不变；SnugUpdate 还必须明确返回 NotFound。原 State 非空时提前拒绝，不发送 Reserve。
-5. 错误 owner 的 Check、Replace、Release 必须被明确拒绝；原 owner 和 portrait `1080×1920` 模式必须保持。不能把超时、结果未知或其他错误当成拒绝成功。
-6. 正确 owner Replace 只发布 landscape `1920×1080@60`，等待驱动、真实桌面与 CCD source/target 连续两次收敛。
-7. 始终按同一 owner Release，确认归属已失效、测试屏在 State、桌面和 CCD 路径中均消失；CCD 不可用不能判清理成功。每次观测都核对原有显示器、模式、刷新率、DPI、位置、主屏、工作区，以及非 owned CCD paths/modes/rotation/scaling 不变；也拒绝额外的无 ID CCD 残影。
+3. Reserve 必须确认，且不得改变拓扑。空预留的 SnugCheck 必须返回 NotFound。Create 后再要求 SnugCheck 确认所有权，并等待竖屏 `1080×1920@60` 在驱动 State、真实桌面、CCD source 尺寸和 target active/刷新率连续两次同时匹配。
+4. 读取测试屏当前 DPI，用错误 owner 请求与当前值不同的缩放比例。驱动必须明确返回 `NotFound`。随后两次采样均须确认原 owner 有效，所有屏幕的 DPI、模式和路径与请求前一致。
+5. 用正确 owner 将测试屏改为 200%。如果初始已是 200%，先调至 100% 再调回 200%。每次都要在独占同一 CCD source 的测试屏上连续两次读回目标值，且竖屏模式不变。读取失败时不会用默认的 100% 代替实测值。
+6. 在仅有本轮测试屏的条件下，依次发送旧 Notify（替换、遗漏、相同配置）、Remove、RemoveAll 及无 owner 的 SnugUpdate。每次通过同一连接上的 State 回复确认请求已处理，检查原模式、凭据与所有原屏不变。SnugUpdate 还必须明确返回 NotFound。原 State 非空时提前拒绝，不发送 Reserve。
+7. 错误 owner 的 Check、Replace、Release 必须被明确拒绝，原 owner 和竖屏 `1080×1920` 模式必须保持。超时、结果未知或其他错误均不能证明驱动拒绝了请求。
+8. 正确 owner Replace 只发布横屏 `1920×1080@60`，等待驱动、真实桌面与 CCD source/target 连续两次收敛。
+9. 始终按同一 owner Release，确认归属已失效、测试屏在 State、桌面和 CCD 路径中均消失。CCD 不可用不能判清理成功。每次观测都核对原有显示器、模式、刷新率、DPI、位置、主屏、工作区，以及其他 CCD 路径、模式、旋转和缩放不变，也拒绝额外的无 ID CCD 残影。
 
-不会用 GDI、SetDisplayConfig、DPI 写入或按键推动收敛。发现无关屏变化后停止后续测试，只尝试 owner 范围内清理，不按可能过期的快照强制恢复其他屏。未知的 Create/Replace 结果不会自动重放；Release 是单 owner 的幂等恢复操作。
+验收程序通过 `SnugBeginDpiScale` 让驱动锁定归属和目标，在交互桌面进程中核对独立 source，写入并读回 DPI，最后用 `SnugEndDpiScale` 解除锁定。不会用 GDI、SetDisplayConfig 或按键推动模式收敛。发现其他屏变化后停止后续测试，只尝试按 owner 清理测试屏。未知的 Create/Replace/DPI 结果不会自动重放。Release 是单 owner 的幂等恢复操作。
 
 每次模式等待最多 15 秒；整个 smoke 子进程最多 180 秒。正常失败会清理，wrapper 还会在非零退出或超时且 journal 存在时运行一次独立 Cleanup。cleanup 子进程最多 60 秒。系统卡死、断电、整个终端被杀或进程创建失败时仍可能需要人工按 journal 恢复。
 
@@ -72,7 +74,7 @@ wrapper 回归默认包含真实但无害的子进程检查。受命名管道沙
 ```powershell
 ./scripts/tests/run-driver-hardware-acceptance.ps1 `
   -Mode Smoke -Execute -PortraitLandscape `
-  -ExpectedDriverVersion '0.4.0.13' `
+  -ExpectedDriverVersion '0.4.0.15' `
   -ExpectedDriverSha256 '<独立核验的签名后候选 DLL SHA256>'
 ```
 
@@ -113,6 +115,7 @@ Cleanup 只读取原 journal 的 owner/ID，不会 RemoveAll，也不会清理�
 - Prepare 的构建/单测记录和 `prepared.json`；
 - `inventory-before.json` / `inventory-after.json`，包含实际 PnP 版本、OEM INF、加载模块文件路径/哈希及签名状态；
 - 原始 `owner-journal.json`、逐阶段 `events.jsonl`、stdout/stderr，以及同时间窗的候选驱动日志；
+- `events.jsonl` 中的 `wrong-owner-dpi-rejected`、两次 `wrong-owner-dpi-no-effect`、每一档的 `owned-dpi-sample` 及 `owned-dpi-converged`。最后一次读回必须为 200%。Smoke 允许对测试屏执行 Windows DPI 写入，结果中记录 `noNativeDisplayWrites: false` 和 `ownerScopedDpiTargetPercent: 200`。
 - `result.json` 中 `passed: true` 且 `cleanupPassed: true`，包括成功的新建、两种模式 desktop/CCD source/target 实际收敛、错误 owner 拒绝及最终释放；journal/result 的 `modeSequence` 为 `portrait-to-landscape`；`portraitLandscape` 表示是否选择专项 flag（默认 false 并不表示默认几何未转换），result 的 `sampledHoldRequired` 同步表示是否要求保持。专项还要求 `portraitLandscape: true`、`sampledHoldRequired: true`、`ccdSourceAndTargetRequired: true`、`modeHoldSeconds: 5` 与实测 hold 事件；
 - 原有屏幕在所有观察点均未改变，并且操作后实际远控链路仍可用的独立观察。
 

@@ -11,6 +11,7 @@
 //! 与 C# 的差别只在"异步"的表达：C# 的 `async/await` 在这里是阻塞调用 + 固定等待，
 //! 由 `snug-core` 的串行队列（`SerialLane`）负责不卡界面线程，语义与 C# 一致。
 
+pub(crate) mod owned_dpi;
 pub mod primary;
 mod recovery;
 mod uu_super;
@@ -439,6 +440,7 @@ pub enum NotifyDisposition {
 /// 虚拟屏驱动管道。真机实现是 [`VddClient`]。
 pub trait VirtualDisplays: Send {
     fn verify_owner(&mut self, id: u32, owner: Option<&str>) -> Result<(), VddError>;
+    fn set_dpi_scale_owned(&mut self, id: u32, owner: &str, percent: i32) -> Result<(), VddError>;
     fn reserve_owned(&mut self, id: u32, owner: &str) -> Result<bool, VddError>;
     fn create_owned(&mut self, monitors: &[VddMonitor], owner: &str) -> Result<NotifyDisposition, VddError>;
     fn replace_owned(&mut self, monitors: &[VddMonitor], owner: &str) -> Result<(), VddError>;
@@ -452,6 +454,10 @@ pub trait VirtualDisplays: Send {
 impl VirtualDisplays for VddClient {
     fn verify_owner(&mut self, id: u32, owner: Option<&str>) -> Result<(), VddError> {
         VddClient::verify_owner(self, id, owner)
+    }
+
+    fn set_dpi_scale_owned(&mut self, id: u32, owner: &str, percent: i32) -> Result<(), VddError> {
+        VddClient::set_dpi_scale_owned(self, id, owner, percent)
     }
 
     fn reserve_owned(&mut self, id: u32, owner: &str) -> Result<bool, VddError> {
@@ -1430,7 +1436,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         true
     }
 
-    /// 确认目标分辨率和刷新率；V2 保留 Windows 实测 DPI。
+    /// 确认目标分辨率和刷新率，支持归属保护缩放时再应用目标 DPI。
     fn set_width(&mut self, display_id: u32, width: i32) -> bool {
         if display_id == uu_super::DESK_ID { return false; }
         let fit = {
@@ -1499,9 +1505,10 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 return false;
             }
         }
-        let start = Instant::now();
+        let mut start = Instant::now();
+        let mut scale_requested = false;
         loop {
-            // This is read-back confirmation only; no native write follows it.
+            // SnugCheck is read-back only. DPI changes require a separate, live driver pin.
             if let Err(error) = self.ipc.verify_owner(display_id, Some(owner)) {
                 crate::warn(&format!("手机屏 #{display_id} 的模式更新归属未获确认，保留归属以便重试：{error}"));
                 return false;
@@ -1509,19 +1516,29 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             if let Some(observed) = self.refresh_binding(display_id)
                 && resolution_matches(observed.mode, mode)
             {
-                self.remember_ready_mode(display_id, observed.mode);
+                if !scale_requested && observed.mode.dpi_scale_percent != mode.dpi_scale_percent {
+                    scale_requested = true;
+                    self.last_modeset = Some(Instant::now());
+                    if let Err(error) = self.ipc.set_dpi_scale_owned(display_id, owner, mode.dpi_scale_percent) {
+                        crate::warn(&format!("手机屏 #{display_id} 未确认缩放至 {}%：{error}", mode.dpi_scale_percent));
+                    }
+                    // Windows may have changed DPI even if the acknowledgement was lost.
+                    // Recheck the owner and actual desktop without replaying the request.
+                    start = Instant::now();
+                    continue;
+                }
                 if observed.mode.dpi_scale_percent != mode.dpi_scale_percent {
-                    crate::info(&format!(
-                        "手机屏 #{display_id} 已确认 {}×{} @ {} Hz；为避免可复用路径写错屏幕，保留 Windows 当前 DPI {}%（建议值 {}%，可在 Windows 显示设置中调整）",
-                        observed.mode.width, observed.mode.height, observed.mode.refresh_rate,
+                    crate::warn(&format!(
+                        "手机屏 #{display_id} 分辨率已就绪，按当前缩放 {}% 继续使用（目标 {}%）",
                         observed.mode.dpi_scale_percent, mode.dpi_scale_percent,
                     ));
                 }
+                self.remember_ready_mode(display_id, observed.mode);
                 return true;
             }
             if start.elapsed() >= self.timings.reshape {
                 crate::warn(&format!(
-                    "手机屏 #{display_id} 未实际采用归属保护目标模式 {}×{} @ {} Hz，未执行原生分辨率/DPI/附加写入，保留归属以便重试",
+                    "手机屏 #{display_id} 未实际采用归属保护目标模式 {}×{} @ {} Hz，保留归属以便重试",
                     mode.width, mode.height, mode.refresh_rate,
                 ));
                 return false;
@@ -1721,6 +1738,50 @@ struct DpiScaleSet {
 
 const DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
 const DEVICE_INFO_SET_DPI_SCALE: i32 = -4;
+
+impl DpiScaleGet {
+    fn percent(&self) -> Option<i32> {
+        let recommended = self.min_scale_rel.checked_neg()?;
+        if !(0..DPI_SCALE_TABLE.len() as i32).contains(&recommended)
+            || self.max_scale_rel < 0
+            || !(self.min_scale_rel..=self.max_scale_rel).contains(&self.cur_scale_rel)
+        {
+            return None;
+        }
+        DPI_SCALE_TABLE.get(recommended.checked_add(self.cur_scale_rel)? as usize).copied()
+    }
+}
+
+fn dpi_header(source: CcdSourceIdentity, kind: i32, size: usize) -> DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(kind),
+        size: size as u32,
+        adapterId: LUID { LowPart: source.adapter.low_part, HighPart: source.adapter.high_part },
+        id: source.source_id,
+    }
+}
+
+fn read_dpi_scale(source: CcdSourceIdentity) -> std::io::Result<DpiScaleGet> {
+    let mut get = DpiScaleGet {
+        header: dpi_header(source, DEVICE_INFO_GET_DPI_SCALE, size_of::<DpiScaleGet>()),
+        min_scale_rel: 0,
+        cur_scale_rel: 0,
+        max_scale_rel: 0,
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut get.header) };
+    if status != 0 { return Err(std::io::Error::from_raw_os_error(status)); }
+    Ok(get)
+}
+
+fn write_dpi_scale(source: CcdSourceIdentity, scale_rel: i32) -> std::io::Result<()> {
+    let set = DpiScaleSet {
+        header: dpi_header(source, DEVICE_INFO_SET_DPI_SCALE, size_of::<DpiScaleSet>()),
+        scale_rel,
+    };
+    let status = unsafe { DisplayConfigSetDeviceInfo(&set.header) };
+    if status != 0 { return Err(std::io::Error::from_raw_os_error(status)); }
+    Ok(())
+}
 
 fn ccd_mode_descriptor(mode: &DISPLAYCONFIG_MODE_INFO) -> CcdModeDescriptor {
     if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
@@ -2305,22 +2366,10 @@ impl WinDisplay {
         map
     }
 
-    fn dpi_scale_percent(&self, adapter_id: LUID, source_id: u32) -> i32 {
-        let mut packet = DpiScaleGet {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DEVICE_INFO_GET_DPI_SCALE),
-                size: std::mem::size_of::<DpiScaleGet>() as u32,
-                adapterId: adapter_id,
-                id: source_id,
-            },
-            min_scale_rel: 0,
-            cur_scale_rel: 0,
-            max_scale_rel: 0,
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut packet.header) } != 0 {
-            return 100;
-        }
-        dpi_percent_from_rel(packet.min_scale_rel, packet.cur_scale_rel)
+    /// Read the actual preset without substituting the layout fallback on failure.
+    pub fn try_dpi_scale_percent(&self, adapter: AdapterLuid, source_id: u32) -> Option<i32> {
+        let get = read_dpi_scale(CcdSourceIdentity { adapter, source_id }).ok()?;
+        get.percent()
     }
 }
 
@@ -2427,13 +2476,9 @@ impl WinDisplay {
                 }),
                 None => (AdapterLuid::default(), 0, device_name.clone()),
             };
-            let dpi_scale_percent = match source {
-                Some(source) => self.dpi_scale_percent(
-                    LUID { LowPart: source.adapter_id.low_part, HighPart: source.adapter_id.high_part },
-                    source.source_id,
-                ),
-                None => 100,
-            };
+            let dpi_scale_percent = source
+                .and_then(|source| self.try_dpi_scale_percent(source.adapter_id, source.source_id))
+                .unwrap_or(100);
             let device_string = device_strings
                 .get(&normalized(&device_name))
                 .cloned()
@@ -2539,21 +2584,8 @@ impl DisplayApi for WinDisplay {
     }
 
     fn set_dpi_scale(&self, adapter_id: AdapterLuid, source_id: u32, percent: i32) -> bool {
-        let luid = LUID { LowPart: adapter_id.low_part, HighPart: adapter_id.high_part };
-        let mut get = DpiScaleGet {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DEVICE_INFO_GET_DPI_SCALE),
-                size: std::mem::size_of::<DpiScaleGet>() as u32,
-                adapterId: luid,
-                id: source_id,
-            },
-            min_scale_rel: 0,
-            cur_scale_rel: 0,
-            max_scale_rel: 0,
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut get.header) } != 0 {
-            return false;
-        }
+        let source = CcdSourceIdentity { adapter: adapter_id, source_id };
+        let Ok(get) = read_dpi_scale(source) else { return false };
         let Some(scale_rel) = dpi_rel_for_percent(percent, get.min_scale_rel, get.max_scale_rel)
         else {
             return false;
@@ -2561,20 +2593,8 @@ impl DisplayApi for WinDisplay {
         if scale_rel == get.cur_scale_rel {
             return true;
         }
-
-        let set = DpiScaleSet {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(DEVICE_INFO_SET_DPI_SCALE),
-                size: std::mem::size_of::<DpiScaleSet>() as u32,
-                adapterId: luid,
-                id: source_id,
-            },
-            scale_rel,
-        };
-        let status = unsafe { DisplayConfigSetDeviceInfo(&set.header) };
-        if status != 0 {
-            // C# `Log.Warn($"设置 DPI 缩放 {targetPercent}% 失败（status={status}）")`
-            crate::warn(&format!("设置 DPI 缩放 {percent}% 失败（status={status}）"));
+        if let Err(error) = write_dpi_scale(source, scale_rel) {
+            crate::warn(&format!("设置 DPI 缩放 {percent}% 失败（{error}）"));
             return false;
         }
         true
@@ -3012,6 +3032,13 @@ impl WinPhoneDisplays {
     /// Pin this setting the next time a virtual display is created.
     pub fn set_phone_safe_area(&self, enabled: bool) {
         lock_maps(&self.maps).phone_safe_area = enabled;
+    }
+
+    /// Use the active fit, not an unapplied resolution draft from Settings.
+    pub fn target_scale_of(&self, display_id: u32) -> Option<i32> {
+        let maps = lock_maps(&self.maps);
+        let fit = maps.fits.get(&display_id)?;
+        Some(fit.target_dpi_percent(fit.base_width()))
     }
 
     /// Read the scale used by Windows apps from the same verified display snapshot.
@@ -3933,6 +3960,9 @@ mod tests {
         dpi_error: bool,
         ignore_dpi_changes: bool,
         invalidate_identity_on_dpi: bool,
+        owned_dpi_calls: Vec<(u32, String, i32)>,
+        owned_dpi_error: bool,
+        ignore_owned_dpi_changes: bool,
         attaches: Vec<(i32, i32, i32, i32)>,
         pending_attach: Option<String>,
         modes: HashSet<(String, i32, i32)>,
@@ -4204,6 +4234,24 @@ mod tests {
             } else {
                 Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "display owner not confirmed").into())
             }
+        }
+
+        fn set_dpi_scale_owned(&mut self, id: u32, owner: &str, percent: i32) -> Result<(), VddError> {
+            let mut world = self.0.lock().unwrap();
+            world.owned_dpi_calls.push((id, owner.to_owned(), percent));
+            if world.legacy || world.driver_owners.get(&id).map(String::as_str) != Some(owner) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "display owner not confirmed").into());
+            }
+            if world.owned_dpi_error {
+                return Err(std::io::Error::from(std::io::ErrorKind::Other).into());
+            }
+            if world.ignore_owned_dpi_changes {
+                return Ok(());
+            }
+            for monitor in world.monitors.iter_mut().filter(|monitor| monitor.virtual_display_id == Some(id)) {
+                monitor.mode.dpi_scale_percent = percent;
+            }
+            Ok(())
         }
 
         fn reserve_owned(&mut self, id: u32, owner: &str) -> Result<bool, VddError> {
@@ -4702,7 +4750,16 @@ mod tests {
             // 驱动上线时系统已经给了 1080×1900，不用再改分辨率。
             assert!(world.resolutions.is_empty(), "分辨率已经对了就别再下发");
             assert!(world.dpi_calls.is_empty());
-            assert_eq!(world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(id)).unwrap().mode.dpi_scale_percent, 100);
+            assert_eq!(world.owned_dpi_calls, vec![(id, screen.owners[&id].clone(), 200)]);
+            assert_eq!(
+                world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(id)).unwrap().mode.dpi_scale_percent,
+                200,
+            );
+            assert_eq!(
+                world.monitors.iter().find(|monitor| monitor.friendly_name == "DELL U2720Q").unwrap().mode.dpi_scale_percent,
+                100,
+                "owner-protected scaling must leave the physical display unchanged",
+            );
         }
         assert!(is_online_of(&screen.api, &screen.maps, id));
         assert_eq!(width_of_display(&screen.api, &screen.maps, id), Some(540));
@@ -4825,7 +4882,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_big_computer_screen_keeps_windows_dpi_with_its_exact_mode() {
+    fn owned_big_computer_screen_uses_its_100_percent_target() {
         // 4K 电脑屏（横握 2160×3840 的竖写规格 → 3840×2160 横向）：
         // v1.3 起 2× 会超过 3840×2400 阈值，改用 1 倍像素 + 100% DPI。
         let fit = ScreenFit::from_device(
@@ -4849,7 +4906,8 @@ mod tests {
             assert!(world.dpi_calls.is_empty(), "已经是 100% 就不用再设");
         }
 
-        // Preserve a user-selected Windows DPI instead of writing through a recyclable source id.
+        // Reapply only this owned screen's target DPI, never a source selected by
+        // its recyclable GDI name. The physical display remains independently scaled.
         {
             let mut world = shared.lock().unwrap();
             for monitor in world.monitors.iter_mut() {
@@ -4859,7 +4917,9 @@ mod tests {
         screen.set_width(0, base_width);
         let world = shared.lock().unwrap();
         assert!(world.dpi_calls.is_empty());
-        assert_eq!(world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(0)).unwrap().mode.dpi_scale_percent, 200);
+        assert_eq!(world.owned_dpi_calls.last().unwrap().2, 100);
+        assert_eq!(world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(0)).unwrap().mode.dpi_scale_percent, 100);
+        assert_eq!(world.monitors.iter().find(|monitor| monitor.friendly_name == "DELL U2720Q").unwrap().mode.dpi_scale_percent, 200);
     }
 
     #[test]
@@ -4957,8 +5017,8 @@ mod tests {
             assert_eq!(world.timeout_candidates.contains(&0), matches!(expected,
                 PhoneScreenErrorKind::NeverOnline | PhoneScreenErrorKind::SharedSource));
         }
-        // CCD withholds the virtual ID once the target shares the physical desktop source.
-        check(|world| world.monitors.retain(|m| m.virtual_display_id.is_none()), PhoneScreenErrorKind::NeverOnline);
+        // Losing the target during owner-bound DPI readback aborts creation.
+        check(|world| world.monitors.retain(|m| m.virtual_display_id.is_none()), PhoneScreenErrorKind::CreateFailed);
         check(|world| {
             world.monitors.retain(|m| m.virtual_display_id.is_none());
             world.shared_source_ids.insert(0);
@@ -6148,16 +6208,18 @@ mod tests {
                 .mode.dpi_scale_percent = 100;
             world.owner_checks = 0;
             world.dpi_error = true;
+            world.owned_dpi_calls.clear();
             world.resolutions.clear();
             world.temporary_attempts = 0;
             world.dpi_calls.clear();
         }
         assert!(screen.set_width(id, 600));
         let world = shared.lock().unwrap();
-        assert_eq!(world.owner_checks, 1);
+        assert_eq!(world.owner_checks, 2);
         assert_eq!(world.temporary_attempts, 0);
         assert!(world.resolutions.is_empty());
         assert!(world.dpi_calls.is_empty());
+        assert_eq!(world.owned_dpi_calls, vec![(id, screen.owners[&id].clone(), 200)]);
     }
 
     #[test]
@@ -6232,6 +6294,7 @@ mod tests {
             world.resolutions.clear();
             world.temporary_attempts = 0;
             world.dpi_calls.clear();
+            world.owned_dpi_calls.clear();
             world.guarded_replacements.clear();
             world.guarded_mode_requests.clear();
         }
@@ -6239,7 +6302,8 @@ mod tests {
         let world = shared.lock().unwrap();
         let actual = world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(id)).unwrap();
         assert_eq!((actual.mode.width, actual.mode.height), ScreenFit::standard().pixel_size(600));
-        assert_eq!(actual.mode.dpi_scale_percent, 175);
+        assert_eq!(actual.mode.dpi_scale_percent, 200);
+        assert_eq!(world.owned_dpi_calls, vec![(id, screen.owners[&id].clone(), 200)]);
         assert_eq!(world.guarded_replacements.len(), 1);
         let requested = &world.guarded_mode_requests[0][0];
         assert_eq!(requested.id, id);
@@ -6250,6 +6314,56 @@ mod tests {
         let expected = (actual.bounds, home_bar_area(actual, window_area(actual, 600)));
         drop(world);
         assert_eq!(phone_layout_of_display(&screen.api, &screen.maps, id), Some(expected));
+    }
+
+    #[test]
+    fn unconfirmed_scale_preserves_the_observed_mode_without_replaying_the_write() {
+        let (mut screen, shared) = screen(world_with_phone(&[0]));
+        let id = screen.create(ScreenFit::standard()).unwrap();
+        let current = bound_monitor_of(&screen.api, &screen.maps, id).unwrap().mode;
+        {
+            let mut world = shared.lock().unwrap();
+            world.monitors.iter_mut().find(|monitor| monitor.virtual_display_id == Some(id)).unwrap()
+                .mode.dpi_scale_percent = 100;
+            world.ignore_owned_dpi_changes = true;
+            world.owned_dpi_calls.clear();
+            world.resolutions.clear();
+            world.dpi_calls.clear();
+        }
+        screen.timings.reshape = Duration::ZERO;
+
+        assert!(screen.apply_mode(id, current));
+
+        let world = shared.lock().unwrap();
+        assert_eq!(world.owned_dpi_calls.len(), 1);
+        assert!(world.resolutions.is_empty());
+        assert!(world.dpi_calls.is_empty());
+        assert_eq!(
+            world.monitors.iter().find(|monitor| monitor.friendly_name == "DELL U2720Q").unwrap().mode.dpi_scale_percent,
+            100,
+        );
+    }
+
+    #[test]
+    fn unsupported_scale_keeps_the_ready_display_and_checks_ownership_again() {
+        let mut world = world_with_phone(&[0]);
+        world.owned_dpi_error = true;
+        let (mut screen, shared) = screen(world);
+        let id = screen.create(ScreenFit::standard()).unwrap();
+        {
+            let mut world = shared.lock().unwrap();
+            assert_eq!(world.owned_dpi_calls.len(), 1);
+            assert_eq!(world.monitors.last().unwrap().mode.dpi_scale_percent, 100);
+            assert!(world.removed.is_empty());
+            assert!(world.dpi_calls.is_empty());
+            world.owner_checks = 0;
+            world.foreign_owner_on_check = Some(2);
+        }
+        assert!(!screen.set_width(id, ScreenFit::standard().base_width()));
+        let world = shared.lock().unwrap();
+        assert_eq!(world.owner_checks, 2);
+        assert!(world.dpi_calls.is_empty());
+        assert_eq!(world.owned_dpi_calls.len(), 2);
     }
 
     #[test]
@@ -6338,7 +6452,7 @@ mod tests {
         let world = shared.lock().unwrap();
         let active = world.monitors.iter().find(|monitor| monitor.virtual_display_id == Some(id)).unwrap();
         assert_eq!((active.mode.width, active.mode.height), target);
-        assert_eq!(active.mode.dpi_scale_percent, 175);
+        assert_eq!(active.mode.dpi_scale_percent, fit.target_dpi_percent(width));
         assert_eq!(world.guarded_replacements.len(), 1);
         assert_eq!(world.guarded_mode_requests[0][0].modes[0].width, target.0 as u32);
         assert_eq!(world.guarded_mode_requests[0][0].modes[0].height, target.1 as u32);
@@ -6574,7 +6688,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_mode_keeps_the_windows_dpi_even_when_native_dpi_would_fail() {
+    fn owned_mode_sets_its_target_dpi_even_when_native_dpi_would_fail() {
         let (mut screen, shared) = screen(world_with_phone(&[0]));
         let id = screen.create(ScreenFit::standard()).unwrap();
         let previous = bound_monitor_of(&screen.api, &screen.maps, id).unwrap().mode;
@@ -6583,11 +6697,13 @@ mod tests {
             world.monitors.iter_mut().find(|m| m.virtual_display_id == Some(id)).unwrap()
                 .mode.dpi_scale_percent = 100;
             world.dpi_error = true;
+            world.owned_dpi_calls.clear();
         }
         assert!(screen.apply_mode(id, previous));
         let world = shared.lock().unwrap();
         assert!(world.dpi_calls.is_empty());
-        assert_eq!(world.monitors.iter().find(|m| m.virtual_display_id == Some(id)).unwrap().mode.dpi_scale_percent, 100);
+        assert_eq!(world.owned_dpi_calls, vec![(id, screen.owners[&id].clone(), 200)]);
+        assert_eq!(world.monitors.iter().find(|m| m.virtual_display_id == Some(id)).unwrap().mode.dpi_scale_percent, 200);
     }
 
     #[test]

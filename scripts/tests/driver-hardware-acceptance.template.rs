@@ -130,6 +130,8 @@ fn observed_event(client: &mut VddClient, dir: &Path, phase: &str) -> TestResult
 }
 
 fn monitor_value(m: &MonitorSnapshot) -> Value {
+    // A failed CCD read must never count as evidence for the UI's 100% fallback.
+    let dpi = WinDisplay::new().try_dpi_scale_percent(m.adapter_id, m.source_id);
     json!({
         "stableId": m.stable_id, "deviceName": m.device_name,
         "friendlyName": m.friendly_name, "deviceString": m.device_string,
@@ -138,7 +140,7 @@ fn monitor_value(m: &MonitorSnapshot) -> Value {
         "sourceId": m.source_id, "bounds": format!("{:?}", m.bounds),
         "workArea": format!("{:?}", m.work_area), "primary": m.is_primary,
         "width": m.mode.width, "height": m.mode.height,
-        "refreshHz": m.mode.refresh_rate, "dpiPercent": m.mode.dpi_scale_percent,
+        "refreshHz": m.mode.refresh_rate, "dpiPercent": dpi,
     })
 }
 
@@ -201,7 +203,6 @@ fn snapshot(client: &mut VddClient) -> TestResult<Observation> {
     }
     let (ccd, ccd_evidence) = capture_ccd();
     let desktop = WinDisplay::new().active_monitors();
-    let desktop_captured_at_ms = now_ms();
     if desktop.is_empty() || desktop.iter().filter(|m| m.is_primary).count() != 1 {
         return Err(
             "desktop enumeration is empty or has no unique primary; refusing writes".into(),
@@ -219,9 +220,11 @@ fn snapshot(client: &mut VddClient) -> TestResult<Observation> {
     {
         return Err("duplicate virtual IDs in desktop enumeration".into());
     }
+    let desktop = normalized(desktop.iter().map(monitor_value).collect());
+    let desktop_captured_at_ms = now_ms();
     Ok(Observation {
         topology: json!({"driver": normalized(state.iter().map(|m| json!(m)).collect()),
-            "desktop": normalized(desktop.iter().map(monitor_value).collect()), "ccd": normalized_ccd(&ccd)}),
+            "desktop": desktop, "ccd": normalized_ccd(&ccd)}),
         ccd,
         ccd_evidence,
         driver_state_read_at_ms,
@@ -818,7 +821,7 @@ fn wait_for(
     id: u32,
     expected: Option<&VddMonitor>,
     phase: &str,
-) -> TestResult<()> {
+) -> TestResult<Observation> {
     let deadline = Instant::now() + SETTLE;
     let mut consecutive = 0;
     loop {
@@ -844,7 +847,7 @@ fn wait_for(
         };
         // Two separated snapshots avoid accepting a one-frame transition.
         if consecutive >= 2 {
-            return Ok(());
+            return Ok(current);
         }
         if Instant::now() >= deadline {
             return Err(format!(
@@ -853,6 +856,120 @@ fn wait_for(
         }
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+fn owned_scale(current: &Observation, expected: &VddMonitor) -> TestResult<i32> {
+    let id = expected.id;
+    let ccd = current
+        .ccd
+        .as_ref()
+        .map_err(|code| format!("CCD read failed: {code}"))?;
+    if !settled(&current.topology, id, Some(expected))?
+        || !ccd_settled(Some(ccd), id, Some(expected))
+    {
+        return Err(
+            "test screen changed mode or lost its unique CCD target during DPI verification".into(),
+        );
+    }
+    let monitor = items(&current.topology, "desktop")?
+        .iter()
+        .find(|m| m["virtualId"].as_u64() == Some(u64::from(id)))
+        .ok_or("missing test desktop")?;
+    let path = ccd
+        .paths
+        .iter()
+        .find(|p| p.target.virtual_display_id == Some(id))
+        .ok_or("missing test CCD path")?;
+    let source = path.source;
+    if ccd.paths.iter().filter(|p| p.source == source).count() != 1
+        || monitor["adapterLow"] != source.adapter.low_part
+        || monitor["adapterHigh"] != source.adapter.high_part
+        || monitor["sourceId"] != source.source_id
+    {
+        return Err("test desktop has a shared or mismatched CCD source".into());
+    }
+    monitor["dpiPercent"]
+        .as_i64()
+        .and_then(|dpi| i32::try_from(dpi).ok())
+        .ok_or_else(|| "test screen DPI could not be measured".into())
+}
+
+fn scale_steps(initial: i32) -> &'static [i32] {
+    // If Windows remembered 200%, first prove that this owner can change it.
+    if initial == 200 { &[100, 200] } else { &[200] }
+}
+
+fn exercise_scale(
+    client: &mut VddClient,
+    dir: &Path,
+    baseline: &Value,
+    expected: &VddMonitor,
+    owner: &str,
+    wrong: &str,
+    before: &Observation,
+) -> TestResult<()> {
+    let id = expected.id;
+    let initial = owned_scale(before, expected)?;
+    let steps = scale_steps(initial);
+    event(
+        dir,
+        "wrong-owner-dpi-planned",
+        json!({"id": id, "initial": initial, "percent": steps[0]}),
+    )?;
+    is_not_found(client.set_dpi_scale_owned(id, wrong, steps[0]))?;
+    event(dir, "wrong-owner-dpi-rejected", json!({"id": id}))?;
+    for sample in 0..2 {
+        if sample > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        client
+            .verify_owner(id, Some(owner))
+            .map_err(|e| e.to_string())?;
+        let current = observed_event(client, dir, "wrong-owner-dpi-no-effect")?;
+        if !same_topology(&before.topology, &current.topology) {
+            return Err("the wrong-owner DPI request changed a screen or its DPI".into());
+        }
+    }
+    for &percent in steps {
+        event(
+            dir,
+            "dpi-scale-planned",
+            json!({"id": id, "percent": percent}),
+        )?;
+        client
+            .set_dpi_scale_owned(id, owner, percent)
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + SETTLE;
+        let mut consecutive = 0;
+        loop {
+            client
+                .verify_owner(id, Some(owner))
+                .map_err(|e| e.to_string())?;
+            let current = observed_event(client, dir, "owned-dpi-sample")?;
+            untouched(baseline, &current.topology, id)?;
+            if ccd_paths(&current.topology)? != ccd_paths(&before.topology)? {
+                return Err("the test screen changed its CCD path or mode during scaling".into());
+            }
+            consecutive = if owned_scale(&current, expected)? == percent {
+                consecutive + 1
+            } else {
+                0
+            };
+            if consecutive >= 2 {
+                event(
+                    dir,
+                    "owned-dpi-converged",
+                    json!({"id": id, "percent": percent}),
+                )?;
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!("owned display DPI did not reach {percent}% in 15s"));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    Ok(())
 }
 
 fn exercise(
@@ -896,7 +1013,7 @@ fn exercise(
     client
         .verify_owner(id, Some(owner))
         .map_err(|e| e.to_string())?;
-    wait_for(
+    let portrait = wait_for(
         client,
         dir,
         baseline,
@@ -904,6 +1021,7 @@ fn exercise(
         Some(&first),
         "created-mode-converged",
     )?;
+    exercise_scale(client, dir, baseline, &first, owner, wrong, &portrait)?;
 
     let second = spec(id, 1920, 1080);
     exercise_legacy_bypasses(client, dir, baseline, id, owner, &first, &second)?;
@@ -1095,7 +1213,7 @@ fn run() -> TestResult<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() == 2 && matches!(args[1].as_str(), "--help" | "-h") {
         println!(
-            "preflight RUN_DIR OWNER | smoke RUN_DIR OWNER WRONG_OWNER [--portrait-landscape] | cleanup RUN_DIR\nUse run-driver-hardware-acceptance.ps1. Smoke changes one vacant owner-scoped screen from 1080x1920 to 1920x1080. --portrait-landscape additionally requires a sampled five-second landscape hold."
+            "preflight RUN_DIR OWNER | smoke RUN_DIR OWNER WRONG_OWNER [--portrait-landscape] | cleanup RUN_DIR\nUse run-driver-hardware-acceptance.ps1. Smoke changes DPI on one owner-scoped screen and changes it from 1080x1920 to 1920x1080. --portrait-landscape additionally requires a sampled five-second landscape hold."
         );
         return Ok(());
     }
@@ -1141,6 +1259,12 @@ fn run() -> TestResult<()> {
         .ok_or("OWNER must be 32 hex characters")?;
     event(&dir, "read-only-preflight-begin", json!({"mode": mode}))?;
     let baseline = observed_event(&mut client, &dir, "read-only-preflight-baseline")?.topology;
+    if items(&baseline, "desktop")?
+        .iter()
+        .any(|m| m["dpiPercent"].is_null())
+    {
+        return Err("cannot verify the original DPI of every active desktop".into());
+    }
     let id = vacant_id(&baseline)?;
     is_not_found(client.verify_owner(id, Some(owner)))?;
     let after = observed_event(&mut client, &dir, "read-only-preflight-observed")?;
@@ -1187,7 +1311,7 @@ fn run() -> TestResult<()> {
         &json!({"schema": SCHEMA, "mode": mode,
         "passed": passed, "id": id, "exerciseError": tested.as_ref().err(),
         "cleanupError": cleaned.as_ref().err(), "cleanupPassed": cleaned.is_ok(),
-        "noNativeDisplayWrites": true, "applicationStarted": false,
+        "noNativeDisplayWrites": false, "ownerScopedDpiTargetPercent": 200, "applicationStarted": false,
         "portraitLandscape": portrait_landscape, "modeSequence": "portrait-to-landscape",
         "ccdSourceAndTargetRequired": true, "sampledHoldRequired": portrait_landscape,
         "modeHoldSeconds": if portrait_landscape { MODE_HOLD.as_secs() } else { 0 }}),
@@ -1548,12 +1672,68 @@ mod tests {
     fn wrong_owner_must_be_an_explicit_trusted_rejection() {
         assert!(is_not_found(Err(VddError::Io(io::Error::from(io::ErrorKind::NotFound)))).is_ok());
         assert!(is_not_found(Ok(())).is_err());
+        assert!(is_not_found(Err(VddError::Io(io::Error::from(io::ErrorKind::TimedOut)))).is_err());
         assert!(
             is_not_found(Err(VddError::OutcomeUnknown {
                 source: io::Error::from(io::ErrorKind::NotFound)
             }))
             .is_err()
         );
+    }
+    #[test]
+    fn dpi_sequence_must_prove_a_change_even_when_windows_remembers_200_percent() {
+        assert_eq!(scale_steps(100), &[200]);
+        assert_eq!(scale_steps(175), &[200]);
+        assert_eq!(scale_steps(200), &[100, 200]);
+    }
+    #[test]
+    fn dpi_readback_requires_a_measured_value_on_the_same_exclusive_source() {
+        let expected = spec(15, 1920, 1080);
+        let mut current = Observation {
+            topology: json!({"driver": [expected], "desktop": [{
+                "virtualId": 15, "adapterLow": 20, "adapterHigh": 2, "sourceId": 3,
+                "width": 1920, "height": 1080, "refreshHz": 60, "dpiPercent": 200
+            }]}),
+            ccd: Ok(converged_ccd()),
+            ccd_evidence: Value::Null,
+            driver_state_read_at_ms: 0,
+            desktop_captured_at_ms: 0,
+        };
+        assert_eq!(owned_scale(&current, &expected).unwrap(), 200);
+        current.topology["desktop"][0]["dpiPercent"] = Value::Null;
+        assert!(owned_scale(&current, &expected).is_err());
+        current.topology["desktop"][0]["dpiPercent"] = json!(100);
+        current.topology["desktop"][0]["sourceId"] = json!(4);
+        assert!(owned_scale(&current, &expected).is_err());
+        current.topology["desktop"][0]["sourceId"] = json!(3);
+        let ccd = current.ccd.as_mut().unwrap();
+        let mut clone = ccd.paths[0].clone();
+        clone.target.virtual_display_id = None;
+        clone.target.kind = CcdTargetKind::Physical;
+        clone.target.target_id += 1;
+        ccd.paths.push(clone);
+        assert!(owned_scale(&current, &expected).is_err());
+    }
+    #[test]
+    fn only_an_accepted_dpi_request_may_change_the_target_and_never_other_desktops() {
+        let mut original = release_originals();
+        original["desktop"].as_array_mut().unwrap().push(json!({
+            "virtualId": 2, "deviceName": "another virtual display", "dpiPercent": 150
+        }));
+        let mut before = original.clone();
+        before["desktop"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"virtualId": 15, "dpiPercent": 100}));
+        let mut after = before.clone();
+        after["desktop"][2]["dpiPercent"] = json!(200);
+        assert!(!same_topology(&before, &after));
+        assert!(untouched(&original, &after, 15).is_ok());
+        for index in 0..2 {
+            let mut changed = after.clone();
+            changed["desktop"][index]["dpiPercent"] = json!(200);
+            assert!(untouched(&original, &changed, 15).is_err());
+        }
     }
     #[test]
     fn driver_acceptance_alone_does_not_prove_mode_convergence() {

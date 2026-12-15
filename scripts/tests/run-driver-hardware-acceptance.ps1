@@ -3,7 +3,7 @@ param(
     [string]$Mode = 'Prepare',
     [string]$OutputDirectory = 'target/driver-hardware-acceptance',
     [string]$RunDirectory,
-    [string]$ExpectedDriverVersion = '0.4.0.13',
+    [string]$ExpectedDriverVersion = '0.4.0.15',
     [string]$ExpectedDriverSha256,
     [switch]$PortraitLandscape,
     [switch]$Execute
@@ -19,7 +19,7 @@ $preparedPath = Join-Path $output 'prepared.json'
 $template = Join-Path $PSScriptRoot 'driver-hardware-acceptance.template.rs'
 
 function Get-SourceEvidence {
-    $paths = @($template, $PSCommandPath, (Join-Path $repo 'Cargo.toml'),
+    $paths = @($template, $PSCommandPath, (Join-Path $repo 'Cargo.toml'), (Join-Path $repo 'driver/source.lock.json'),
         (Join-Path $repo 'Cargo.lock'), (Join-Path $repo '.cargo/config.toml'))
     foreach ($name in @('snug-core', 'snug-win')) {
         $paths += Join-Path $repo "crates/$name/Cargo.toml"
@@ -327,7 +327,7 @@ if ($Mode -eq 'Cleanup') {
 }
 
 if ($Mode -eq 'Smoke') {
-    if (-not $Execute) { throw 'Smoke changes real display topology. Invoke -Mode Smoke -Execute explicitly.' }
+    if (-not $Execute) { throw 'Smoke changes display topology and the test display DPI. Invoke -Mode Smoke -Execute explicitly.' }
     if ($ExpectedDriverSha256 -notmatch '^[0-9a-fA-F]{64}$') {
         throw '-ExpectedDriverSha256 must be the SHA256 of the independently verified installed candidate DLL (after any signing)'
     }

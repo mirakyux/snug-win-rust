@@ -968,6 +968,9 @@ impl PhoneHomeApp {
             phone_scale_percent: state
                 .display_id
                 .and_then(|id| self.display_layout.phone_scale_percent(id)),
+            phone_target_scale_percent: state
+                .display_id
+                .and_then(|id| self.controller.display_service().target_scale_of(id)),
             can_reenter: self.controller.can_reenter(),
             status_summary: self.screen_status_summary(state.screen_phase),
             current_version: snug_core::version::APP_VERSION.to_string(),
@@ -1873,7 +1876,6 @@ fn screen_picker(
                 if touch_button(ui, "屏幕与分辨率设置").clicked() {
                     choice = Some(ScreenChoice::Settings);
                 }
-                ui.label("归属保护模式保留 Windows 当前缩放比例，如需调整请在 Windows 显示设置中修改。");
             });
         ui.add_space(8.0);
         if touch_button(ui, "取消").clicked() {

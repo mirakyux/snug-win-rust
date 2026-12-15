@@ -59,6 +59,12 @@ pub(crate) enum Request {
         id: u32,
         owner: Option<String>,
     },
+    #[serde(rename = "OwnedSetDpiScale")]
+    SetDpiScaleOwned {
+        id: u32,
+        owner: String,
+        percent: i32,
+    },
     #[serde(rename = "OwnedCreate")]
     CreateOwned {
         monitors: Vec<VddMonitor>,
@@ -208,6 +214,7 @@ impl Request {
     fn validate(&self) -> io::Result<()> {
         let owner = match self {
             Self::ReserveOwned { owner, .. } | Self::CreateOwned { owner, .. } | Self::ReplaceOwned { owner, .. }
+                | Self::SetDpiScaleOwned { owner, .. }
                 | Self::RemoveOwned { owner, .. } => Some(owner),
             Self::VerifyOwner { owner, .. } => owner.as_ref(),
             _ => None,
@@ -226,6 +233,13 @@ impl Request {
             }
             Self::Remove { ids } | Self::RemoveOwned { ids, .. } => return validate_ids(ids),
             Self::ReserveOwned { id, .. } | Self::VerifyOwner { id, .. } => return validate_ids(&[*id]),
+            Self::SetDpiScaleOwned { id, percent, .. } => {
+                validate_ids(&[*id])?;
+                if !crate::display::DPI_SCALE_TABLE.contains(percent) {
+                    return Err(invalid("unsupported Windows DPI scale preset"));
+                }
+                return Ok(());
+            }
             Self::State | Self::UuCapture => return Ok(()),
         };
         validate_ids(
@@ -537,6 +551,9 @@ pub(crate) fn execute(request: Request, driver: &mut VddClient) -> Reply {
         Request::Remove { ids } => driver.remove(&ids).map(|removal| (None, Some(removal))),
         Request::ReserveOwned { id, owner } => driver.reserve_owned(id, &owner).map(|_| (None, None)),
         Request::VerifyOwner { id, owner } => driver.verify_owner(id, owner.as_deref()).map(|()| (None, None)),
+        Request::SetDpiScaleOwned { id, owner, percent } => driver
+            .set_dpi_scale_owned(id, &owner, percent)
+            .map(|()| (None, None)),
         Request::CreateOwned { monitors, owner } => driver.create_owned(&monitors, &owner).map(|()| (None, None)),
         Request::ReplaceOwned { monitors, owner } => driver.replace_owned(&monitors, &owner).map(|()| (None, None)),
         Request::RemoveOwned { ids, owner } => driver.remove_owned(&ids, &owner).map(|removal| (None, Some(removal))),
@@ -1594,6 +1611,7 @@ mod tests {
         }
         for (request, command) in [
             (Request::ReserveOwned { id: 0, owner: token.into() }, "OwnedReserve"),
+            (Request::SetDpiScaleOwned { id: 0, owner: token.into(), percent: 200 }, "OwnedSetDpiScale"),
             (Request::CreateOwned { monitors: vec![monitor()], owner: token.into() }, "OwnedCreate"),
             (Request::ReplaceOwned { monitors: vec![monitor()], owner: token.into() }, "OwnedReplace"),
             (Request::RemoveOwned { ids: vec![0], owner: token.into() }, "OwnedRelease"),
@@ -1605,6 +1623,7 @@ mod tests {
             assert!(serde_json::from_value::<Request>(encoded).is_ok());
         }
         assert!(Request::ReserveOwned { id: 4, owner: token.into() }.validate().is_err());
+        assert!(Request::SetDpiScaleOwned { id: 0, owner: token.into(), percent: 133 }.validate().is_err());
         for owner in ["", "0123456789abcdef0123456789abcdeg", "not-a-token"] {
             assert!(Request::ReserveOwned { id: 0, owner: owner.into() }.validate().is_err());
             assert!(Request::RemoveOwned { ids: vec![0], owner: owner.into() }.validate().is_err());

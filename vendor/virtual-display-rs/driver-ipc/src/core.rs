@@ -50,6 +50,16 @@ pub enum RequestCommand {
         owner: String,
         id: Id,
     },
+    // Pin the arrived monitor for one DPI write in the caller's desktop session.
+    SnugBeginDpiScale {
+        owner: String,
+        id: Id,
+        percent: i32,
+    },
+    SnugEndDpiScale {
+        owner: String,
+        id: Id,
+    },
     // Reserve without changing topology. Creation and release require the same
     // token, so an acknowledgement failure never grants ownership of another ID.
     SnugReserve {
@@ -70,6 +80,14 @@ pub enum RequestCommand {
     },
 }
 
+/// OS identity returned by IddCxMonitorArrival for the pinned monitor.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DisplayTarget {
+    pub adapter_low: u32,
+    pub adapter_high: i32,
+    pub target_id: u32,
+}
+
 /// Reply command sent from server->client
 #[non_exhaustive]
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,6 +96,17 @@ pub enum ReplyCommand {
     State(Vec<Monitor>),
     SnugUpdate(SnugUpdateResult),
     SnugCheck {
+        owner: String,
+        result: SnugUpdateResult,
+    },
+    SnugBeginDpiScale {
+        owner: String,
+        result: SnugUpdateResult,
+        id: Id,
+        percent: i32,
+        target: Option<DisplayTarget>,
+    },
+    SnugEndDpiScale {
         owner: String,
         result: SnugUpdateResult,
     },
@@ -269,6 +298,15 @@ mod snug_update_tests {
                 owner: owner.clone(),
                 id: 1,
             },
+            RequestCommand::SnugBeginDpiScale {
+                owner: owner.clone(),
+                id: 1,
+                percent: 200,
+            },
+            RequestCommand::SnugEndDpiScale {
+                owner: owner.clone(),
+                id: 1,
+            },
             RequestCommand::SnugReserve {
                 owner: owner.clone(),
                 id: 1,
@@ -301,6 +339,21 @@ mod snug_update_tests {
         ] {
             for reply in [
                 ReplyCommand::SnugCheck {
+                    owner: owner.clone(),
+                    result,
+                },
+                ReplyCommand::SnugBeginDpiScale {
+                    owner: owner.clone(),
+                    result,
+                    id: 1,
+                    percent: 200,
+                    target: (result == SnugUpdateResult::Applied).then_some(DisplayTarget {
+                        adapter_low: 6,
+                        adapter_high: -3,
+                        target_id: 42,
+                    }),
+                },
+                ReplyCommand::SnugEndDpiScale {
                     owner: owner.clone(),
                     result,
                 },

@@ -582,6 +582,60 @@ impl VddClient {
         self.owned_command("SnugCheck", owner, &json, false)
     }
 
+    /// Pin one owned target in the driver while its interactive client changes the DPI.
+    pub fn set_dpi_scale_owned(&mut self, id: u32, owner: &str, percent: i32) -> Result<(), VddError> {
+        if self.name == DEFAULT_PIPE_NAME {
+            crate::driver_health::require_dpi_device()?;
+        }
+        if self.needs_broker() {
+            let reply = self.broker(crate::vdd_broker::Request::SetDpiScaleOwned {
+                id, owner: owner.into(), percent,
+            })?;
+            if reply.legacy != Some(false) {
+                return Err(std::io::Error::other("权限代理未确认 V2 缩放请求").into());
+            }
+            return Ok(());
+        }
+        self.with_dpi_target(id, owner, percent, |target, pipe| {
+            crate::display::owned_dpi::apply(id, target, percent, || pipe.probe() == Liveness::Alive)
+        })
+    }
+
+    fn with_dpi_target(
+        &mut self,
+        id: u32,
+        owner: &str,
+        percent: i32,
+        apply: impl FnOnce(crate::display::owned_dpi::PinnedTarget, &mut dyn PipeHandle) -> std::io::Result<()>,
+    ) -> Result<(), VddError> {
+        self.require_owned_protocol()?;
+        let begin = serde_json::json!({
+            "SnugBeginDpiScale": { "owner": owner, "id": id, "percent": percent }
+        });
+        let reply = self.owned_reply("SnugBeginDpiScale", owner, &begin.to_string(), false)?;
+        let target = serde_json::from_value(reply["target"].clone());
+        let Ok(target) = target else {
+            self.connection = None;
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "驱动未提供锁定的缩放目标").into());
+        };
+        if reply["id"] != id || reply["percent"] != percent {
+            self.connection = None;
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "锁定的屏幕或缩放比例不符").into());
+        }
+
+        // This pipe owns the pin. Keep it local until End so even unwinding closes
+        // the connection, and never use ensure() to reconnect during the change.
+        let mut connection = self.connection.take().ok_or(VddError::NotConnected)?;
+        let result = apply(target, connection.pipe.as_mut());
+        self.connection = Some(connection);
+        let end = serde_json::json!({ "SnugEndDpiScale": { "owner": owner, "id": id } });
+        if let Err(error) = self.owned_command("SnugEndDpiScale", owner, &end.to_string(), true) {
+            self.connection = None;
+            return Err(error);
+        }
+        result.map_err(VddError::Io)
+    }
+
     /// Create only through a matching V2 reservation; never downgrade to an unguarded Add.
     pub fn create_owned(&mut self, monitors: &[VddMonitor], owner: &str) -> Result<(), VddError> {
         self.require_owner_safe_device()?;
@@ -657,12 +711,16 @@ impl VddClient {
     }
 
     fn owned_command(&mut self, command: &str, owner: &str, json: &str, mutating: bool) -> Result<(), VddError> {
+        self.owned_reply(command, owner, json, mutating).map(|_| ())
+    }
+
+    fn owned_reply(&mut self, command: &str, owner: &str, json: &str, mutating: bool) -> Result<serde_json::Value, VddError> {
         use std::io::{Error, ErrorKind};
         let reply = self.write_framed(json).and_then(|()| self.read_v2_reply(command));
         let result = match reply {
             Ok(reply) if reply.get("owner").and_then(serde_json::Value::as_str) == Some(owner) => {
                 match reply.get("result").and_then(serde_json::Value::as_str) {
-                    Some("Applied") => return Ok(()),
+                    Some("Applied") => return Ok(reply),
                     Some("AlreadyExists") => return Err(Error::new(ErrorKind::AlreadyExists, "虚拟屏编号已被占用").into()),
                     Some("NotFound") => return Err(Error::new(ErrorKind::NotFound, "虚拟屏预留凭据不存在").into()),
                     Some("InvalidData") => return Err(Error::new(ErrorKind::InvalidInput, "驱动拒绝了无效的归属操作").into()),
@@ -1712,6 +1770,65 @@ mod tests {
             assert_eq!(result.is_ok(), expected, "case {index}: {result:?}");
             assert!(elapsed < Duration::from_secs(5), "unbounded ownership check: {elapsed:?}");
             if index >= 3 { assert!(client.protocol().is_none()); }
+        }
+    }
+
+    #[test]
+    fn dpi_pin_rejects_missing_mismatched_and_foreign_grants_before_a_write() {
+        let owner = "0123456789abcdef0123456789abcdef";
+        let target = serde_json::json!({ "adapter_low": 3, "adapter_high": -1, "target_id": 12 });
+        for (command, token, id, percent, result, granted) in [
+            ("SnugCheck", owner, 0, 200, "Applied", &target),
+            ("SnugBeginDpiScale", "fedcba9876543210fedcba9876543210", 0, 200, "Applied", &target),
+            ("SnugBeginDpiScale", owner, 1, 200, "Applied", &target),
+            ("SnugBeginDpiScale", owner, 0, 100, "Applied", &target),
+            ("SnugBeginDpiScale", owner, 0, 200, "Applied", &serde_json::Value::Null),
+            ("SnugBeginDpiScale", owner, 0, 200, "NotFound", &serde_json::Value::Null),
+        ] {
+            let world = fake_world(VddProtocol::V2);
+            world.lock().unwrap().replies = [frame(&serde_json::json!({
+                (command): { "owner": token, "id": id, "percent": percent, "result": result, "target": granted },
+            }).to_string())].into();
+            let mut client = fake_client(&world);
+            let error = client.with_dpi_target(0, owner, 200, |_, _| panic!("unverified target")).unwrap_err();
+            if result == "NotFound" {
+                assert!(matches!(error, VddError::Io(e) if e.kind() == std::io::ErrorKind::NotFound));
+            } else {
+                assert!(client.protocol().is_none());
+            }
+            assert_eq!(world.lock().unwrap().writes.len(), 1);
+        }
+        let world = fake_world(VddProtocol::Legacy);
+        assert!(fake_client(&world).set_dpi_scale_owned(0, owner, 200).is_err());
+        assert!(world.lock().unwrap().writes.is_empty());
+    }
+
+    #[test]
+    fn dpi_pin_is_released_on_the_original_connection_even_when_windows_rejects_the_scale() {
+        let owner = "0123456789abcdef0123456789abcdef";
+        for (write_ok, ack) in [(true, true), (false, true), (true, false)] {
+            let world = fake_world(VddProtocol::V2);
+            let begin = serde_json::json!({"SnugBeginDpiScale": {
+                "owner": owner, "id": 0, "percent": 200, "result": "Applied",
+                "target": {"adapter_low": 3, "adapter_high": -1, "target_id": 12},
+            }});
+            let end = serde_json::json!({"SnugEndDpiScale": { "owner": owner, "result": "Applied" }});
+            world.lock().unwrap().replies = [begin, end].iter().take(if ack { 2 } else { 1 })
+                .map(|reply| frame(&reply.to_string())).collect();
+            let mut client = fake_client(&world);
+            let result = client.with_dpi_target(0, owner, 200, |_, pipe| {
+                assert_eq!(pipe.probe(), Liveness::Alive);
+                assert_eq!(world.lock().unwrap().writes.len(), 1);
+                if write_ok { Ok(()) } else { Err(std::io::Error::other("scale unavailable")) }
+            });
+            assert_eq!(result.is_ok(), write_ok && ack);
+            assert_eq!(client.protocol().is_some(), ack);
+            let state = world.lock().unwrap();
+            assert_eq!(state.connects, 1);
+            assert_eq!(state.writes, [
+                frame(&serde_json::json!({"SnugBeginDpiScale": {"owner": owner, "id": 0, "percent": 200}}).to_string()),
+                frame(&serde_json::json!({"SnugEndDpiScale": {"owner": owner, "id": 0}}).to_string()),
+            ]);
         }
     }
 

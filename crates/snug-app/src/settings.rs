@@ -328,6 +328,7 @@ pub struct StatusInfo {
     /// UU 近期确认正在投射的屏幕；其他远控或过期信号留空。
     pub watched_screen: Option<String>,
     pub phone_scale_percent: Option<i32>,
+    pub phone_target_scale_percent: Option<i32>,
     /// 能不能"重新进入手机屏"（C# `CanReenterPhoneScreen`：会话中且被收起过）。
     pub can_reenter: bool,
     /// 一句话状态（C# `GetStatusSummary()`）。
@@ -360,6 +361,7 @@ impl Default for StatusInfo {
             phone_screen_ready: false,
             watched_screen: None,
             phone_scale_percent: None,
+            phone_target_scale_percent: None,
             can_reenter: false,
             status_summary: "待机中".to_string(),
             current_version: snug_core::version::APP_VERSION.to_string(),
@@ -1965,25 +1967,21 @@ impl SettingsWindow {
         if use_uu_super_screen {
             ui.label("UU 超级屏的分辨率和缩放由 UU 管理。");
         } else if let Some(percent) = self.status.phone_scale_percent {
-            if percent < 200 {
+            if self.status.phone_target_scale_percent == Some(200) && percent < 200 {
                 ui.colored_label(
                     crate::theme::palette(ui.visuals().dark_mode).warn,
-                    format!("应用内容可能偏小 · 当前缩放 {percent}% · 建议 Snug 手机屏设为 200%"),
+                    format!("当前缩放 {percent}% · 建议 Snug 手机屏设为 200%"),
                 );
-                ui.label("QQ 等不支持 Snug 应用内字号调整的内容，也会随 Windows 缩放一起变大。");
+                ui.label("如果 QQ 等应用内容偏小，请在 Windows 中只选择 Snug 手机屏调整缩放，无需更改分辨率。");
             } else {
-                ui.label(format!("Snug 手机屏缩放：{percent}%"));
+                ui.label(format!("Snug 屏幕缩放 {percent}%"));
             }
         }
-        if !use_uu_super_screen {
-            let button = ui.add_sized(
-                [ui.available_width(), tokens::TOUCH_TARGET],
-                egui::Button::new("打开 Windows 显示设置"),
-            );
-            if button.clicked() {
-                self.actions.push(SettingsAction::OpenWindowsDisplaySettings);
-            }
-            ui.label("在 Windows 中选择 Snug 手机屏，将缩放调到 200%；不必更改分辨率。");
+        if !use_uu_super_screen && ui.add_sized(
+            [ui.available_width(), tokens::TOUCH_TARGET],
+            egui::Button::new("打开 Windows 显示设置"),
+        ).clicked() {
+            self.actions.push(SettingsAction::OpenWindowsDisplaySettings);
         }
     }
 
@@ -4482,15 +4480,16 @@ mod tests {
         let mut window = SettingsWindow::new();
         window.status.phone_screen_ready = true;
         window.status.phone_scale_percent = Some(175);
+        window.status.phone_target_scale_percent = Some(200);
         window.open();
 
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text().contains("应用内容可能偏小") && text.galley.text().contains("175%"))));
+            egui::Shape::Text(text) if text.galley.text().contains("当前缩放 175%"))));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text().contains("QQ 等不支持 Snug 应用内字号调整"))));
+            egui::Shape::Text(text) if text.galley.text().contains("QQ 等应用内容偏小"))));
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-            egui::Shape::Text(text) if text.galley.text().contains("不必更改分辨率"))));
+            egui::Shape::Text(text) if text.galley.text().contains("只选择 Snug 手机屏调整缩放"))));
         click_settings_label(&ctx, &output, "打开 Windows 显示设置", &mut window, &mut cfg);
         assert_eq!(window.take_actions(), vec![SettingsAction::OpenWindowsDisplaySettings]);
         assert_eq!(cfg, before);
@@ -4504,11 +4503,31 @@ mod tests {
         let mut window = SettingsWindow::new();
         window.status.phone_screen_ready = true;
         window.status.phone_scale_percent = Some(100);
+        window.status.phone_target_scale_percent = Some(200);
         window.open();
 
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
             egui::Shape::Text(text) if text.galley.text().contains("当前缩放 100%") && text.galley.text().contains("建议 Snug 手机屏设为 200%"))));
+    }
+
+    #[test]
+    fn matching_display_scale_shows_the_reading_without_a_manual_adjustment_prompt() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx, false);
+        let mut cfg = standard().sanitize();
+        let mut window = SettingsWindow::new();
+        window.status.phone_screen_ready = true;
+        window.open();
+        for percent in [100, 200] {
+            window.status.phone_scale_percent = Some(percent);
+            window.status.phone_target_scale_percent = Some(percent);
+            let output = settle_settings(&ctx, &mut window, &mut cfg);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains(&format!("Snug 屏幕缩放 {percent}%")))));
+            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().contains("建议 Snug 手机屏"))));
+        }
     }
 
     #[test]

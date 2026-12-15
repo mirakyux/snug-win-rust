@@ -13,7 +13,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        LazyLock, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock, Weak,
     },
     time::{Duration, Instant},
 };
@@ -41,11 +41,6 @@ struct Monitor {
     name: Option<String>,
     enabled: bool,
     modes: Vec<Mode>,
-}
-#[derive(Debug)]
-struct MonitorObject {
-    object: Option<NonNull<IDDCX_MONITOR__>>,
-    data: Monitor,
 }
 unsafe impl Send for MonitorObject {}
 unsafe impl Sync for MonitorObject {}
@@ -225,7 +220,7 @@ unsafe fn WdfObjectDelete(object: *mut u8) -> Result<(), ContextError> {
 }
 unsafe fn IddCxMonitorArrival(
     object: *mut u8,
-    _: &mut IDARG_OUT_MONITORARRIVAL,
+    out: &mut IDARG_OUT_MONITORARRIVAL,
 ) -> Result<(), ContextError> {
     assert!(
         MONITOR_MODES.try_lock().is_ok(),
@@ -239,13 +234,18 @@ unsafe fn IddCxMonitorArrival(
     {
         Err("injected arrival failure")
     } else {
+        out.OsAdapterLuid = LUID {
+            LowPart: 18,
+            HighPart: -7,
+        };
+        out.OsTargetId = 100 + id;
         LIVE.lock().unwrap().insert(object as usize);
         Ok(())
     }
 }
-unsafe fn IddCxMonitorDeparture(object: &mut u8) -> Result<(), ContextError> {
+unsafe fn IddCxMonitorDeparture(object: *mut u8) -> Result<(), ContextError> {
     DEPARTURE_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
-    let address = object as *mut u8 as usize;
+    let address = object as usize;
     if DEPARTURE_FAIL.load(Ordering::SeqCst)
         && (DEPARTURE_FAIL_OBJECT.load(Ordering::SeqCst) == 0
             || DEPARTURE_FAIL_OBJECT.load(Ordering::SeqCst) == address)
@@ -379,6 +379,7 @@ fn reset() -> DeviceContext {
     ADAPTER.get_or_init(|| AdapterObject(NonNull::<u8>::dangling()));
     MONITOR_MODES.lock().unwrap().push(MonitorObject {
         object: None,
+        target: None,
         data: data(),
     });
     DeviceContext {
@@ -446,6 +447,159 @@ fn owned_and_legacy_monitors() -> Monitor {
     legacy.id = 2;
     snug_update(vec![legacy.clone()], false).unwrap();
     legacy
+}
+
+#[test]
+fn dpi_pin_requires_a_valid_owner_and_an_arrived_monitor() {
+    reset_owned();
+    let mut pin = None;
+    assert_eq!(snug_reserve(OWNER, 1), SnugUpdateResult::Applied);
+    assert_eq!(
+        snug_begin_dpi_scale(&mut pin, OWNER, 1, 200),
+        Err(SnugUpdateResult::NotFound)
+    );
+    ARRIVAL_FAIL.store(true, Ordering::SeqCst);
+    assert_eq!(snug_create(OWNER, vec![data()]), SnugUpdateResult::Applied);
+    assert_eq!(snug_check(OWNER, 1), SnugUpdateResult::Applied);
+    assert_eq!(
+        snug_begin_dpi_scale(&mut pin, OWNER, 1, 200),
+        Err(SnugUpdateResult::ApplyFailed)
+    );
+    ARRIVAL_FAIL.store(false, Ordering::SeqCst);
+    assert_eq!(snug_replace(OWNER, vec![data()]), SnugUpdateResult::Applied);
+    let before = mutation_snapshot();
+    for (owner, id, percent, result) in [
+        (OTHER_OWNER, 1, 200, SnugUpdateResult::NotFound),
+        ("bad", 1, 200, SnugUpdateResult::InvalidData),
+        (OWNER, 16, 200, SnugUpdateResult::InvalidData),
+        (OWNER, 1, 201, SnugUpdateResult::InvalidData),
+    ] {
+        assert_eq!(
+            snug_begin_dpi_scale(&mut pin, owner, id, percent),
+            Err(result)
+        );
+    }
+    assert!(pin.is_none());
+    assert_eq!(mutation_snapshot(), before);
+}
+
+#[test]
+fn only_the_pinning_connection_and_owner_can_end_the_dpi_operation() {
+    owned_and_legacy_monitors();
+    let mut pin = None;
+    let mut other = None;
+    let before = mutation_snapshot();
+    assert_eq!(
+        snug_begin_dpi_scale(&mut pin, OWNER, 1, 200),
+        Ok(DisplayTarget {
+            adapter_low: 18,
+            adapter_high: -7,
+            target_id: 101
+        })
+    );
+    assert_eq!(
+        snug_begin_dpi_scale(&mut other, OWNER, 1, 200),
+        Err(SnugUpdateResult::AlreadyExists)
+    );
+    assert_eq!(
+        snug_end_dpi_scale(&mut other, OWNER, 1),
+        SnugUpdateResult::NotFound
+    );
+    assert_eq!(
+        snug_end_dpi_scale(&mut pin, OTHER_OWNER, 1),
+        SnugUpdateResult::NotFound
+    );
+    assert_eq!(
+        snug_end_dpi_scale(&mut pin, OWNER, 2),
+        SnugUpdateResult::NotFound
+    );
+    assert_eq!(snug_release(OTHER_OWNER, &[1]), SnugUpdateResult::NotFound);
+    assert_eq!(
+        snug_reserve(OTHER_OWNER, 1),
+        SnugUpdateResult::AlreadyExists
+    );
+    assert_eq!(
+        snug_create(OWNER, vec![data()]),
+        SnugUpdateResult::AlreadyExists
+    );
+    assert_eq!(snug_release(OWNER, &[1]), SnugUpdateResult::ApplyFailed);
+    assert_eq!(
+        snug_replace(OWNER, vec![data()]),
+        SnugUpdateResult::ApplyFailed
+    );
+    assert_eq!(mutation_snapshot(), before);
+    assert_eq!(
+        snug_end_dpi_scale(&mut pin, OWNER, 1),
+        SnugUpdateResult::Applied
+    );
+    assert_eq!(snug_release(OWNER, &[1]), SnugUpdateResult::Applied);
+}
+
+#[test]
+fn pinned_monitor_blocks_mixed_batches_but_not_other_screens_and_disconnect_unpins() {
+    reset_owned();
+    let mut second = data();
+    second.id = 2;
+    for id in [1, 2] {
+        assert_eq!(snug_reserve(OWNER, id), SnugUpdateResult::Applied);
+    }
+    assert_eq!(
+        snug_create(OWNER, vec![data(), second.clone()]),
+        SnugUpdateResult::Applied
+    );
+    let mut pin = None;
+    let before = mutation_snapshot();
+    snug_begin_dpi_scale(&mut pin, OWNER, 1, 200).unwrap();
+    assert_eq!(
+        snug_begin_dpi_scale(&mut pin, OWNER, 2, 100),
+        Err(SnugUpdateResult::AlreadyExists)
+    );
+    second.modes[0].width = 1280;
+    assert_eq!(
+        snug_replace(OWNER, vec![second.clone(), data()]),
+        SnugUpdateResult::ApplyFailed
+    );
+    assert_eq!(snug_release(OWNER, &[2, 1]), SnugUpdateResult::ApplyFailed);
+    assert_eq!(mutation_snapshot(), before);
+
+    assert_eq!(snug_replace(OWNER, vec![second]), SnugUpdateResult::Applied);
+    let mut other = None;
+    assert_eq!(
+        snug_begin_dpi_scale(&mut other, OWNER, 2, 100)
+            .unwrap()
+            .target_id,
+        102
+    );
+    drop(other);
+    assert_eq!(snug_release(OWNER, &[2]), SnugUpdateResult::Applied);
+    assert_eq!(snug_release(OWNER, &[1]), SnugUpdateResult::ApplyFailed);
+    drop(pin);
+    assert_eq!(snug_release(OWNER, &[1]), SnugUpdateResult::Applied);
+    assert_eq!(snug_reserve(OTHER_OWNER, 1), SnugUpdateResult::Applied);
+    assert_eq!(
+        snug_create(OTHER_OWNER, vec![data()]),
+        SnugUpdateResult::Applied
+    );
+    assert_eq!(
+        snug_begin_dpi_scale(&mut None, OWNER, 1, 200),
+        Err(SnugUpdateResult::NotFound)
+    );
+}
+
+#[test]
+fn failed_replacement_cannot_reuse_the_departed_dpi_target() {
+    owned_and_legacy_monitors();
+    let mut replacement = data();
+    replacement.modes[0].width = 1280;
+    ARRIVAL_FAIL.store(true, Ordering::SeqCst);
+    assert_eq!(
+        snug_replace(OWNER, vec![replacement]),
+        SnugUpdateResult::ApplyFailed
+    );
+    assert_eq!(
+        snug_begin_dpi_scale(&mut None, OWNER, 1, 200),
+        Err(SnugUpdateResult::ApplyFailed)
+    );
 }
 
 #[test]
@@ -1116,6 +1270,7 @@ fn remove_all_partial_failure_broadcasts_only_successful_removals() {
     second.id = 2;
     MONITOR_MODES.lock().unwrap().push(MonitorObject {
         object: None,
+        target: None,
         data: second,
     });
     ctx.create_monitor(2).unwrap();
@@ -1157,6 +1312,7 @@ fn replacement_batch_failure_keeps_each_successful_native_result() {
     second.id = 2;
     MONITOR_MODES.lock().unwrap().push(MonitorObject {
         object: None,
+        target: None,
         data: second.clone(),
     });
     ctx.create_monitor(2).unwrap();
@@ -1216,6 +1372,7 @@ fn incremental_replace_ignores_unrelated_pending_monitor_but_target_can_retry() 
     pending.id = 2;
     MONITOR_MODES.lock().unwrap().push(MonitorObject {
         object: None,
+        target: None,
         data: pending.clone(),
     });
     ARRIVAL_ATTEMPTS.lock().unwrap().clear();
@@ -1251,6 +1408,7 @@ fn legacy_notify_still_retries_every_pending_monitor() {
     pending.id = 2;
     MONITOR_MODES.lock().unwrap().push(MonitorObject {
         object: None,
+        target: None,
         data: pending.clone(),
     });
     let tx = Sender::default();
