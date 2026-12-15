@@ -253,6 +253,7 @@ impl SettingsWindow {
                         }
                     });
                 }
+                self.show_windows_display_scale(ui, cfg.use_uu_super_screen);
             });
     }
 
@@ -269,7 +270,6 @@ impl SettingsWindow {
             "下次建屏时避让竖屏手机刘海和底部工具栏",
         )
         .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
-        self.show_windows_display_scale(ui);
         self.windows_primary_controls(ui, cfg);
     }
 
