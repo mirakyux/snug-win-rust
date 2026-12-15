@@ -157,6 +157,7 @@ impl FakeDisplays {
             DisplayModeInfo { width: 1920, height: 1080, refresh_rate: 60.0, dpi_scale_percent: 100 };
         self.others.lock().expect("others").push(OtherDisplay {
             display_id,
+            physical_path: format!("DISPLAY#{display_id}"),
             device_name: format!("\\\\.\\DISPLAY{display_id}"),
             friendly_name: friendly_name.to_string(),
             mode,
@@ -305,7 +306,8 @@ impl PhoneDisplays for FakeDisplays {
         self.others.lock().expect("others").clone()
     }
 
-    fn set_mode(&self, display_id: u32, mode: DisplayModeInfo, permanently: bool) {
+    fn set_mode(&self, saved: &OtherDisplay, permanently: bool) {
+        let (display_id, mode) = (saved.display_id, saved.mode);
         self.mode_sets.lock().expect("mode sets").push((display_id, mode, permanently));
         if let Some(other) = self
             .others
@@ -325,6 +327,7 @@ type LookHook = Arc<dyn Fn(WindowKey) + Send + Sync>;
 
 /// 假窗口服务，对应 C# `FakeWindows`（并补上 C# 测试里没用到的"列出窗口"能力）。
 pub struct FakeWindows {
+    pub foreground: Mutex<Option<WindowKey>>,
     frames: Mutex<HashMap<WindowKey, Rect>>,
     pub withdrawn: Mutex<HashSet<WindowKey>>,
     pub editing: Mutex<Option<WindowKey>>,
@@ -349,6 +352,7 @@ pub struct FakeWindows {
 impl Default for FakeWindows {
     fn default() -> Self {
         Self {
+            foreground: Mutex::new(None),
             frames: Mutex::new(HashMap::new()),
             withdrawn: Mutex::new(HashSet::new()),
             editing: Mutex::new(None),
@@ -461,6 +465,10 @@ impl FakeWindows {
 }
 
 impl WindowControl for FakeWindows {
+    fn foreground_window(&self) -> Option<WindowKey> { *self.foreground.lock().unwrap() }
+    fn top_level_windows(&self, pid: i32) -> Option<Vec<WindowKey>> {
+        Some(self.frames.lock().unwrap().keys().copied().filter(|key| key.pid == pid).collect())
+    }
     fn process_start_stamp(&self, pid: i32) -> Option<u64> { Some(pid as u64) }
     fn focused_text_input(&self, key: WindowKey) -> bool { *self.editing.lock().unwrap() == Some(key) }
 
@@ -975,7 +983,7 @@ impl PhoneDisplays for FakeMultiDisplays {
         Vec::new()
     }
 
-    fn set_mode(&self, _display_id: u32, _mode: DisplayModeInfo, _permanently: bool) {}
+    fn set_mode(&self, _saved: &OtherDisplay, _permanently: bool) {}
 }
 
 /// 多屏测试脚手架：一套假平台 + 临时目录 + 一个 [`DeskSet`]。

@@ -97,12 +97,19 @@ try {
             [IO.File]::WriteAllText($mock, 'new mock')
             $pins.sourceTreeSha256 = Get-DriverSourceTreeSha256 -SourceRoot $root
             Assert-DriverPackageReleasePin -Lock $pins -SourceRoot $root
+            $sameTree = $pins.Clone()
+            $sameTree.releaseSourceTreeSha256 = $sameTree.sourceTreeSha256
+            $sameTree.Remove('releaseIpcMockSha256')
+            Assert-DriverPackageReleasePin -Lock $sameTree -SourceRoot $root
             $invalid = $pins.Clone()
             $invalid.releaseIpcMockSha256 = '0' * 64
             Assert-Throws '源码树不一致' { Assert-DriverPackageReleasePin -Lock $invalid -SourceRoot $root }
             $invalid.Remove('releaseIpcMockSha256')
             Assert-Throws '源码树不一致' { Assert-DriverPackageReleasePin -Lock $invalid -SourceRoot $root }
             [IO.File]::WriteAllText($mock, 'unapproved mock')
+            Assert-Throws 'SHA-256 与 source.lock.json 不一致' {
+                Assert-DriverPackageReleasePin -Lock $sameTree -SourceRoot $root
+            }
             Assert-Throws 'SHA-256 与 source.lock.json 不一致' {
                 Assert-DriverPackageReleasePin -Lock $pins -SourceRoot $root
             }

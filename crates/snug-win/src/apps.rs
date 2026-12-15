@@ -47,9 +47,8 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetProcessId, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE,
+    GetProcessId, OpenProcess, OpenProcessToken, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_N;
@@ -949,24 +948,6 @@ impl Default for WinSystem {
     }
 }
 
-/// `OpenProcess` + `QueryFullProcessImageNameW`（C# `Win32.GetProcessImagePath`）。
-fn process_image_path(pid: i32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(handle);
-        result.ok()?;
-        Some(from_wide(&buffer[..length as usize]))
-    }
-}
-
 /// 进程快照：`(pid, 父进程 pid, 映像文件名)`。
 fn snapshot_processes() -> Vec<(i32, i32, String)> {
     let mut result = Vec::new();
@@ -1425,7 +1406,7 @@ impl AppSystem for WinSystem {
     }
 
     fn image_path(&self, pid: i32) -> Option<String> {
-        process_image_path(pid)
+        crate::process::image_path(pid)
     }
 
     fn standard_windows(&self, include_minimized: bool) -> Vec<WindowInfo> {
@@ -1598,60 +1579,7 @@ impl AppSystem for WinSystem {
     }
 
     fn file_description(&self, path: &str) -> Option<String> {
-        use windows::Win32::Storage::FileSystem::{
-            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-        };
-        let wide_path = to_wide(path);
-        unsafe {
-            let size = GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), None);
-            if size == 0 {
-                return None;
-            }
-            let mut block = vec![0u8; size as usize];
-            GetFileVersionInfoW(
-                PCWSTR(wide_path.as_ptr()),
-                None,
-                size,
-                block.as_mut_ptr() as *mut core::ffi::c_void,
-            )
-            .ok()?;
-
-            let mut translation: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut translation_len = 0u32;
-            if !VerQueryValueW(
-                block.as_ptr() as *const core::ffi::c_void,
-                w!("\\VarFileInfo\\Translation"),
-                &mut translation,
-                &mut translation_len,
-            )
-            .as_bool()
-                || translation_len < 4
-                || translation.is_null()
-            {
-                return None;
-            }
-            let language = *(translation as *const u16);
-            let codepage = *((translation as *const u16).add(1));
-            let query = format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\FileDescription");
-            let wide_query = to_wide(&query);
-            let mut value: *mut core::ffi::c_void = std::ptr::null_mut();
-            let mut value_len = 0u32;
-            if !VerQueryValueW(
-                block.as_ptr() as *const core::ffi::c_void,
-                PCWSTR(wide_query.as_ptr()),
-                &mut value,
-                &mut value_len,
-            )
-            .as_bool()
-                || value.is_null()
-                || value_len == 0
-            {
-                return None;
-            }
-            let units = std::slice::from_raw_parts(value as *const u16, value_len as usize);
-            let text = from_wide(units).trim().to_string();
-            if text.is_empty() { None } else { Some(text) }
-        }
+        crate::process::file_description(path)
     }
 
     fn apps_folder_entries(&self) -> Vec<(String, String)> {

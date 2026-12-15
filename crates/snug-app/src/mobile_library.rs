@@ -5,6 +5,7 @@ use snug_core::apps::AppAction;
 use snug_core::desk::{DeskNotice, DeskState, DeskWorkKind};
 use snug_core::windows::{AppInfo, RunningApp, WindowInfo, WindowKey};
 
+use crate::embedded_fonts::icons;
 use crate::library::{Library, LibraryView, paint_pin_badge};
 use crate::theme::{self, Palette};
 
@@ -71,7 +72,6 @@ pub(crate) fn paint_glyph(
     glyph: Glyph,
     color: egui::Color32,
 ) {
-    use egui_phosphor::regular as icons;
     let symbol = match glyph {
         Glyph::Phone => icons::DEVICE_MOBILE,
         Glyph::Window => icons::APP_WINDOW,
@@ -196,7 +196,7 @@ fn paint_magnifier(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32) {
     ui.painter().text(
         center,
         egui::Align2::CENTER_CENTER,
-        egui_phosphor::regular::MAGNIFYING_GLASS,
+        icons::MAGNIFYING_GLASS,
         egui::FontId::proportional(16.0),
         color,
     );

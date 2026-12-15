@@ -9,6 +9,29 @@ use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontTweak};
 
+// 同一份清单决定打包的字形、UI 可用的常量以及测试覆盖范围。
+macro_rules! phosphor_icons {
+    ($($name:ident),+ $(,)?) => {
+        phosphor_source::subset! {
+            mod subset {
+                use regular::{$($name),+};
+            }
+        }
+        pub(crate) mod icons {
+            pub use super::subset::regular::{$($name),+};
+            #[cfg(test)]
+            pub(super) const ALL: &[&str] = &[$($name),+];
+        }
+    };
+}
+
+// 新增 Regular 图标时在这里加入名称，调用方使用 crate::embedded_fonts::icons::名称。
+phosphor_icons! {
+    APP_WINDOW, ARROW_COUNTER_CLOCKWISE, ARROW_LEFT, ARROW_RIGHT, ARROW_UP,
+    ARROW_U_UP_LEFT, CHECK, DEVICE_MOBILE, EYE, GEAR, MAGNIFYING_GLASS,
+    MINUS, PLUS, PUSH_PIN_SIMPLE, X, X_CIRCLE,
+}
+
 /// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
 pub(crate) fn install(ctx: &egui::Context) -> std::io::Result<()> {
     ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(|ui| sync_viewport_font_atlas(ui.ctx())));
@@ -138,7 +161,7 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
             (FontFamily::Monospace, monospace),
         ]),
     };
-    egui_phosphor::add_to_fonts(&mut definitions, egui_phosphor::Variant::Regular);
+    phosphor_source::add_font_bytes_to_fonts(&mut definitions, "phosphor", &subset::regular::FONT);
     Ok(definitions)
 }
 
@@ -167,6 +190,11 @@ mod tests {
         assert_eq!(definitions.font_data["Ubuntu-Light"].index, 0);
         assert_eq!(definitions.font_data["NotoEmoji-Regular"].index, 0);
         assert_eq!(definitions.font_data["emoji-icon-font"].index, 0);
+        let phosphor = definitions.font_data["phosphor"].as_ref().as_ref();
+        assert!(
+            phosphor.len() < phosphor_source::Variant::Regular.font_bytes().len(),
+            "the UI must register the icon subset, not the full Phosphor font"
+        );
         assert_eq!(definitions.font_data["Hack"].tweak, FontTweak::default());
         assert_eq!(
             definitions.font_data["Ubuntu-Light"].tweak,
@@ -208,16 +236,14 @@ mod tests {
                 }
                 let proportional = eframe::egui::FontId::proportional(16.0);
                 assert!(fonts.has_glyphs(&proportional, "⏏ ⚙ 📱 📷 🔍"));
-                assert!(fonts.has_glyphs(
-                    &proportional,
-                    egui_phosphor::regular::PUSH_PIN_SIMPLE
-                ));
-                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_LEFT));
-                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_UP));
-                assert!(fonts.has_glyphs(
-                    &proportional,
-                    egui_phosphor::regular::MAGNIFYING_GLASS
-                ));
+                let glyphs = fonts.characters(&FontFamily::Proportional);
+                for icon in icons::ALL {
+                    let codepoint = icon.chars().next().unwrap();
+                    assert!(
+                        glyphs.get(&codepoint).is_some_and(|faces| faces.iter().any(|face| face == "phosphor")),
+                        "missing Phosphor icon U+{:04X}", codepoint as u32
+                    );
+                }
                 let monospace = eframe::egui::FontId::monospace(16.0);
                 assert!(fonts.has_glyphs(&monospace, "→ ● ⏏ ⚙ 📱 📷 🔍"));
             });

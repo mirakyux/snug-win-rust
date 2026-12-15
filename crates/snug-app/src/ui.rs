@@ -1003,17 +1003,14 @@ impl PhoneHomeApp {
         let (config, actions) = self.desktop_settings.take_changes();
         if let Some(config) = config {
             let before = std::mem::replace(&mut self.config, config);
-            self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
+            self.apply_settings_change(ctx, &before);
         }
         for action in actions {
             self.apply_setting(action, ctx);
         }
     }
 
-    fn apply_settings_change(&mut self, ctx: &egui::Context, before: &AppConfig, outcome: SettingsOutcome) {
-        if outcome != SettingsOutcome::Changed {
-            return;
-        }
+    fn apply_settings_change(&mut self, ctx: &egui::Context, before: &AppConfig) {
         // A failed edit that removes a pinned desk must restore its screen and mode as well.
         let saved = self.save_config();
         if !saved && let Some(attempted) = revert_unsaved_primary_edit(&mut self.config, before) {
@@ -1059,11 +1056,12 @@ impl PhoneHomeApp {
         if saved && let Some(hint) = crate::settings::change_hint(impact) {
             crate::info!("设置：{hint}");
         }
-        match impact {
-            ChangeImpact::RebuildPhoneScreen => self.controller.apply_screens(&self.config),
-            ChangeImpact::ReloadGestures => self.controller.apply_gesture_settings(&self.config),
-            ChangeImpact::Screens => self.controller.apply_screens(&self.config),
-            ChangeImpact::Theme | ChangeImpact::RefreshHomeBar | ChangeImpact::None => {}
+        if matches!(impact, ChangeImpact::RebuildPhoneScreen | ChangeImpact::Screens) {
+            self.controller.apply_screens(&self.config);
+        }
+        // 多个窗口的编辑可能合并提交，屏幕变化不应覆盖同批手势变化。
+        if crate::settings::gestures_changed(before, &self.config) {
+            self.controller.apply_gesture_settings(&self.config);
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -1150,17 +1148,13 @@ impl PhoneHomeApp {
             SettingsAction::RetrySaveConfig => match self.primary_retry.take() {
                 Some(PrimaryRetry::Edit(config)) => {
                     let before = std::mem::replace(&mut self.config, *config);
-                    self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
+                    self.apply_settings_change(ctx, &before);
                 }
                 Some(PrimaryRetry::Unpin(id)) => self.clear_primary_screen(&id, ctx),
                 Some(PrimaryRetry::Dismiss(id)) => self.dismiss_displayed_screen(Some(&id), ctx),
                 None => { self.save_config(); }
             },
             SettingsAction::DismissScreen => self.dismiss_active_screen(ctx),
-            SettingsAction::ApplyGestureSettings => {
-                crate::info!("设置：手势配置已变，重建钩子");
-                self.controller.apply_gesture_settings(&self.config);
-            }
         }
     }
 
@@ -1380,7 +1374,7 @@ impl eframe::App for PhoneHomeApp {
                 TrayCommand::SetPhoneScreenMode(mode) => {
                     let before = self.config.clone();
                     self.config.set_phone_screen_mode(mode);
-                    self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
+                    self.apply_settings_change(ctx, &before);
                 }
                 TrayCommand::Quit => {
                     crate::info!("托盘：退出");
@@ -1483,9 +1477,9 @@ impl eframe::App for PhoneHomeApp {
         }
         let showing_settings = self.settings.is_open();
         if showing_settings && !self.root_positioned { self.library_ui.hide(); self.computer_library.hide(); ctx.request_repaint_after(std::time::Duration::from_millis(100)); return; }
-        let before = self.config.clone();
-        let outcome = self.settings.show(ui, &mut self.config);
-        self.apply_settings_change(&ctx, &before, outcome);
+        if showing_settings && let SettingsOutcome::Changed(before) = self.settings.show(ui, &mut self.config) {
+            self.apply_settings_change(&ctx, &before);
+        }
         if self.request_exit { self.finish(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         if showing_settings || self.settings.is_open() { self.library_ui.hide(); self.computer_library.hide(); return; }
         if self.pill_mode() { self.library_ui.hide(); self.computer_library.hide(); self.draw_pill(ui); return; }
@@ -1715,7 +1709,7 @@ impl PhoneHomeApp {
                         screen.behavior = Some(snug_core::ScreenBehavior::TouchScreen);
                         screen
                     });
-                    self.apply_settings_change(ctx, &before, SettingsOutcome::Changed);
+                    self.apply_settings_change(ctx, &before);
                 }
             }
             LibraryAction::ZoomIn => self.controller.adjust_zoom(screen, 1),
@@ -2005,7 +1999,7 @@ fn return_bar(
         ui.painter().text(
             handle.center(),
             egui::Align2::CENTER_CENTER,
-            egui_phosphor::regular::ARROW_UP,
+            crate::embedded_fonts::icons::ARROW_UP,
             egui::FontId::proportional(20.0),
             if handle_offset < 0.0 {
                 palette.accent
@@ -2079,7 +2073,7 @@ mod mobile_layout_tests {
         app.follow_uu_panel(Some("b".into()));
         app.select_screen(&ctx, "b".into());
         app.config.screens.as_mut().unwrap()[1].enabled = false;
-        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.apply_settings_change(&ctx, &config);
         app.follow_uu_panel(Some("b".into()));
         assert_eq!(app.active_screen.as_deref(), Some("a"));
         assert_eq!(app.active_screen, app.controller.manual_screen());
@@ -2099,7 +2093,7 @@ mod mobile_layout_tests {
         let dir = path.parent().unwrap().to_owned();
         std::fs::create_dir_all(&path).unwrap();
         app.config.windows_primary_screen = Some(id.clone());
-        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.apply_settings_change(&ctx, &config);
         app.apply_setting(SettingsAction::RetrySaveConfig, &ctx);
         assert_eq!(app.config, config);
         std::fs::remove_dir(&path).unwrap();
@@ -2121,7 +2115,7 @@ mod mobile_layout_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         app.config.windows_primary_screen = Some(id);
-        app.apply_settings_change(&ctx, &config, SettingsOutcome::Changed);
+        app.apply_settings_change(&ctx, &config);
         app.config.screenshot = !config.screenshot;
         assert!(!app.save_config());
         std::fs::remove_dir(&path).unwrap();

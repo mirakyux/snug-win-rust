@@ -14,6 +14,20 @@
 
 新功能以 macOS 主库为基线，Windows 实现同时参考社区分支。这里的五库是功能跟踪源；本地 Git 当前只配置了 `origin`，仓库内没有随附 `references/` 源码快照。
 
+## 2026-12-16 主库 PR 与 Issue 跟进
+
+本轮检查了 GitHub 检索到的 26 个 PR 和 60 个 Issue，包含已关闭条目。以下改动已进入 Windows 候选版，真机复核步骤见[验收清单](acceptance.md)。
+
+| 来源 | Windows 上的处理 |
+| --- | --- |
+| [PR #76](https://github.com/zephyr4123/snug/pull/76) 新窗口跟随 | 远控手机或平板触摸屏时，从原窗口直接切到同一进程新开的标准前台窗口，可跟到当前屏。关闭或收起后只返回上一层。跳过已有隐藏窗口、其他屏接管的窗口和进程身份无法核实的窗口。用户切到其他应用时保留焦点。 |
+| [PR #36](https://github.com/zephyr4123/snug/pull/36) 与 [Issue #29](https://github.com/zephyr4123/snug/issues/29) 断连后找不到指针 | 选择「连接时显示」且所有远控均断开时，在等待重连期间持续检查。指针落入归属已确认的 Snug 屏时将其移回唯一实体主屏。恢复连接即停止。复用 UU 超级屏或指定常驻 Windows 主屏时跳过。 |
+| [PR #43](https://github.com/zephyr4123/snug/pull/43) 与 [Issue #13](https://github.com/zephyr4123/snug/issues/13) 镜像与刷新率 | Windows 复制组共享一个显示源，整组跳过模式保存和恢复。独立实体屏在恢复分辨率、刷新率和缩放前复核原设备路径和显示源，防止换屏后沿用旧屏设置。 |
+
+[本库 Issue #3](https://github.com/mirakyux/snug-win-rust/issues/3) 描述的是 C# 版建屏失败。Windows 候选版现在区分原实体屏离线、主屏改变和身份无法确认。同一适配器上唯一可核实的实体目标在 Windows 重新分配显示源后仍可认出。建屏诊断按适配器和目标编号合并候选路径，区分未枚举、未激活和共享源等情形。只有驱动确认创建并核实独立桌面后才能继续使用该屏。诊断记录不触发全局强制挂载或删除其他设备。
+
+[PR #91](https://github.com/zephyr4123/snug/pull/91) 的台前调度和 [Issue #92](https://github.com/zephyr4123/snug/issues/92) 的内建屏问题依赖 macOS 行为。Windows 保留现有的窗口尺寸回读和系统电源策略。分辨率仍由用户显式应用。
+
 ## 五个上游的当前对齐矩阵
 
 截至 **2026-12-14**，macOS 主库以官方发布的 **v2.16.3** 为最新功能基线。社区分支保留各自已核对的版本。

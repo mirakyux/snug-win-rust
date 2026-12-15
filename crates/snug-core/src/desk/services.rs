@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::geometry::Rect;
 use crate::screen_fit::ScreenFit;
-use crate::windows::{AppInfo, DisplayModeInfo, OtherDisplay, WindowInfo, WindowKey};
+use crate::windows::{AppInfo, OtherDisplay, WindowInfo, WindowKey};
 
 /// Win32 workspace coordinates must round-trip through WINDOWPLACEMENT, including
 /// the normal size to use when a maximized window is later restored.
@@ -87,6 +87,19 @@ pub enum PhoneScreenErrorKind {
     NeverOnline,
     SharedSource,
     PhysicalDisplayLost,
+    PrimaryChanged,
+    PhysicalIdentityUncertain,
+    TargetInactive,
+}
+
+impl PhoneScreenErrorKind {
+    /// Driver readiness does not establish that the original physical desktop is safe.
+    pub(crate) fn requires_manual_retry(self) -> bool {
+        matches!(
+            self,
+            Self::PhysicalDisplayLost | Self::PrimaryChanged | Self::PhysicalIdentityUncertain
+        )
+    }
 }
 
 /// 加手机屏失败（对应 C# `PhoneScreenException`）。
@@ -107,7 +120,10 @@ impl PhoneScreenException {
             }
             PhoneScreenErrorKind::NeverOnline => "手机屏已创建但系统未将其上线",
             PhoneScreenErrorKind::SharedSource => "手机屏与其他显示目标共享桌面源，未能确认为独立扩展屏",
-            PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体显示器持续离线或主屏身份发生变化",
+            PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体屏已离开活动桌面",
+            PhoneScreenErrorKind::PrimaryChanged => "主显示器已改变",
+            PhoneScreenErrorKind::PhysicalIdentityUncertain => "无法确认原有实体屏的身份",
+            PhoneScreenErrorKind::TargetInactive => "Windows 已识别虚拟屏，但尚未将其加入桌面",
         };
         Self {
             kind,
@@ -172,7 +188,7 @@ pub trait PhoneDisplays: Send + Sync {
     fn window_area_of(&self, display_id: u32) -> Option<Rect>;
     fn main_area(&self) -> Option<Rect>;
     fn other_displays(&self) -> Vec<OtherDisplay>;
-    fn set_mode(&self, display_id: u32, mode: DisplayModeInfo, permanently: bool);
+    fn set_mode(&self, saved: &OtherDisplay, permanently: bool);
 }
 
 /// Relative input cannot always prove whether the application consumed every step.
@@ -188,6 +204,10 @@ pub trait WindowControl: Send + Sync {
     fn exists(&self, window: WindowKey) -> bool;
     /// OS process creation time distinguishes recycled PIDs across recovery.
     fn process_start_stamp(&self, pid: i32) -> Option<u64>;
+    /// A verified foreground HWND and its owning process. None if unavailable.
+    fn foreground_window(&self) -> Option<WindowKey> { None }
+    /// Includes hidden top-level windows. An incomplete scan cannot establish newness.
+    fn top_level_windows(&self, _pid: i32) -> Option<Vec<WindowKey>> { None }
     fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _window: WindowKey) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _window: WindowKey, _saved: SavedWindowPlacement) -> bool { false }

@@ -18,9 +18,12 @@ function Get-DriverPackageConsistencyIssues {
     if ($CheckProtocolSource -or -not $SourceOnly) {
         try {
             $sourceRoot = Join-Path $RepositoryRoot 'vendor/virtual-display-rs'
-            $actualSourceHash = Get-DriverSourceTreeSha256 -SourceRoot $sourceRoot
-            if ($actualSourceHash -ine $lock.sourceTreeSha256) {
-                $issues.Add("驱动源码树 SHA-256 与 source.lock.json 不一致：$actualSourceHash")
+            # 完整打包由 Read-VerifiedDriverPackage 一次核对工作树与签名树。
+            if ($SourceOnly) {
+                $actualSourceHash = Get-DriverSourceTreeSha256 -SourceRoot $sourceRoot
+                if ($actualSourceHash -ine $lock.sourceTreeSha256) {
+                    $issues.Add("驱动源码树 SHA-256 与 source.lock.json 不一致：$actualSourceHash")
+                }
             }
             foreach ($issue in @(Get-DriverProtocolSourceIssues -SourceRoot $sourceRoot -Lock $lock)) {
                 $issues.Add([string]$issue)
@@ -107,19 +110,20 @@ function Get-DriverPackageSignaturePolicy {
 function Assert-DriverPackageReleasePin {
     param(
         [Parameter(Mandatory)]$Lock,
-        [string]$SourceRoot = (Join-Path $PSScriptRoot '../vendor/virtual-display-rs')
+        [string]$SourceRoot
     )
 
     if ($Lock.releaseArchiveSha256 -notmatch '^[0-9A-Fa-f]{64}$' -or
         $Lock.releaseSourceTreeSha256 -notmatch '^[0-9A-Fa-f]{64}$') {
         throw '未登记 Snug 自有的正式签名驱动包及其构建源码 SHA-256'
     }
-    if ($Lock.releaseSourceTreeSha256 -ine $Lock.sourceTreeSha256) {
-        # 仅允许 #[cfg(test)] 的 IPC mock 不同。完整工作树和签名时的源码树必须分别匹配。
-        if ($Lock['releaseIpcMockSha256'] -notmatch '\A[0-9A-Fa-f]{64}\z' -or
-            (Get-DriverSourceTreeSha256 -SourceRoot $SourceRoot -ReleaseLock $Lock) -ine $Lock.releaseSourceTreeSha256) {
-            throw '签名驱动包对应的源码树与当前 Snug 驱动源码树不一致'
-        }
+    # 单独验证归档时若两份摘要不同，也必须回到源码核对 IPC 测试文件。
+    if (-not $SourceRoot -and $Lock.releaseSourceTreeSha256 -ine $Lock.sourceTreeSha256) {
+        $SourceRoot = Join-Path $PSScriptRoot '../vendor/virtual-display-rs'
+    }
+    if ($SourceRoot -and
+        (Get-DriverSourceTreeSha256 -SourceRoot $SourceRoot -ReleaseLock $Lock) -ine $Lock.releaseSourceTreeSha256) {
+        throw '签名驱动包对应的源码树与当前 Snug 驱动源码树不一致'
     }
     $null = Get-DriverPackageSignaturePolicy -Lock $Lock
 }
@@ -128,7 +132,7 @@ function Read-VerifiedDriverPackage {
     param(
         [Parameter(Mandatory)]$Lock,
         [Parameter(Mandatory)][string]$ArchivePath,
-        [string]$SourceRoot = (Join-Path $PSScriptRoot '../vendor/virtual-display-rs')
+        [string]$SourceRoot
     )
 
     Assert-DriverPackageReleasePin -Lock $Lock -SourceRoot $SourceRoot
@@ -329,7 +333,11 @@ function Get-DriverSourceTreeSha256 {
     $current = Get-BytesSha256 ($utf8NoBom.GetBytes(($sorted -join "`n") + "`n"))
     if ($null -eq $ReleaseLock) { return $current }
     if ($current -ine $ReleaseLock.sourceTreeSha256) {
-        throw '驱动源码树 SHA-256 与 source.lock.json 不一致'
+        throw "驱动源码树 SHA-256 与 source.lock.json 不一致：$current"
+    }
+    if ($current -ieq $ReleaseLock.releaseSourceTreeSha256) { return $current }
+    if ($ReleaseLock['releaseIpcMockSha256'] -notmatch '\A[0-9A-Fa-f]{64}\z') {
+        throw '签名驱动包对应的源码树与当前 Snug 驱动源码树不一致'
     }
 
     # 只在内存中的发布清单还原原版 mock 的摘要，其他文件（包括 mod mock 的声明）逐项保留。

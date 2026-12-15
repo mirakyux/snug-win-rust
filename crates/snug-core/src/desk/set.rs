@@ -1457,6 +1457,36 @@ mod tests {
     }
 
     #[test]
+    fn follow_skips_windows_placed_or_borrowed_on_another_screen() {
+        for computer in [false, true] {
+            let mut h = DeskSetHarness::new();
+            let second = if computer { h.computer_wish("b") } else { h.wish("b") };
+            h.set.set_remote(true);
+            h.set.set_wishes(vec![h.wish("a"), second]);
+            h.set.idle();
+            let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+            let main = window(WindowKey::new(40, 1), Some("Chat.exe"), "chat");
+            let viewer = window(WindowKey::new(40, 2), Some("Chat.exe"), "viewer");
+            h.windows.insert_window(main.clone(), home);
+            h.set.pull("a", main.clone());
+            h.set.idle();
+            *h.windows.foreground.lock().unwrap() = Some(main.key);
+            h.set.verify_placement();
+            h.set.idle();
+            h.windows.insert_window(viewer.clone(), home);
+            h.set.pull("b", viewer.clone());
+            h.set.idle();
+            let before = h.windows.frame_of(viewer.key);
+            assert_ne!(before, Some(home));
+            *h.windows.foreground.lock().unwrap() = Some(viewer.key);
+            h.set.verify_placement();
+            h.set.idle();
+            assert_eq!(h.set.state_of("a").unwrap().placed.unwrap().window.key, main.key);
+            assert_eq!(h.windows.frame_of(viewer.key), before);
+        }
+    }
+
+    #[test]
     fn wishes_create_one_desk_per_screen_and_removals_retire_their_displays() {
         let mut harness = DeskSetHarness::new();
         harness.set.set_remote(true);

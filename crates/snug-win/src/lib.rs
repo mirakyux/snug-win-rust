@@ -28,6 +28,7 @@ pub mod elevation;
 mod logging;
 pub mod placement;
 mod process;
+mod remote_host;
 pub mod rustdesk;
 pub mod screenshot;
 pub mod selection_action;

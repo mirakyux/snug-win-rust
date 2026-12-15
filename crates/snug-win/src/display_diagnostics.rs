@@ -9,14 +9,15 @@ use serde::Serialize;
 use snug_core::store::JsonFileStore;
 use windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_ACTIVE;
 
-use crate::ccd_plan::{CcdSnapshot, CcdSourceIdentity, CcdTargetKind};
-use crate::display::WinDisplay;
+use crate::ccd_plan::{CcdPathRecord, CcdSnapshot, CcdSourceIdentity, CcdTargetKind};
+use crate::display::{AdapterLuid, WinDisplay};
 use crate::driver_events::read_driver_events;
 
 pub const CAPTURE_DURATION: Duration = Duration::from_secs(120);
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const EVENT_LOOKBACK_MS: u64 = 120_000;
 const TIMEOUT_SAMPLE_WAIT: Duration = Duration::from_secs(2);
+const MAX_CREATION_STAGES: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,21 +43,62 @@ struct TopologySample {
 type CcdRead = Result<CcdSnapshot, u32>;
 
 #[derive(Serialize)]
-struct TimeoutSample {
+struct CreationSample {
     query: &'static str,
     unix_ms: u64,
     candidate_id: u32,
+    stage: &'static str,
+    failed_after: Option<&'static str>,
     snapshot: Option<CcdRead>,
     candidate_topology: Option<CandidateTopology>,
+    target_changes: Option<TargetChanges>,
+    possible_residual_targets: Vec<TargetKey>,
 }
 
-/// Evidence derived from the same snapshot saved in `TimeoutSample::snapshot`.
+/// Evidence derived from the same snapshot saved in `CreationSample::snapshot`.
 /// Path indices address that snapshot, including inactive QDC_ALL_PATHS alternatives.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct CandidateTopology {
     matching_path_indices: Vec<usize>,
     active_matching_path_indices: Vec<usize>,
     shared_active_sources: Vec<SharedActiveSource>,
+    matching_targets: Vec<TargetKey>,
+    state: CandidateState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+struct TargetKey {
+    adapter: AdapterLuid,
+    target_id: u32,
+}
+
+fn target_key(path: &CcdPathRecord) -> TargetKey {
+    TargetKey {
+        adapter: path.target.adapter,
+        target_id: path.target.target_id,
+    }
+}
+
+fn distinct_targets<'a>(paths: impl Iterator<Item = &'a CcdPathRecord>) -> Vec<TargetKey> {
+    let mut targets = Vec::new();
+    for key in paths.map(target_key) {
+        if !targets.contains(&key) {
+            targets.push(key);
+        }
+    }
+    targets
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CandidateState {
+    NotObserved,
+    Unverified,
+    Unavailable,
+    Ambiguous,
+    Inactive,
+    Active,
+    SharedSource,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -114,6 +156,10 @@ pub(crate) fn candidate_has_shared_active_source(
     !shared_active_sources(snapshot, candidate_id).is_empty()
 }
 
+pub(crate) fn candidate_is_inactive(snapshot: &CcdSnapshot, candidate_id: u32) -> bool {
+    candidate_topology(snapshot, candidate_id).state == CandidateState::Inactive
+}
+
 fn candidate_topology(snapshot: &CcdSnapshot, candidate_id: u32) -> CandidateTopology {
     let matching_path_indices: Vec<usize> = snapshot
         .paths
@@ -122,21 +168,140 @@ fn candidate_topology(snapshot: &CcdSnapshot, candidate_id: u32) -> CandidateTop
         .filter(|(_, path)| path.target.virtual_display_id == Some(candidate_id))
         .map(|(index, _)| index)
         .collect();
-    let active_matching_path_indices = matching_path_indices
+    let active_matching_path_indices: Vec<_> = matching_path_indices
         .iter()
         .copied()
         .filter(|&index| snapshot.paths[index].flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
         .collect();
+    let matching_targets =
+        distinct_targets(matching_path_indices.iter().map(|&i| &snapshot.paths[i]));
+    let shared_active_sources = shared_active_sources(snapshot, candidate_id);
+    let state = match matching_targets.as_slice() {
+        [] => CandidateState::NotObserved,
+        [target] => {
+            let identity = &snapshot.paths[matching_path_indices[0]].target;
+            let mut alternatives = snapshot
+                .paths
+                .iter()
+                .filter(|path| target_key(path) == *target);
+            if identity.kind != CcdTargetKind::Virtual
+                || identity.device_info_status != Some(0)
+                || identity.device_path.is_empty()
+                || identity.adapter.is_zero()
+                || alternatives.clone().any(|p| p.target != *identity)
+            {
+                CandidateState::Unverified
+            } else if alternatives.any(|path| !path.target_available) {
+                CandidateState::Unavailable
+            } else if active_matching_path_indices.len() > 1 {
+                CandidateState::Ambiguous
+            } else if !shared_active_sources.is_empty() {
+                CandidateState::SharedSource
+            } else if active_matching_path_indices.is_empty() {
+                CandidateState::Inactive
+            } else {
+                CandidateState::Active
+            }
+        }
+        _ => CandidateState::Ambiguous,
+    };
     CandidateTopology {
         matching_path_indices,
         active_matching_path_indices,
-        shared_active_sources: shared_active_sources(snapshot, candidate_id),
+        shared_active_sources,
+        matching_targets,
+        state,
     }
 }
 
-enum CaptureState {
-    Armed,
-    Sampling(TimeoutSample, mpsc::Receiver<CcdRead>),
+#[derive(Serialize)]
+struct TargetChanges {
+    added: Vec<TargetKey>,
+    removed: Vec<TargetKey>,
+}
+
+impl CreationSample {
+    fn topology(&self) -> Option<&CcdSnapshot> {
+        self.snapshot.as_ref()?.as_ref().ok()
+    }
+
+    fn annotate(&mut self, previous: &[Self]) {
+        let Some(snapshot) = self.topology() else {
+            return;
+        };
+        let evidence = candidate_topology(snapshot, self.candidate_id);
+        let changes = if self.stage == "before_create" {
+            self.possible_residual_targets = previous
+                .last()
+                .and_then(|last| last.possible_residual(snapshot))
+                .into_iter()
+                .collect();
+            None
+        } else {
+            previous
+                .iter()
+                .rev()
+                .find(|s| s.stage == "before_create")
+                .filter(|s| s.candidate_id == self.candidate_id)
+                .and_then(Self::topology)
+                .map(|baseline| {
+                    let old = distinct_targets(baseline.paths.iter());
+                    let new = distinct_targets(snapshot.paths.iter());
+                    TargetChanges {
+                        added: new
+                            .iter()
+                            .filter(|key| !old.contains(key))
+                            .copied()
+                            .collect(),
+                        removed: old
+                            .iter()
+                            .filter(|key| !new.contains(key))
+                            .copied()
+                            .collect(),
+                    }
+                })
+        };
+        self.target_changes = changes;
+        self.candidate_topology = Some(evidence);
+    }
+
+    // A disabled target alone is normal in QDC_ALL_PATHS. Require a new
+    // verified target at failure and the same inactive device at the next
+    // attempt. This observation cannot authorize any cleanup.
+    fn possible_residual(&self, next: &CcdSnapshot) -> Option<TargetKey> {
+        let candidate = self.candidate_topology.as_ref()?;
+        if !matches!(self.stage, "failed" | "never_online")
+            || candidate.state != CandidateState::Inactive
+            || !candidate_is_inactive(next, self.candidate_id)
+        {
+            return None;
+        }
+        let path = &self.topology()?.paths[candidate.matching_path_indices[0]];
+        let key = target_key(path);
+        (self.target_changes.as_ref()?.added.contains(&key)
+            && next.paths.iter().any(|p| p.target == path.target))
+        .then_some(key)
+    }
+}
+
+#[derive(Default)]
+struct CaptureState {
+    pending: Vec<(CreationSample, mpsc::Receiver<CcdRead>)>,
+    first_gap: Option<usize>,
+}
+
+struct CaptureResult {
+    end_unix_ms: u64,
+    stages: Vec<CreationSample>,
+    truncated: bool,
+}
+
+impl CaptureResult {
+    fn first_never_online(&self) -> Option<&CreationSample> {
+        self.stages
+            .iter()
+            .find(|sample| sample.stage == "never_online")
+    }
 }
 
 static TIMEOUT_CAPTURE: Mutex<Option<CaptureState>> = Mutex::new(None);
@@ -156,7 +321,7 @@ impl TimeoutCapture {
                 "display capture is already active",
             ));
         }
-        *capture = Some(CaptureState::Armed);
+        *capture = Some(CaptureState::default());
         Ok(Self { armed: true })
     }
 
@@ -170,19 +335,30 @@ impl TimeoutCapture {
             .take()
     }
 
-    fn finish(mut self) -> (u64, Option<TimeoutSample>) {
-        let capture = self.disarm();
+    fn finish(mut self) -> CaptureResult {
+        let capture = self.disarm().unwrap_or_default();
         let end_unix_ms = unix_ms();
-        let Some(CaptureState::Sampling(mut sample, response)) = capture else {
-            return (end_unix_ms, None);
-        };
-        sample.snapshot = response.recv_timeout(TIMEOUT_SAMPLE_WAIT).ok();
-        sample.candidate_topology = sample
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.as_ref().ok())
-            .map(|snapshot| candidate_topology(snapshot, sample.candidate_id));
-        (end_unix_ms, Some(sample))
+        let deadline = Instant::now() + TIMEOUT_SAMPLE_WAIT;
+        let mut stages = Vec::with_capacity(capture.pending.len());
+        for (mut sample, response) in capture.pending {
+            sample.snapshot = response
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok();
+            // The reserved timeout slot may follow omitted attempts. In that
+            // case the last retained baseline belongs to an unknown attempt.
+            if capture.first_gap == Some(stages.len()) {
+                sample.annotate(&[]);
+                sample.failed_after = None;
+            } else {
+                sample.annotate(&stages);
+            }
+            stages.push(sample);
+        }
+        CaptureResult {
+            end_unix_ms,
+            stages,
+            truncated: capture.first_gap.is_some(),
+        }
     }
 }
 
@@ -194,21 +370,59 @@ impl Drop for TimeoutCapture {
 
 /// Called from the display lane before it returns a failed creation to cleanup.
 pub(crate) fn record_never_online(candidate_id: u32, read_snapshot: impl FnOnce() -> CcdRead) {
+    record_creation_stage(candidate_id, "never_online", read_snapshot)
+}
+
+pub(crate) fn record_creation_stage(
+    candidate_id: u32,
+    stage: &'static str,
+    read_snapshot: impl FnOnce() -> CcdRead,
+) {
     let response = {
         let mut capture = TIMEOUT_CAPTURE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if !matches!(*capture, Some(CaptureState::Armed)) {
+        let Some(state) = capture.as_mut() else {
+            return;
+        };
+        let last_timeout = state
+            .pending
+            .iter()
+            .rposition(|(s, _)| s.stage == "never_online");
+        if stage == "never_online"
+            && let Some(index) = last_timeout
+            && !state.pending[index + 1..]
+                .iter()
+                .any(|(s, _)| s.stage == "before_create")
+        {
             return;
         }
+        // Keep one slot for the original first_never_online evidence even if
+        // many earlier creations succeeded.
+        let reserve = usize::from(stage != "never_online" && last_timeout.is_none());
+        if state.pending.len() + reserve >= MAX_CREATION_STAGES {
+            state.first_gap.get_or_insert(state.pending.len());
+            return;
+        }
+        let failed_after = state
+            .pending
+            .last()
+            .filter(|(last, _)| {
+                matches!(stage, "failed" | "never_online") && last.candidate_id == candidate_id
+            })
+            .map(|(last, _)| last.stage);
         let (response, receiver) = mpsc::channel();
-        *capture = Some(CaptureState::Sampling(
-            TimeoutSample {
+        state.pending.push((
+            CreationSample {
                 query: "QDC_ALL_PATHS",
                 unix_ms: unix_ms(),
                 candidate_id,
+                stage,
+                failed_after,
                 snapshot: None,
                 candidate_topology: None,
+                target_changes: None,
+                possible_residual_targets: Vec::new(),
             },
             receiver,
         ));
@@ -263,16 +477,19 @@ pub fn capture_display_diagnostics(
         display.query_ccd_snapshot_result()
     });
 
-    let (end_unix_ms, first_never_online) = timeout_capture.finish();
+    let creation = timeout_capture.finish();
+    let end_unix_ms = creation.end_unix_ms;
     let event_start_unix_ms = start_unix_ms.saturating_sub(EVENT_LOOKBACK_MS);
     let driver_events = read_driver_events(event_start_unix_ms, end_unix_ms);
     let partial = driver_events
         .as_ref()
         .map_or(true, |events| events.truncated)
         || topology.iter().any(|sample| sample.snapshot.is_err())
-        || first_never_online
-            .as_ref()
-            .is_some_and(|sample| !matches!(sample.snapshot, Some(Ok(_))));
+        || creation.truncated
+        || creation
+            .stages
+            .iter()
+            .any(|sample| sample.topology().is_none());
     let report = serde_json::json!({
         "schema": "snug-display-diagnostics-v1",
         "snug_version": snug_core::version::APP_VERSION,
@@ -284,7 +501,9 @@ pub fn capture_display_diagnostics(
         "topology": {
             "query": "QDC_ONLY_ACTIVE_PATHS",
             "samples": topology,
-            "first_never_online": first_never_online,
+            "first_never_online": creation.first_never_online(),
+            "creation_stages": creation.stages,
+            "creation_stages_truncated": creation.truncated,
         },
         "driver_events": {
             "channel": "System",
@@ -431,6 +650,44 @@ mod tests {
     }
 
     #[test]
+    fn all_paths_collapses_source_alternatives_but_keeps_targets_and_adapters_distinct() {
+        let mut snapshot = shared_source_snapshot();
+        let mut candidate = snapshot.paths.remove(0);
+        candidate.flags = 0;
+        for id in 256..260 {
+            candidate.target.target_id = id;
+            for source in 0..10 {
+                candidate.source.source_id = source;
+                snapshot.paths.push(candidate.clone());
+            }
+        }
+        let evidence = candidate_topology(&snapshot, 15);
+        assert_eq!(evidence.matching_path_indices.len(), 40);
+        assert_eq!(evidence.matching_targets.len(), 4);
+        assert_eq!(evidence.state, CandidateState::Ambiguous);
+        assert!(!candidate_is_inactive(&snapshot, 15));
+        snapshot.paths.truncate(11);
+        assert!(candidate_is_inactive(&snapshot, 15));
+        let mut other = snapshot.paths[1].clone();
+        other.target.adapter = AdapterLuid::new(80371, 0);
+        snapshot.paths.push(other);
+        assert!(!candidate_is_inactive(&snapshot, 15));
+        snapshot.paths.pop();
+        snapshot.paths[1].flags = DISPLAYCONFIG_PATH_ACTIVE;
+        assert!(!candidate_is_inactive(&snapshot, 15));
+        assert_eq!(
+            candidate_topology(&snapshot, 15).state,
+            CandidateState::SharedSource
+        );
+        snapshot.paths[1].flags = 0;
+        snapshot.paths[2].target_available = false;
+        assert!(!candidate_is_inactive(&snapshot, 15));
+        snapshot.paths[2].target_available = true;
+        snapshot.paths[2].target.device_path.clear();
+        assert!(!candidate_is_inactive(&snapshot, 15));
+    }
+
+    #[test]
     fn topology_sampling_keeps_one_sample_when_stopped_or_expired_immediately() {
         let (signal, stop) = mpsc::channel();
         signal.send(()).unwrap();
@@ -451,6 +708,45 @@ mod tests {
     #[test]
     fn timeout_samples_first_candidate_only_and_releases_capture_slot() {
         record_never_online(1, || panic!("no capture is armed"));
+        record_creation_stage(1, "before_create", || panic!("no capture is armed"));
+        let capture = TimeoutCapture::arm().unwrap();
+        let mut candidate = shared_source_snapshot();
+        candidate.paths[0].flags = 0;
+        let mut baseline = candidate.clone();
+        baseline.paths.remove(0);
+        record_creation_stage(15, "before_create", || Ok(baseline.clone()));
+        record_creation_stage(15, "driver_confirmed", || Ok(candidate.clone()));
+        record_never_online(15, || Ok(candidate.clone()));
+        record_creation_stage(16, "before_create", || Ok(candidate.clone()));
+        record_creation_stage(16, "failed", || Ok(baseline.clone()));
+        record_never_online(16, || Ok(baseline.clone()));
+        let result = capture.finish();
+        let stages = &result.stages;
+        assert_eq!(result.first_never_online().unwrap().candidate_id, 15);
+        assert_eq!(stages[5].candidate_id, 16);
+        assert_eq!(stages[1].target_changes.as_ref().unwrap().added.len(), 1);
+        assert!(stages[1].possible_residual_targets.is_empty());
+        assert_eq!(stages[2].failed_after, Some("driver_confirmed"));
+        assert_eq!(
+            stages[3].possible_residual_targets,
+            [target_key(&candidate.paths[0])]
+        );
+        assert_eq!(stages[4].target_changes.as_ref().unwrap().removed.len(), 1);
+        assert!(!result.truncated);
+
+        let capture = TimeoutCapture::arm().unwrap();
+        for _ in 0..MAX_CREATION_STAGES {
+            record_creation_stage(15, "before_create", || Ok(baseline.clone()));
+        }
+        record_creation_stage(15, "failed", || panic!("capture budget exhausted"));
+        record_never_online(15, || Ok(candidate.clone()));
+        let result = capture.finish();
+        assert!(result.truncated);
+        assert_eq!(result.stages.len(), MAX_CREATION_STAGES);
+        let timeout = result.first_never_online().unwrap();
+        assert!(timeout.target_changes.is_none());
+        assert!(timeout.failed_after.is_none());
+
         let capture = TimeoutCapture::arm().unwrap();
         assert!(
             matches!(TimeoutCapture::arm(), Err(error) if error.kind() == io::ErrorKind::AlreadyExists)
@@ -459,19 +755,20 @@ mod tests {
         record_never_online(3, || {
             panic!("the first sample already claimed this capture")
         });
-        let (end_unix_ms, sample) = capture.finish();
-        let sample = sample.unwrap();
+        let result = capture.finish();
+        let sample = result.first_never_online().unwrap();
         assert_eq!(sample.query, "QDC_ALL_PATHS");
         assert_eq!(sample.candidate_id, 2);
         assert!(sample.unix_ms > 0);
-        assert!(sample.unix_ms <= end_unix_ms);
+        assert!(sample.unix_ms <= result.end_unix_ms);
         assert_eq!(sample.snapshot, Some(Err(5)));
         assert!(sample.candidate_topology.is_none());
 
         let capture = TimeoutCapture::arm().unwrap();
         let snapshot = shared_source_snapshot();
         record_never_online(15, || Ok(snapshot.clone()));
-        let sample = capture.finish().1.unwrap();
+        let result = capture.finish();
+        let sample = result.first_never_online().unwrap();
         assert_eq!(sample.snapshot, Some(Ok(snapshot.clone())));
         assert_eq!(
             sample.candidate_topology,
@@ -481,7 +778,13 @@ mod tests {
         let capture = TimeoutCapture::arm().unwrap();
         drop(capture);
         record_never_online(4, || panic!("dropping the capture disarmed it"));
-        assert!(TimeoutCapture::arm().unwrap().finish().1.is_none());
+        assert!(
+            TimeoutCapture::arm()
+                .unwrap()
+                .finish()
+                .first_never_online()
+                .is_none()
+        );
 
         let previous = TimeoutCapture::arm().unwrap();
         let (started, started_signal) = mpsc::channel();
@@ -499,7 +802,8 @@ mod tests {
         complete.send(()).unwrap();
         late.join().unwrap();
         record_never_online(6, || Err(122));
-        let sample = current.finish().1.unwrap();
+        let result = current.finish();
+        let sample = result.first_never_online().unwrap();
         assert_eq!(sample.candidate_id, 6);
         assert_eq!(sample.snapshot, Some(Err(122)));
     }

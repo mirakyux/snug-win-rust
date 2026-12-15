@@ -145,11 +145,10 @@ impl DesktopSettings {
     pub(crate) fn show_secondary_settings(&self, ui: &mut egui::Ui, pane: &mut SettingsWindow) {
         let ctx = ui.ctx().clone();
         let mut state = self.state.lock().expect("desktop settings");
-        let before = state.config.clone();
         let outcome = pane.show(ui, &mut state.config);
-        if outcome == SettingsOutcome::Changed {
+        if let SettingsOutcome::Changed(before) = &outcome {
             let DesktopState { settings, config, .. } = &mut *state;
-            settings.sync_committed_screens(&before, config);
+            settings.sync_committed_screens(before, config);
             state.dirty = true;
             state.repaint = true;
         }
@@ -363,7 +362,7 @@ impl DesktopState {
         }
 
         let outcome = self.settings.show_desktop(ui, &mut self.config);
-        self.dirty |= outcome == SettingsOutcome::Changed;
+        self.dirty |= matches!(outcome, SettingsOutcome::Changed(_));
         for action in self.settings.take_actions() {
             if action == SettingsAction::OpenProjection {
                 self.projection = Some(Projection::new(Arc::clone(displays)));

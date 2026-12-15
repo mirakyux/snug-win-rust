@@ -7,11 +7,11 @@
 
 mod bubble;
 mod controller;
-mod sunlogin_session;
 mod desktop_settings;
 mod display_layout;
 mod driver;
 mod embedded_fonts;
+mod host_session;
 mod library;
 mod computer_library;
 mod logging;
@@ -26,7 +26,6 @@ mod theme;
 mod shots;
 mod startup;
 mod tray;
-mod todesk_session;
 mod ui;
 
 use eframe::egui;

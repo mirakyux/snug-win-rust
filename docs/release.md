@@ -38,7 +38,7 @@ cargo build --release --locked -p snug-app
 
 ```powershell
 pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
-cargo build --release --locked -p snug-app --features bundled-driver --target-dir target/release-check
+pwsh -File scripts/compile-release.ps1 --target-dir target/release-check
 # 自签发行在此使用项目证书为 EXE 签名，再执行打包。
 pwsh -File scripts/build-release.ps1 -Exe target/release-check/release/snug.exe -ReleasesRepo mirakyux/snug-win-rust
 pwsh -File scripts/preflight.ps1 -Exe target/release-check/release/snug.exe -ReleasesRepo mirakyux/snug-win-rust

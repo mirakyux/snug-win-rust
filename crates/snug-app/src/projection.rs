@@ -413,6 +413,7 @@ fn projection_compares_frames_before_uploading_another_texture() {
 #[cfg(test)]
 fn projection_test_monitor(bounds: Rect) -> MonitorSnapshot {
     MonitorSnapshot {
+        physical_path: None,
         stable_id: 1,
         device_name: String::new(),
         friendly_name: String::new(),

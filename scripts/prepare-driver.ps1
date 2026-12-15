@@ -9,12 +9,12 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'driver-package-consistency.ps1')
 
 $repositoryRoot = Split-Path -Parent $PSScriptRoot
-$sourceIssues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repositoryRoot -CheckProtocolSource -SourceOnly)
+$sourceRoot = Join-Path $repositoryRoot 'vendor/virtual-display-rs'
+$lock = Read-DriverSourceLock -RepositoryRoot $repositoryRoot
+$sourceIssues = @(Get-DriverProtocolSourceIssues -SourceRoot $sourceRoot -Lock $lock)
 if ($sourceIssues.Count -gt 0) {
     throw "驱动源码未通过校验：$($sourceIssues -join '；')"
 }
-$lock = Read-DriverSourceLock -RepositoryRoot $repositoryRoot
-Assert-DriverPackageReleasePin -Lock $lock
 $source = (Resolve-Path -LiteralPath $ArchivePath).Path
 $driverDir = Join-Path $repositoryRoot 'driver'
 $stagedArchive = Join-Path $driverDir 'virtual-desktop-driver-installer-x64.zip'
@@ -25,7 +25,7 @@ $tempManifest = Join-Path $driverDir "$nonce.driver.json"
 try {
     # 校验即将写入的副本，ZIP 与清单都校验完成后才替换内嵌输入。
     [IO.File]::Copy($source, $tempArchive)
-    $manifest = Read-VerifiedDriverPackage -Lock $lock -ArchivePath $tempArchive
+    $manifest = Read-VerifiedDriverPackage -Lock $lock -ArchivePath $tempArchive -SourceRoot $sourceRoot
     $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tempManifest -Encoding utf8
     [IO.File]::Move($tempArchive, $stagedArchive, $true)
     [IO.File]::Move($tempManifest, $stagedManifest, $true)

@@ -99,7 +99,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Privileged staging ACL test failed' }
 
       - name: Build release
-        run: cargo build --release -p snug-app --locked --features bundled-driver
+        run: pwsh -File scripts/compile-release.ps1
 
       - name: Package assets
         shell: pwsh

@@ -11,6 +11,8 @@ use thiserror::Error;
 use crate::geometry::Size;
 use crate::screen_fit::{PhoneSpec, ScreenFit};
 
+mod packed;
+
 /// 虚拟手机屏的显示名（C# `PhoneScreenSpec.Name`）。
 pub const PHONE_SCREEN_NAME: &str = "Snug 手机屏";
 
@@ -304,8 +306,9 @@ struct RawModel {
 impl PhoneCatalog {
     pub fn bundled() -> &'static Self {
         static CATALOG: std::sync::LazyLock<PhoneCatalog> = std::sync::LazyLock::new(|| {
-            PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json"))
-                .expect("the bundled device catalog must be valid")
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/phone-models.pack"));
+            let json = String::from_utf8(packed::unpack(bytes)).expect("bundled catalog must be UTF-8");
+            PhoneCatalog::from_json(&json).expect("the bundled device catalog must be valid")
         });
         &CATALOG
     }
@@ -670,12 +673,14 @@ mod tests {
     }
 
     #[test]
+    fn bundled_catalog_preserves_every_brand_and_model_in_source_order() {
+        let source = PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json")).unwrap();
+        assert_eq!(PhoneCatalog::bundled().brands, source.brands);
+    }
+
+    #[test]
     fn bundled_catalog_migrates_upstream_ipad_model_names() {
-        let catalog = PhoneCatalog::from_json(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/phone-models.json"
-        )))
-        .expect("bundled catalog");
+        let catalog = PhoneCatalog::bundled();
         let choice = PhoneChoice {
             model: Some("Apple iPad mini (6th generation)".to_string()),
             screen: PhoneScreenSpec::new(1488, 2266, Some(744)),

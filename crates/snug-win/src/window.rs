@@ -20,7 +20,7 @@ use std::time::Duration;
 use snug_core::desk::services::{SavedWindowPlacement, ZoomOutcome};
 use snug_core::desk::{WindowControl, WindowLook};
 use snug_core::{Rect, WindowInfo, WindowKey};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
@@ -28,12 +28,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTONULL,
 };
-use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-};
-use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_CONTROL, VK_OEM_MINUS, VK_OEM_PLUS, VK_SHIFT,
@@ -46,9 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER, SW_MINIMIZE, SW_RESTORE, WM_CLOSE,
     WM_PAINT,
 };
-use windows::core::{w, BOOL, PCWSTR, PWSTR};
-
-use crate::wide::{from_wide, to_wide};
+use windows::core::BOOL;
 
 /// 窗口样式：有标题栏（C# `WS_CAPTION`）。
 pub const WS_CAPTION: u32 = 0x00C0_0000;
@@ -348,6 +341,8 @@ pub trait WindowApi: Send + Sync {
     fn window_pid(&self, handle: u64) -> Option<i32> {
         self.probe(handle).map(|probe| probe.pid)
     }
+    fn foreground_key(&self) -> Option<WindowKey> { None }
+    fn top_level_keys(&self, _pid: i32) -> Option<Vec<WindowKey>> { None }
     fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _handle: u64) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _handle: u64, _saved: SavedWindowPlacement) -> bool { false }
@@ -659,6 +654,14 @@ impl<A: WindowApi> WindowControl for Windows<A> {
         ZoomOutcome::Applied
     }
 
+    fn foreground_window(&self) -> Option<WindowKey> {
+        self.api.foreground_key()
+    }
+
+    fn top_level_windows(&self, pid: i32) -> Option<Vec<WindowKey>> {
+        self.api.top_level_keys(pid)
+    }
+
     fn shown_windows(&self, pid: i32) -> Vec<WindowInfo> {
         let self_pid = std::process::id() as i32;
         let probes = if pid == self_pid { self.api.probes() } else { self.api.probes_of(pid) };
@@ -913,6 +916,7 @@ unsafe extern "system" fn collect_window(window: HWND, data: LPARAM) -> BOOL {
 struct CollectOfPid<'a> {
     pid: i32,
     handles: &'a mut Vec<u64>,
+    complete: bool,
 }
 
 /// 与 [`collect_window`] 相同，但先在 `EnumWindows` 回调里按 pid 过滤，
@@ -921,91 +925,41 @@ unsafe extern "system" fn collect_window_of_pid(window: HWND, data: LPARAM) -> B
     if data.0 != 0 {
         let state = unsafe { &mut *(data.0 as *mut CollectOfPid) };
         let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-        if pid as i32 == state.pid {
+        if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 {
+            state.complete = false;
+        } else if pid as i32 == state.pid {
             state.handles.push(window.0 as usize as u64);
         }
     }
     BOOL(1)
 }
 
-/// 进程的可执行文件全路径（C# `GetProcessImagePath`）。
-fn process_image_path(pid: i32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut size = buffer.len() as u32;
-        let status = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut size,
-        );
-        let _ = CloseHandle(handle);
-        status.ok()?;
-        Some(String::from_utf16_lossy(&buffer[..size as usize]))
-    }
-}
-
-/// 读可执行文件的版本信息里的 `FileDescription`（C# `FileVersionInfo.FileDescription`）。
-///
-/// 拿不到（没有版本资源、文件被删）就返回 `None`，调用方退回文件名。
-fn file_description(path: &str) -> Option<String> {
-    let wide_path = to_wide(path);
-    unsafe {
-        let size = GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), None);
-        if size == 0 {
-            return None;
-        }
-        let mut block = vec![0u8; size as usize];
-        GetFileVersionInfoW(
-            PCWSTR(wide_path.as_ptr()),
-            None,
-            size,
-            block.as_mut_ptr() as *mut core::ffi::c_void,
-        )
-        .ok()?;
-
-        let mut translation: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut translation_len = 0u32;
-        if !VerQueryValueW(
-            block.as_ptr() as *const core::ffi::c_void,
-            w!("\\VarFileInfo\\Translation"),
-            &mut translation,
-            &mut translation_len,
-        )
-        .as_bool()
-            || translation_len < 4
-            || translation.is_null()
-        {
-            return None;
-        }
-        let language = *(translation as *const u16);
-        let codepage = *((translation as *const u16).add(1));
-
-        let query = format!("\\StringFileInfo\\{language:04x}{codepage:04x}\\FileDescription");
-        let wide_query = to_wide(&query);
-        let mut value: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut value_len = 0u32;
-        if !VerQueryValueW(
-            block.as_ptr() as *const core::ffi::c_void,
-            PCWSTR(wide_query.as_ptr()),
-            &mut value,
-            &mut value_len,
-        )
-        .as_bool()
-            || value.is_null()
-            || value_len == 0
-        {
-            return None;
-        }
-        let units = std::slice::from_raw_parts(value as *const u16, value_len as usize);
-        let text = from_wide(units).trim().to_string();
-        if text.is_empty() { None } else { Some(text) }
-    }
+fn handles_for_pid(pid: i32) -> (Vec<u64>, bool) {
+    let mut handles = Vec::new();
+    let mut state = CollectOfPid { pid, handles: &mut handles, complete: true };
+    // EnumWindows is synchronous. Include hidden windows so showing a pre-existing
+    // window cannot be mistaken for creating one.
+    let result = unsafe {
+        EnumWindows(Some(collect_window_of_pid), LPARAM(&mut state as *mut _ as isize))
+    };
+    let complete = result.is_ok() && state.complete;
+    (handles, complete)
 }
 
 impl WindowApi for WinDesktop {
+    fn foreground_key(&self) -> Option<WindowKey> {
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.0.is_null() { return None; }
+        let handle = foreground.0 as usize as u64;
+        let pid = self.window_pid(handle)?;
+        (unsafe { GetForegroundWindow() } == foreground).then_some(WindowKey::new(pid, handle))
+    }
+
+    fn top_level_keys(&self, pid: i32) -> Option<Vec<WindowKey>> {
+        let (handles, complete) = handles_for_pid(pid);
+        complete.then(|| handles.into_iter().map(|handle| WindowKey::new(pid, handle)).collect())
+    }
+
     fn window_pid(&self, handle: u64) -> Option<i32> {
         let mut pid = 0;
         let thread = unsafe { GetWindowThreadProcessId(hwnd(handle), Some(&mut pid)) };
@@ -1056,14 +1010,7 @@ impl WindowApi for WinDesktop {
     }
 
     fn probes_of(&self, pid: i32) -> Vec<WindowProbe> {
-        let mut handles: Vec<u64> = Vec::new();
-        unsafe {
-            let _ = EnumWindows(
-                Some(collect_window_of_pid),
-                LPARAM(&mut CollectOfPid { pid, handles: &mut handles } as *mut _ as isize),
-            );
-        }
-        handles
+        handles_for_pid(pid).0
             .into_iter()
             .filter_map(Self::probe_window)
             .collect()
@@ -1110,7 +1057,7 @@ impl WindowApi for WinDesktop {
     }
 
     fn process_meta(&self, pid: i32) -> ProcessMeta {
-        let Some(path) = process_image_path(pid) else {
+        let Some(path) = crate::process::image_path(pid) else {
             return ProcessMeta { name: format!("PID {pid}"), app_id: None };
         };
         let exe = std::path::Path::new(&path)
@@ -1121,7 +1068,7 @@ impl WindowApi for WinDesktop {
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| format!("PID {pid}"));
         // C# 优先用文件描述（"记事本" 而不是 "notepad"）。
-        ProcessMeta { name: file_description(&path).unwrap_or(stem), app_id: exe }
+        ProcessMeta { name: crate::process::file_description(&path).unwrap_or(stem), app_id: exe }
     }
 
     fn visible_bounds(&self, handle: u64) -> Option<Rect> {
@@ -1322,6 +1269,7 @@ pub fn find_own_window(title: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use windows::core::w;
 
     use super::*;
 

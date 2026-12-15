@@ -36,7 +36,9 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 未拥有、未预留的旧客户端显示继续支持全量更新、空状态清除与恢复、增量修改和撤屏。已有 owner 时，旧版增量请求仍可独立修改其他未拥有编号。V2 应用通过带 owner 的创建和模式替换发布唯一目标模式，不再依赖查询后按可复用原生标识写入。具体行为和兼容限制见 [原子更新协议](atomic-update.md)。
 
-应用要求 V2 驱动确认基础归属请求。旧 V2 驱动不支持时返回错误，不回退到读取快照后发送全量 `Notify`。Legacy 的 `Add` 路径独立保留。应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名，升级后需重新登记新版权限代理；旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号；V2 确认删除或凭据已不再拥有资源后才释放归属。
+新建屏幕要求 V2 驱动确认归属预留和创建请求。旧驱动不支持时，Snug 会报错。驱动协议保留 Legacy 的 `Add`，Snug 不会用它或全量 `Notify` 绕过归属检查。创建结果不明时保留原编号和令牌，供后续核实与清理。
+
+应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名。升级后需重新登记新版权限代理，旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号。V2 确认删除或凭据已不再拥有资源后才释放归属。
 
 ## 构建与签名
 

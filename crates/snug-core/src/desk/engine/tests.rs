@@ -96,18 +96,23 @@ fn create_failure_is_retried_three_times_then_given_up() {
 
 #[test]
 fn late_cleanup_does_not_restart_exhausted_creation_retries() {
-    for failure in [
-        PhoneScreenErrorKind::NeverOnline,
-        PhoneScreenErrorKind::SharedSource,
+    for (failure, attempts) in [
+        (PhoneScreenErrorKind::NeverOnline, 4),
+        (PhoneScreenErrorKind::TargetInactive, 4),
+        (PhoneScreenErrorKind::SharedSource, 4),
+        (PhoneScreenErrorKind::PhysicalDisplayLost, 1),
+        (PhoneScreenErrorKind::PrimaryChanged, 1),
+        (PhoneScreenErrorKind::PhysicalIdentityUncertain, 1),
     ] {
         let harness = Harness::new();
-        harness.displays.fail_creates(3);
+        harness.displays.fail_creates(attempts - 1);
         harness.displays.fail_after_online_with(failure);
 
         harness.desk.set_wanted(true);
         harness.desk.idle();
-        assert_eq!(harness.displays.create_calls(), 4);
+        assert_eq!(harness.displays.create_calls(), attempts);
         assert!(harness.desk.retiring());
+        assert!(harness.desk.state().screen_retry_exhausted, "{failure:?}");
 
         harness.displays.bring_offline();
         harness.desk.settle_displays();
@@ -117,7 +122,7 @@ fn late_cleanup_does_not_restart_exhausted_creation_retries() {
 
         assert!(!harness.desk.retiring());
         assert_eq!(harness.displays.retire_calls(), 1);
-        assert_eq!(harness.displays.create_calls(), 4);
+        assert_eq!(harness.displays.create_calls(), attempts);
         let state = harness.desk.state();
         assert_eq!(state.screen_phase, PhoneScreenPhase::Failed);
         assert_eq!(state.screen_failure, Some(failure));
@@ -126,7 +131,7 @@ fn late_cleanup_does_not_restart_exhausted_creation_retries() {
 
         harness.desk.retry_exhausted_screen();
         harness.desk.idle();
-        assert_eq!(harness.displays.create_calls(), 5);
+        assert_eq!(harness.displays.create_calls(), attempts + 1);
         let state = harness.desk.state();
         assert_eq!(state.screen_phase, PhoneScreenPhase::Ready);
         assert_eq!(state.screen_failure, None);
@@ -149,11 +154,16 @@ fn persistent_physical_loss_waits_for_explicit_retry() {
     harness.desk.idle();
     assert!(harness.desk.state().screen_retry_exhausted);
     harness.desk.inner.slot.call(|core| core.reconcile());
+    harness.desk.retry_failed_screen();
+    let requested = ScreenFit::new(0.75);
+    harness.desk.set_fit(requested.clone());
+    harness.desk.idle();
     assert_eq!(harness.displays.create_calls(), 1);
     harness.desk.retry_exhausted_screen();
     harness.desk.idle();
     assert_eq!(harness.displays.create_calls(), 2);
     assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+    assert_eq!(harness.displays.fit_of(1001), Some(requested));
 }
 
 #[test]
@@ -398,6 +408,120 @@ fn ready_screen(harness: &Harness) {
     harness.desk.set_wanted(true);
     harness.desk.idle();
     assert_eq!(harness.desk.state().screen_phase, PhoneScreenPhase::Ready);
+}
+
+fn verify_foreground(h: &Harness, key: WindowKey) {
+    *h.windows.foreground.lock().unwrap() = Some(key);
+    h.desk.verify_placement();
+    h.desk.idle();
+}
+
+#[test]
+fn follow_new_foreground_viewer_then_restore_original_on_close() {
+    for via_snug in [true, false] {
+        let h = Harness::new();
+        ready_screen(&h);
+        h.desk.set_remote(true);
+        let main = window(WindowKey::new(40, 1), Some("Chat.exe"), "chat");
+        let viewer = window(WindowKey::new(40, 2), Some("Chat.exe"), "viewer");
+        let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+        h.windows.insert_window(main.clone(), home);
+        h.desk.pull(main.clone());
+        h.desk.idle();
+        verify_foreground(&h, main.key);
+        h.windows.insert_window(viewer.clone(), home);
+        verify_foreground(&h, viewer.key);
+        assert_eq!(h.desk.state().placed.unwrap().window.key, viewer.key);
+        assert_eq!(h.windows.frame_of(main.key), Some(home));
+        if via_snug {
+            h.desk.close_placed(viewer.key.handle);
+        } else {
+            h.windows.remove(viewer.key);
+            h.desk.verify_placement();
+        }
+        h.desk.idle();
+        assert_eq!(h.desk.state().placed.unwrap().window.key, main.key);
+        assert!(!h.desk.state().list_visible);
+    }
+}
+
+#[test]
+fn follow_does_not_chain_viewers_or_steal_focus_after_switching_away() {
+    let h = Harness::new();
+    ready_screen(&h);
+    h.desk.set_remote(true);
+    let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+    let main = window(WindowKey::new(40, 1), Some("Chat.exe"), "chat");
+    let viewer = window(WindowKey::new(40, 2), Some("Chat.exe"), "viewer");
+    h.windows.insert_window(main.clone(), home);
+    h.desk.pull(main.clone());
+    h.desk.idle();
+    verify_foreground(&h, main.key);
+    h.windows.insert_window(viewer.clone(), home);
+    verify_foreground(&h, viewer.key);
+    verify_foreground(&h, viewer.key);
+    let popup = window(WindowKey::new(40, 3), Some("Chat.exe"), "other");
+    h.windows.insert_window(popup.clone(), home);
+    verify_foreground(&h, popup.key);
+    assert_eq!(h.desk.state().placed.unwrap().window.key, viewer.key);
+    h.windows.remove(viewer.key);
+    verify_foreground(&h, WindowKey::new(41, 1));
+    assert!(h.desk.state().placed.is_none());
+    assert_eq!(h.windows.frame_of(main.key), Some(home));
+}
+
+#[test]
+fn follow_replacement_does_not_reclaim_a_pre_existing_hidden_window() {
+    let h = Harness::new();
+    ready_screen(&h);
+    h.desk.set_remote(true);
+    let main = window(WindowKey::new(40, 1), Some("Chat.exe"), "chat");
+    let old = window(WindowKey::new(40, 2), Some("Chat.exe"), "previously hidden");
+    let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+    h.windows.insert_window(main.clone(), home);
+    h.windows.insert(old.key, home);
+    h.desk.pull(main.clone());
+    h.desk.idle();
+    verify_foreground(&h, main.key);
+    h.windows.insert_window(old.clone(), home);
+    verify_foreground(&h, old.key);
+    h.windows.remove(main.key);
+    h.desk.verify_placement();
+    h.desk.check_returns();
+    h.desk.idle();
+    assert!(h.desk.state().placed.is_none());
+    let next = window(WindowKey::new(40, 3), Some("Chat.exe"), "replacement");
+    h.windows.insert_window(next.clone(), home);
+    h.desk.check_returns();
+    h.desk.idle();
+    assert_eq!(h.desk.state().placed.unwrap().window.key, next.key);
+}
+
+#[test]
+fn follow_skips_old_hidden_and_unrelated_windows_and_inactive_sessions() {
+    let h = Harness::new();
+    ready_screen(&h);
+    h.desk.set_remote(true);
+    let main = window(WindowKey::new(41, 1), Some("Chat.exe"), "chat");
+    let other = window(WindowKey::new(41, 2), Some("Chat.exe"), "already open");
+    let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+    h.windows.insert_window(main.clone(), home);
+    h.windows.insert(other.key, home); // Hidden until after the foreground sample.
+    h.desk.pull(main.clone());
+    h.desk.idle();
+    verify_foreground(&h, main.key);
+    h.windows.insert_window(other.clone(), home);
+    verify_foreground(&h, other.key);
+    assert_eq!(h.desk.state().placed.unwrap().window.key, main.key);
+    for (pid, id) in [(42, 3), (41, 4), (41, 5)] {
+        if id == 4 { h.desk.show_list(); }
+        if id == 5 { h.desk.return_to_placed(); h.desk.set_remote(false); }
+        verify_foreground(&h, main.key);
+        let new = window(WindowKey::new(pid, id), Some("Chat.exe"), "new");
+        h.windows.insert_window(new.clone(), home);
+        verify_foreground(&h, new.key);
+        assert_eq!(h.desk.state().placed.unwrap().window.key, main.key);
+    }
 }
 
 fn block_close_buttons(

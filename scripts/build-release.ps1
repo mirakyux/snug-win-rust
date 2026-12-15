@@ -46,27 +46,6 @@ $ErrorActionPreference = 'Stop'
 # 辅助函数（PowerShell 按执行顺序定义，必须放在调用之前）
 # ---------------------------------------------------------------------------
 
-function Find-VcVars64 {
-    if ($env:VSINSTALLDIR) {
-        $candidate = Join-Path $env:VSINSTALLDIR 'VC\Auxiliary\Build\vcvars64.bat'
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
-    }
-    $roots = @()
-    if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles 'Microsoft Visual Studio') }
-    if (${env:ProgramFiles(x86)}) { $roots += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio') }
-
-    foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        foreach ($year in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
-            foreach ($edition in Get-ChildItem -LiteralPath $year.FullName -Directory -ErrorAction SilentlyContinue) {
-                $candidate = Join-Path $edition.FullName 'VC\Auxiliary\Build\vcvars64.bat'
-                if (Test-Path -LiteralPath $candidate) { return $candidate }
-            }
-        }
-    }
-    return $null
-}
-
 function Assert-RustSha256 {
     param(
         [Parameter(Mandatory)][string]$File,
@@ -89,6 +68,7 @@ function Assert-RustSha256 {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'application-version.ps1')
+. (Join-Path $PSScriptRoot 'msvc.ps1')
 $consistencyScript = Join-Path $PSScriptRoot 'driver-package-consistency.ps1'
 . $consistencyScript
 $driverPackageIssues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repoRoot -CheckProtocolSource)
@@ -99,7 +79,7 @@ if (-not $Exe) { $Exe = Join-Path $repoRoot 'target\release\snug.exe' }
 if (-not $OutDir) { $OutDir = Join-Path $repoRoot 'dist' }
 
 if (-not (Test-Path -LiteralPath $Exe)) {
-    throw "找不到 $Exe。先运行 cargo build --release -p snug-app --features bundled-driver"
+    throw "找不到 $Exe。先运行 pwsh -File scripts/compile-release.ps1"
 }
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null

@@ -4,6 +4,7 @@ use super::{
 };
 use snug_core::{DeviceKind, PhoneCatalog, ScreenOrientation};
 use snug_core::config::DisplayNameError;
+use crate::theme::tokens;
 
 fn display_name_field(
     ui: &mut egui::Ui,
@@ -159,6 +160,34 @@ impl SettingsWindow {
         display_name_field(ui, cfg, None, &mut self.new_screen_display_name, desktop).1
     }
 
+    pub(super) fn edit_screen_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        screen: &mut ScreenConfig,
+        desktop: bool,
+    ) -> bool {
+        let input = egui::TextEdit::singleline(&mut self.screen_name_draft);
+        let (response, save) = if desktop {
+            ui.label("名称");
+            (ui.add(input.desired_width(180.0)), egui::Button::new("保存名称"))
+        } else {
+            ui.label("名字");
+            (
+                ui.add_sized([ui.available_width(), tokens::FIELD_HEIGHT], input),
+                egui::Button::new("保存名字").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
+            )
+        };
+        let name = self.screen_name_draft.trim();
+        let can_save = !name.is_empty() && name != screen.name;
+        let clicked = ui.add_enabled(can_save, save).clicked();
+        let enter = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if can_save && (clicked || enter) {
+            screen.name = name.to_owned();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn edit_display_name(
         &mut self,
         ui: &mut egui::Ui,
@@ -184,16 +213,20 @@ impl SettingsWindow {
         false
     }
 
-    pub(super) fn add_screen_from_draft(
+    pub(super) fn confirm_add_screen(
         &mut self,
+        ui: &mut egui::Ui,
         cfg: &mut AppConfig,
-        size: ScreenResolution,
-        display_name: Option<String>,
+        display_name: Result<Option<String>, DisplayNameError>,
+        button: egui::Button<'_>,
     ) {
+        let draft = self.new_screen_resolution.resolution().zip(display_name.ok());
         let screen_count = cfg.effective_screens().len();
-        if screen_count >= ScreenConfig::LIMIT {
+        let can_add = draft.is_some() && screen_count < ScreenConfig::LIMIT;
+        if !ui.add_enabled(can_add, button).clicked() {
             return;
         }
+        let Some((size, display_name)) = draft else { return };
         let orientation = size.orientation();
         let device = self
             .new_screen_model
@@ -223,6 +256,13 @@ impl SettingsWindow {
             ScreenResolution::default_for(self.new_screen_kind.usual_orientation()),
         );
         self.adding_screen = false;
+    }
+
+    pub(super) fn remove_screen(&mut self, cfg: &mut AppConfig, id: &str) {
+        *cfg = cfg.with_screen_removed(id);
+        self.resolution_drafts.remove(id);
+        self.screen_detail = None;
+        self.confirm_delete = false;
     }
 
     pub(super) fn edit_model(&mut self, ui: &mut egui::Ui, screen: &mut ScreenConfig) -> bool {

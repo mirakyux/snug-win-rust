@@ -351,7 +351,7 @@ pub(crate) fn paint_pin_badge(ui: &egui::Ui, icon_rect: egui::Rect) {
     ui.painter().text(
         center,
         egui::Align2::CENTER_CENTER,
-        egui_phosphor::regular::CHECK,
+        crate::embedded_fonts::icons::CHECK,
         egui::FontId::proportional(8.0),
         palette.bg,
     );

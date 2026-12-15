@@ -21,12 +21,13 @@ pub(super) fn automatic_capture_trigger(
         PhoneScreenPhase::Off | PhoneScreenPhase::Ready => *already_captured = false,
         PhoneScreenPhase::Failed if !*already_captured => {
             let trigger = match state.screen_failure? {
-                PhoneScreenErrorKind::CreateFailed | PhoneScreenErrorKind::PhysicalDisplayLost => {
-                    CaptureTrigger::BuildFailed
-                }
-                PhoneScreenErrorKind::NeverOnline | PhoneScreenErrorKind::SharedSource => {
-                    CaptureTrigger::NeverOnline
-                }
+                PhoneScreenErrorKind::CreateFailed
+                | PhoneScreenErrorKind::PhysicalDisplayLost
+                | PhoneScreenErrorKind::PrimaryChanged
+                | PhoneScreenErrorKind::PhysicalIdentityUncertain => CaptureTrigger::BuildFailed,
+                PhoneScreenErrorKind::NeverOnline
+                | PhoneScreenErrorKind::TargetInactive
+                | PhoneScreenErrorKind::SharedSource => CaptureTrigger::NeverOnline,
             };
             *already_captured = true;
             return Some(trigger);
@@ -40,6 +41,7 @@ pub(super) fn automatic_capture_trigger(
 fn automatic_capture_records_one_report_until_the_screen_is_off_or_ready() {
     for failure in [
         PhoneScreenErrorKind::NeverOnline,
+        PhoneScreenErrorKind::TargetInactive,
         PhoneScreenErrorKind::SharedSource,
     ] {
         let mut captured = false;

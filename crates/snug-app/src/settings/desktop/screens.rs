@@ -1,5 +1,5 @@
 use super::super::{
-    phone_screen_mode_controls, screen_list_row, screen_resolution_editor, screen_spec_text,
+    phone_screen_mode_controls, screen_list_row, screen_spec_text,
     AppConfig, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig, SettingsAction,
     SettingsTab, SettingsWindow, egui,
 };
@@ -207,7 +207,7 @@ impl SettingsWindow {
                 "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。"
             ).small().weak());
             ui.add_space(tokens::SPACE_S);
-            self.desktop_windows_behavior_controls(ui, cfg);
+            self.windows_behavior_controls(ui, cfg);
         });
         self.show_windows_primary_status(ui);
     }
@@ -257,22 +257,6 @@ impl SettingsWindow {
             });
     }
 
-    fn desktop_windows_behavior_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        if cfg.phone_screen_mode() == snug_core::PhoneScreenMode::Always {
-            ui.checkbox(
-                &mut cfg.keep_windows_between_sessions,
-                "远控断开后，将窗口留在当前虚拟屏",
-            );
-        }
-        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
-        ui.checkbox(
-            &mut cfg.phone_safe_area,
-            "下次建屏时避让竖屏手机刘海和底部工具栏",
-        )
-        .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
-        self.windows_primary_controls(ui, cfg);
-    }
-
     fn desktop_edit_screen(
         &mut self,
         ui: &mut egui::Ui,
@@ -283,51 +267,14 @@ impl SettingsWindow {
         let mut changed = false;
         ui.push_id(("desktop-screen-editor", &id), |ui| {
             ui.label(egui::RichText::new("屏幕名称与识别").strong());
-            ui.horizontal_wrapped(|ui| {
-                ui.label("名称");
-                let name = ui.add(
-                    egui::TextEdit::singleline(&mut self.screen_name_draft).desired_width(180.0),
-                );
-                let trimmed = self.screen_name_draft.trim();
-                let enter =
-                    name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let can_save = !trimmed.is_empty() && trimmed != screen.name;
-                if ui
-                    .add_enabled(can_save, egui::Button::new("保存名称"))
-                    .clicked()
-                    || can_save && enter
-                {
-                    screen.name = trimmed.to_string();
-                    changed = true;
-                }
-            });
+            changed |= ui.horizontal_wrapped(|ui| {
+                self.edit_screen_name(ui, &mut screen, true)
+            }).inner;
             changed |= self.edit_display_name(ui, cfg, &mut screen, true);
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
             ui.add_space(tokens::SPACE_M);
-            ui.label(egui::RichText::new("方向与使用模式").strong());
-            changed |= super::super::screen_behavior_controls(ui, &mut screen);
-            ui.add_space(tokens::SPACE_S);
-            ui.label(egui::RichText::new("设备型号").strong());
-            changed |= self.edit_model(ui, &mut screen);
-
-            let draft = self
-                .resolution_drafts
-                .entry(id.clone())
-                .or_insert_with(|| ResolutionDraft::from_screen(&screen));
-            changed |= screen_resolution_editor(
-                ui,
-                draft,
-                &mut screen,
-                self.status.failed_resolution_screens.contains(&id),
-                &mut self.actions,
-                &mut self.resolution_reset_notice,
-                tokens::SETTINGS_ROW_TARGET,
-                self.status.rustdesk_viewport,
-            );
+            self.edit_screen_options(ui, cfg, &mut screen, changed, tokens::SETTINGS_ROW_TARGET);
         });
-        if changed {
-            *cfg = cfg.with_screen_updated(&id, |_| screen.clone());
-        }
         Self::add_other_direction(ui, cfg, &screen);
 
         ui.add_space(tokens::SPACE_XS);
@@ -335,10 +282,7 @@ impl SettingsWindow {
             ui.label("删除这块屏？屏幕会撤除，应用窗口归位。");
             ui.horizontal_wrapped(|ui| {
                 if ui.button("确认删除").clicked() {
-                    *cfg = cfg.with_screen_removed(&id);
-                    self.resolution_drafts.remove(&id);
-                    self.screen_detail = None;
-                    self.confirm_delete = false;
+                    self.remove_screen(cfg, &id);
                 }
                 if ui.button("取消").clicked() {
                     self.confirm_delete = false;
@@ -378,20 +322,8 @@ impl SettingsWindow {
         let display_name = self.new_display_name_field(ui, cfg, true);
         desktop_resolution(ui, &mut self.new_screen_resolution);
         self.new_model_controls(ui, tokens::SETTINGS_ROW_TARGET);
-        let resolution = self.new_screen_resolution.resolution();
-        let count = cfg.effective_screens().len();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    count < ScreenConfig::LIMIT && resolution.is_some() && display_name.is_ok(),
-                    egui::Button::new("确认添加"),
-                )
-                .clicked()
-                && let Some(resolution) = resolution
-                && let Ok(display_name) = display_name
-            {
-                self.add_screen_from_draft(cfg, resolution, display_name);
-            }
+            self.confirm_add_screen(ui, cfg, display_name, egui::Button::new("确认添加"));
             if ui.button("取消").clicked() {
                 self.select_tab(SettingsTab::Screens);
             }

@@ -1,9 +1,33 @@
 # 体积预算
 
-单文件、零运行时依赖是本项目的一条硬要求（C# 原版要装 .NET 运行时）。
-原版发版包也就几 MB，我们**不能**变成几十 MB 的那种"Rust 大块头"。
+Windows x64 版交付一个内嵌驱动的 `snug.exe`，无需另装运行库。更新 ZIP 只包含同一个 EXE。
 
-## 当前实测
+## 发布预算和当前实测
+
+`scripts/preflight.ps1` 按整个 EXE 的字节数检查，包含驱动、清单和签名。超过 **10 MiB** 提醒检查新增依赖和资源，默认上限仍为 **12 MiB**（12,582,912 B）。预检还会检查是否嵌入了完整未压缩的机型 JSON 或本机 Cargo、Snug 源码盘符路径。
+
+| Windows x64 构建 | 含驱动 EXE | 更新 ZIP |
+| --- | ---: | ---: |
+| v2026.12.15 已签名发布版 | 10,648,840 B（10.16 MiB） | 5,373,170 B（5.12 MiB） |
+| 2026-12-15 本地 dev 候选，EXE 未签名 | 10,091,008 B（9.62 MiB） | 5,169,400 B（4.93 MiB） |
+
+两行来自不同代码版本，包含签名差异。以 v2026.12.15 源码单独对照，保持 `opt-level = "s"`，只裁剪图标就使未签名 EXE 从 10,647,040 B 降到 10,163,712 B，减少 472 KiB。
+
+## 添加 Phosphor 图标
+
+1. 在 [embedded_fonts.rs](../crates/snug-app/src/embedded_fonts.rs) 的 `phosphor_icons!` 清单加上 Regular 图标名，例如 `HOUSE`。
+2. 在界面里通过 `crate::embedded_fonts::icons::HOUSE` 引用。清单同时生成图标常量和字体子集，漏加会导致编译报错。直接引用上游常量会绕过这项检查。
+3. 运行 `cargo test --locked -p snug-app embedded_fonts`，检查清单中的字形是否全部来自 Phosphor。
+
+当前 16 个图标共用一份 5,336 B 的子集，原 Regular 字体为 488,636 B。若引入 Fill、Bold 等不同风格，需单独注册字体子集并显式选择字体族，避免相同码位显示为 Regular。
+
+## 更新机型库与构建路径
+
+直接维护 [phone-models.json](../assets/phone-models.json)。`snug-core/build.rs` 在构建时压缩并逐字节检查解压结果。当前 853 个机型的 JSON 从 63,206 B 压至 11,068 B。首次读取内置机型库时解压一次，和外部文件共用原有 JSON 解析与校验逻辑。
+
+本地发版和 GitHub Release 使用 [compile-release.ps1](../scripts/compile-release.ps1)。它将工作区和 Cargo 源码路径映射为短前缀，保留 crate、文件名和行号供排错。若产物中仍出现源码绝对路径，检查环境变量 `RUSTFLAGS` 或 `CARGO_ENCODED_RUSTFLAGS` 是否覆盖了项目配置。
+
+## 2026 年 11 月的测量记录
 
 | 项 | 大小 | 时间 |
 | --- | --- | --- |
@@ -11,7 +35,7 @@
 | 基线 `dist/snug.exe`（字体原样、ICO 运行时解码，`opt-level = "s"`） | 9,377,280 B（8.94 MiB） | 2026-11-20 |
 | `dist/Snug-v1.3.0-win-x64-selfcontained.zip`（本轮） | 6,193,339 B（5.91 MiB） | 2026-11-21 |
 
-用户要求仅交付一个内含驱动的 exe。驱动安装包 3,267,304 B 和安装脚本直接内嵌，
+当时的驱动安装包 3,267,304 B 和安装脚本直接内嵌，
 正常安装结束后清理临时释放的文件；不再要求随附 `driver\` 目录。
 自动更新 zip 仅包含相同的 `snug.exe`，保留 zip 是为了兼容更新器。
 
@@ -24,17 +48,7 @@
 → 8.74 MiB（按单文件交付要求，内嵌原版驱动包、安装脚本与完整机型库）
 → 8.45 MiB（无损压缩字体、预生成托盘 RGBA）。
 
-> 注意：`target/release/snug.exe` 正在运行时无法被覆盖，release 构建会报
-> `failed to remove file`。要么先退出程序，要么用独立目录验证：
-> `cargo build --release -p snug-app --offline --target-dir target\release-check`。
-
-## 预算
-
-**含驱动单 exe 上限 12 MiB（12,582,912 B）**：保留原应用部分 8 MiB 预算，
-另给内嵌驱动 4 MiB 预算。原先的 8 MiB 仅对应驱动在 exe 外的交付形式。
-发版脚本会打印尺寸；CI/本地发版前对一眼这个数。
-
-## 已经做的
+### 编译配置
 
 `Cargo.toml` 的 release profile：
 
@@ -55,13 +69,12 @@ strip = "symbols"    # 符号不进二进制
 
 依赖侧：
 
-- `image` 只开 `png` + `ico` 两个 feature（栅格化 App 图标、托盘图标用）
 - `windows` crate 按需开 feature，没有整包
 - HTTP 走系统 `curl.exe` 子进程，不链 libcurl
 - 截图 PNG 用自写的 stored deflate，不引压缩库
 - COM/UIA/管道都是 `windows` crate 直接调，没有额外封装库
 
-## 资源优化与测量边界
+### 资源优化与测量边界
 
 四份字体的完整字节与 SHA-256 固定；生成时用 Windows Compression API XPRESS_HUFF 无损压缩，
 运行时校验原哈希后恢复到 epaint，原字形、face index、tweaks 和 fallback 顺序均保持。
@@ -80,11 +93,13 @@ app 不再直接依赖 `image`，但 eframe 的 PNG 剪贴板路径仍会经传�
 为 260.14 μs/帧，`z` 为 279.75 μs/帧，约慢 7.5%。这个探针不是完整真机交互验收，
 所以默认仍保留 `s`；`z` 只作为明确追求体积时的实验配置。
 
-## 怎么量
+## 本地验证
+
+若默认产物正在运行，可以用 [发布说明](release.md#本地构建) 中的独立输出目录。需要签名时，在编译完成后、打包前签名。
 
 ```powershell
 pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
-cargo build --release -p snug-app --offline --features bundled-driver
+pwsh -File scripts/compile-release.ps1 --offline
 (Get-Item target\release\snug.exe).Length
 ```
 

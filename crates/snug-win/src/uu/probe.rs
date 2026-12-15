@@ -4,38 +4,16 @@ use snug_core::session::ControllerTable;
 
 use super::gpu_encoding::sample_video_encode;
 use super::{ControllerDiagnosis, TcpRow, UuProbe, is_streamer_log_name, parse_tcp_rows};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_ALL};
-use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-};
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
 };
-use windows::core::{BOOL, PWSTR};
-
-use crate::wide::from_wide;
+use windows::core::BOOL;
 
 /// 真机只读探测。
 pub struct WinProbe;
-
-fn process_image_path(pid: i32) -> Option<String> {
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
-        let mut buffer = [0u16; 1024];
-        let mut length = buffer.len() as u32;
-        let result = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(buffer.as_mut_ptr()),
-            &mut length,
-        );
-        let _ = CloseHandle(handle);
-        result.ok()?;
-        Some(from_wide(&buffer[..length as usize]))
-    }
-}
 
 /// `EnumWindows` 回调收集某个 pid 的可见窗口；`large_only` 时要求大于 10×10。
 unsafe extern "system" fn collect_windows(window: HWND, lparam: LPARAM) -> BOOL {
@@ -176,7 +154,7 @@ impl UuProbe for WinProbe {
 
     fn server_log_dir(&self, server_pid: i32) -> Option<String> {
         let mut candidates = Vec::new();
-        if let Some(exe) = process_image_path(server_pid)
+        if let Some(exe) = crate::process::image_path(server_pid)
             && let Some(dir) = std::path::Path::new(&exe).parent()
         {
             candidates.push(dir.join("log"));

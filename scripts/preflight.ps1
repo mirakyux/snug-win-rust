@@ -10,7 +10,7 @@
       0. PE 子系统为 Windows GUI，启动不分配控制台；
       1. 版本：exe 资源里的 FileVersion/ProductVersion 与根 Cargo.toml 的
          [workspace.package] version 的对外日期版本一致（小版本为 0 时省略）；
-      2. 体积：应用 8 MiB + 内嵌驱动 4 MiB，总预算 12 MiB；
+      2. 含驱动 EXE 超过 10 MiB 提醒，默认上限 12 MiB，同时检查构建路径和机型库；
       3. 清单：requestedExecutionLevel = asInvoker（GUI/更新普通权限，驱动任务单独 UAC）；
          顺带核对 PerMonitorV2 / longPathAware / activeCodePage=UTF-8；
       4. 依赖：dumpbin /dependents 里只有系统 DLL（零运行时依赖的实证，
@@ -31,8 +31,8 @@
 param(
     # 要检查的 exe（默认 dist 用的那个 target\release\snug.exe）。
     [string]$Exe,
-    # 允许的体积上限（字节）：应用 8 MiB + 内嵌驱动 4 MiB。
-    [long]$MaxBytes = 12582912,
+    # 按交付的整个 EXE 计，包含驱动和签名。
+    [long]$MaxBytes = 12MB,
     # 发行包目录。
     [string]$DistDir,
     # 期望固化在 exe 里的更新源（`owner/name`）；给了才检查这一项。
@@ -44,6 +44,7 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'application-version.ps1')
+. (Join-Path $PSScriptRoot 'msvc.ps1')
 . (Join-Path $PSScriptRoot 'driver-package-consistency.ps1')
 if (-not $Exe) { $Exe = Join-Path $repoRoot 'target\release\snug.exe' }
 if (-not $DistDir) { $DistDir = Join-Path $repoRoot 'dist' }
@@ -70,26 +71,6 @@ function Get-StreamSha256([System.IO.Stream]$stream) {
 # 工具定位：dumpbin 来自 VS，mt 来自 Windows SDK
 # ---------------------------------------------------------------------------
 
-function Find-VcVars64 {
-    if ($env:VSINSTALLDIR) {
-        $candidate = Join-Path $env:VSINSTALLDIR 'VC\Auxiliary\Build\vcvars64.bat'
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
-    }
-    $roots = @()
-    if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles 'Microsoft Visual Studio') }
-    if (${env:ProgramFiles(x86)}) { $roots += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio') }
-    foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root)) { continue }
-        foreach ($year in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
-            foreach ($edition in Get-ChildItem -LiteralPath $year.FullName -Directory -ErrorAction SilentlyContinue) {
-                $candidate = Join-Path $edition.FullName 'VC\Auxiliary\Build\vcvars64.bat'
-                if (Test-Path -LiteralPath $candidate) { return $candidate }
-            }
-        }
-    }
-    return $null
-}
-
 # 在 vcvars 环境里跑一条命令，返回 Combined 输出（失败返回 $null）。
 function Invoke-InVcVars {
     param(
@@ -109,7 +90,7 @@ function Invoke-InVcVars {
 
 Head '== 产物 =='
 if (-not (Test-Path -LiteralPath $Exe)) {
-    Fail "找不到 $Exe（先构建：cargo build --release -p snug-app --offline）"
+    Fail "找不到 $Exe，请先运行 pwsh -File scripts/compile-release.ps1"
     Write-Host ''
     Write-Host '自检终止：产物不存在。' -ForegroundColor Red
     exit 1
@@ -183,6 +164,24 @@ if ($exeInfo.Length -gt $MaxBytes) {
 } else {
     $percent = [math]::Round($exeInfo.Length * 100.0 / $MaxBytes, 1)
     Pass ("{0:N0} B，占预算 {1}%" -f $exeInfo.Length, $percent)
+    if ($exeInfo.Length -gt 10MB) {
+        Write-Warning 'EXE 超过 10 MiB。请对照 docs/size-budget.md 检查新增依赖和内嵌资源。'
+    }
+}
+
+# 识别其他机器编译的产物，保留 Windows 字体、系统工具等运行时路径。
+$sourceRoot = '(?:registry[\\/]src|git[\\/]checkouts|crates[\\/]snug-(?:core|app|win))[\\/]'
+if ($exeContent -match ('[a-z]:[\\/](?:[^\\/:*?"<>|\x00-\x1f]+[\\/])*' + $sourceRoot)) {
+    Fail 'EXE 含本机源码绝对路径，请用 scripts/compile-release.ps1 编译并检查 RUSTFLAGS'
+} else {
+    Pass '未发现 Cargo 或 Snug 源码的本机盘符路径'
+}
+
+$catalog = [IO.File]::ReadAllBytes((Join-Path $repoRoot 'assets/phone-models.json'))
+if ($exeContent.Contains([Text.Encoding]::Latin1.GetString($catalog), [StringComparison]::Ordinal)) {
+    Fail 'EXE 仍含未压缩的完整机型库'
+} else {
+    Pass '未发现未压缩的完整机型库'
 }
 
 # ---------------------------------------------------------------------------

@@ -246,11 +246,11 @@ impl SettingsTab {
     }
 }
 
-/// `show()` 的返回值。`Changed` 表示这一帧用户改了配置，app 层应当保存。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 只在提交编辑时交回原配置，供调用方同步其他窗口或回滚。
+#[derive(Debug, PartialEq)]
 pub enum SettingsOutcome {
     Idle,
-    Changed,
+    Changed(Box<AppConfig>),
     CloseRequested,
 }
 
@@ -281,8 +281,6 @@ pub enum SettingsAction {
     OpenRepository,
     /// 以管理员身份重启（C# `OnRestartElevated`）。
     RestartElevated,
-    /// 手势配置变了，钩子要按新配置重新接管（C# 里是 `SetGesturesEnabled` 等四个 setter）。
-    ApplyGestureSettings,
     /// 首页的「进入手机屏」（C# `HeroReentryBtn` → `ReenterScreen`）。
     ReenterScreen,
     /// 首页的「预览界面」（C# `OpenScreenPreview`）。
@@ -478,12 +476,7 @@ pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
     if before.phone != after.phone || before.zoom_steps != after.zoom_steps || before.tablet_zoom_steps != after.tablet_zoom_steps {
         return ChangeImpact::RebuildPhoneScreen;
     }
-    if before.gestures != after.gestures
-        || before.gesture_scroll != after.gesture_scroll
-        || before.gesture_long_press_right_click != after.gesture_long_press_right_click
-        || before.copy_after_selection != after.copy_after_selection
-        || before.gestures_injected_only != after.gestures_injected_only
-    {
+    if gestures_changed(before, after) {
         return ChangeImpact::ReloadGestures;
     }
     if before.screenshot != after.screenshot {
@@ -494,6 +487,14 @@ pub fn classify_change(before: &AppConfig, after: &AppConfig) -> ChangeImpact {
     }
     // 手机屏显示模式和自动更新检查在运行中生效。
     ChangeImpact::None
+}
+
+pub(crate) fn gestures_changed(before: &AppConfig, after: &AppConfig) -> bool {
+    before.gestures != after.gestures
+        || before.gesture_scroll != after.gesture_scroll
+        || before.gesture_long_press_right_click != after.gesture_long_press_right_click
+        || before.copy_after_selection != after.copy_after_selection
+        || before.gestures_injected_only != after.gestures_injected_only
 }
 
 /// 供界面显示的“你需要做什么”提示；`None` 表示无需打扰用户。
@@ -1380,8 +1381,7 @@ impl SettingsWindow {
 
         if !self.read_only && edited != *cfg {
             self.last_hint = change_hint(classify_change(cfg, &edited));
-            *cfg = edited;
-            return SettingsOutcome::Changed;
+            return SettingsOutcome::Changed(Box::new(std::mem::replace(cfg, edited)));
         }
         SettingsOutcome::Idle
     }
@@ -1610,16 +1610,6 @@ impl SettingsWindow {
         }
         ui.label(egui::RichText::new(description).small().weak());
         response.changed()
-    }
-
-    fn labeled_checkbox_enabled(
-        ui: &mut egui::Ui,
-        enabled: bool,
-        checked: &mut bool,
-        title: &str,
-        description: &str,
-    ) -> bool {
-        ui.add_enabled_ui(enabled, |ui| Self::labeled_checkbox(ui, checked, title, description)).inner
     }
 
     /// 一张卡片（C# bento 首页的 `Border` 卡片）：标题小字 + 内容。
@@ -1942,21 +1932,28 @@ impl SettingsWindow {
                     .weak(),
             );
             ui.add_space(tokens::SPACE_S);
-            if cfg.phone_screen_mode() == PhoneScreenMode::Always {
-                ui.checkbox(
-                    &mut cfg.keep_windows_between_sessions,
-                    "远控断开后，将窗口留在当前虚拟屏",
-                );
-            }
-            ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
-            ui.checkbox(&mut cfg.phone_safe_area, "下次建屏时避让竖屏手机刘海和底部工具栏")
-                .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
-            self.windows_primary_controls(ui, cfg);
+            self.windows_behavior_controls(ui, cfg);
         });
         self.editing_controls(ui);
         self.show_windows_primary_status(ui);
         self.screen_session_actions(ui);
         self.page_footer(ui, cfg);
+    }
+
+    fn windows_behavior_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
+        if cfg.phone_screen_mode() == PhoneScreenMode::Always {
+            ui.checkbox(
+                &mut cfg.keep_windows_between_sessions,
+                "远控断开后，将窗口留在当前虚拟屏",
+            );
+        }
+        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
+        ui.checkbox(
+            &mut cfg.phone_safe_area,
+            "下次建屏时避让竖屏手机刘海和底部工具栏",
+        )
+        .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
+        self.windows_primary_controls(ui, cfg);
     }
 
     fn show_windows_display_scale(&mut self, ui: &mut egui::Ui, use_uu_super_screen: bool) {
@@ -2055,6 +2052,38 @@ impl SettingsWindow {
         if let Some(message) = message { ui.weak(message); }
     }
 
+    fn edit_screen_options(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut AppConfig,
+        screen: &mut ScreenConfig,
+        mut changed: bool,
+        target_height: f32,
+    ) {
+        ui.label(egui::RichText::new("方向与使用模式").strong());
+        changed |= screen_behavior_controls(ui, screen);
+        ui.add_space(tokens::SPACE_S);
+        ui.label(egui::RichText::new("设备型号").strong());
+        changed |= self.edit_model(ui, screen);
+        let draft = self
+            .resolution_drafts
+            .entry(screen.id.clone())
+            .or_insert_with(|| ResolutionDraft::from_screen(screen));
+        changed |= screen_resolution_editor(
+            ui,
+            draft,
+            screen,
+            self.status.failed_resolution_screens.contains(&screen.id),
+            &mut self.actions,
+            &mut self.resolution_reset_notice,
+            target_height,
+            self.status.rustdesk_viewport,
+        );
+        if changed {
+            *cfg = cfg.with_screen_updated(&screen.id, |_| screen.clone());
+        }
+    }
+
     fn page_screen_detail(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, id: &str) {
         self.editing_controls(ui);
         let on_screen = self.on_screen_detail.as_deref() == Some(id);
@@ -2086,53 +2115,13 @@ impl SettingsWindow {
         ui.add_space(12.0);
         let mut changed = false;
         if !on_screen {
-            ui.label("名字");
-            let name_response = ui.add_sized(
-                [ui.available_width(), tokens::FIELD_HEIGHT],
-                egui::TextEdit::singleline(&mut self.screen_name_draft),
-            );
-            let save_name = ui
-                .add_enabled(
-                    !self.screen_name_draft.trim().is_empty(),
-                    egui::Button::new("保存名字").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
-                )
-                .clicked()
-                || (name_response.lost_focus()
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            if save_name && !self.screen_name_draft.trim().is_empty() {
-                let name = self.screen_name_draft.trim();
-                if screen.name != name {
-                    screen.name = name.to_string();
-                    changed = true;
-                }
-            }
+            changed |= self.edit_screen_name(ui, &mut screen, false);
             changed |= self.edit_display_name(ui, cfg, &mut screen, false);
             ui.add_space(8.0);
             changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
         }
         ui.add_space(12.0);
-        ui.label(egui::RichText::new("方向与使用模式").strong());
-        changed |= screen_behavior_controls(ui, &mut screen);
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new("设备型号").strong());
-        changed |= self.edit_model(ui, &mut screen);
-        let draft = self
-            .resolution_drafts
-            .entry(screen.id.clone())
-            .or_insert_with(|| ResolutionDraft::from_screen(&screen));
-        changed |= screen_resolution_editor(
-            ui,
-            draft,
-            &mut screen,
-            self.status.failed_resolution_screens.iter().any(|failed| failed == id),
-            &mut self.actions,
-            &mut self.resolution_reset_notice,
-            tokens::TOUCH_TARGET,
-            self.status.rustdesk_viewport,
-        );
-        if changed {
-            *cfg = cfg.with_screen_updated(id, |_| screen.clone());
-        }
+        self.edit_screen_options(ui, cfg, &mut screen, changed, tokens::TOUCH_TARGET);
         if !on_screen {
             Self::add_other_direction(ui, cfg, &screen);
             ui.add_space(tokens::SPACE_L);
@@ -2144,10 +2133,7 @@ impl SettingsWindow {
                         .add(egui::Button::new("确认删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                         .clicked()
                     {
-                        *cfg = cfg.with_screen_removed(id);
-                        self.resolution_drafts.remove(id);
-                        self.screen_detail = None;
-                        self.confirm_delete = false;
+                        self.remove_screen(cfg, id);
                     }
                     if ui
                         .add(egui::Button::new("取消删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
@@ -2234,19 +2220,9 @@ impl SettingsWindow {
         );
         let display_name = self.new_display_name_field(ui, cfg, false);
         ui.add_space(12.0);
-        let can_add = cfg.effective_screens().len() < ScreenConfig::LIMIT
-            && self.new_screen_resolution.resolution().is_some() && display_name.is_ok();
-        if ui
-            .add_enabled(
-                can_add,
-                egui::Button::new("确认添加").min_size(egui::vec2(ui.available_width(), tokens::TOUCH_TARGET)),
-            )
-            .clicked()
-            && let Some(resolution) = self.new_screen_resolution.resolution()
-            && let Ok(display_name) = display_name
-        {
-            self.add_screen_from_draft(cfg, resolution, display_name);
-        }
+        let add = egui::Button::new("确认添加")
+            .min_size(egui::vec2(ui.available_width(), tokens::TOUCH_TARGET));
+        self.confirm_add_screen(ui, cfg, display_name, add);
     }
 
     fn screen_session_actions(&mut self, ui: &mut egui::Ui) {
@@ -2296,24 +2272,19 @@ impl SettingsWindow {
     fn page_gestures(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         Self::card(ui, "触控手势", |ui| {
             self.editing_controls(ui);
-            if Self::labeled_checkbox(
+            Self::labeled_checkbox(
                 ui,
                 &mut cfg.gestures,
                 "开启触控手势",
                 "将滑动、长按转换为桌面滚动、选字拖拽和右键。",
-            ) {
-                self.actions.push(SettingsAction::ApplyGestureSettings);
-            }
+            );
             ui.add_space(tokens::SPACE_XS);
-            let mut screenshot = cfg.screenshot;
-            if Self::labeled_checkbox(
+            Self::labeled_checkbox(
                 ui,
-                &mut screenshot,
+                &mut cfg.screenshot,
                 "显示截图按钮",
                 "截取当前窗口，可继续裁剪或复制。",
-            ) {
-                cfg.screenshot = screenshot;
-            }
+            );
         });
         ui.add_space(tokens::SPACE_S);
         Self::card(ui, "字号放大", |ui| {
@@ -2326,43 +2297,33 @@ impl SettingsWindow {
         // controls, so keep them available without crowding the first screen.
         ui.collapsing("Windows 专属手势选项", |ui| {
             self.editing_controls(ui);
-            let enabled = cfg.gestures;
-            if Self::labeled_checkbox_enabled(
+            if !cfg.gestures {
+                ui.disable();
+            }
+            Self::labeled_checkbox(
                 ui,
-                enabled,
                 &mut cfg.gesture_scroll,
                 "单指滑动转为平滑滚动与 60fps 惯性",
                 "长按半秒后拖动可划选；浏览器标签栏仍可直接点击。",
-            ) {
-                self.actions.push(SettingsAction::ApplyGestureSettings);
-            }
-            if Self::labeled_checkbox_enabled(
+            );
+            Self::labeled_checkbox(
                 ui,
-                enabled,
                 &mut cfg.copy_after_selection,
                 "划选后显示复制、粘贴、删除操作条",
                 "终端用 Ctrl+Shift+C / V；删除用 Backspace。",
-            ) {
-                self.actions.push(SettingsAction::ApplyGestureSettings);
-            }
-            if Self::labeled_checkbox_enabled(
+            );
+            Self::labeled_checkbox(
                 ui,
-                enabled,
                 &mut cfg.gesture_long_press_right_click,
                 "长按松开触发鼠标右键",
                 "终端内可关闭，避免右键粘贴。",
-            ) {
-                self.actions.push(SettingsAction::ApplyGestureSettings);
-            }
-            if Self::labeled_checkbox_enabled(
+            );
+            Self::labeled_checkbox(
                 ui,
-                enabled,
                 &mut cfg.gestures_injected_only,
                 "仅接管 UU 注入的触控事件",
                 "本机物理鼠标仍可正常点击和拖拽。",
-            ) {
-                self.actions.push(SettingsAction::ApplyGestureSettings);
-            }
+            );
         });
         self.page_footer(ui, cfg);
     }
@@ -2424,9 +2385,13 @@ impl SettingsWindow {
             let message = match (failure, self.status.screen_retry_exhausted) {
                 (PhoneScreenErrorKind::NeverOnline, false) => "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
                 (PhoneScreenErrorKind::NeverOnline, true) => "虚拟屏未上线，已停止自动重试。",
+                (PhoneScreenErrorKind::TargetInactive, false) => "Windows 已识别虚拟屏，但尚未扩展桌面。Snug 将自动重试。",
+                (PhoneScreenErrorKind::TargetInactive, true) => "Windows 已识别虚拟屏，但尚未扩展桌面。已停止自动重试。",
                 (PhoneScreenErrorKind::SharedSource, false) => "Windows 将手机屏与其他显示目标设为共享桌面源，尚未成为独立扩展屏。Snug 将自动重试。",
                 (PhoneScreenErrorKind::SharedSource, true) => "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。",
-                (PhoneScreenErrorKind::PhysicalDisplayLost, _) => "实体屏持续离线或主屏已改变。请核对显示设置后手动重试。",
+                (PhoneScreenErrorKind::PhysicalDisplayLost, _) => "原有实体屏已离开桌面。请确认连接和显示设置后手动重试。",
+                (PhoneScreenErrorKind::PrimaryChanged, _) => "主显示器已改变。请核对 Windows 主显示器设置后手动重试。",
+                (PhoneScreenErrorKind::PhysicalIdentityUncertain, _) => "无法确认原有实体屏的身份。请核对显示设置后手动重试。",
                 (PhoneScreenErrorKind::CreateFailed, false) => "虚拟屏创建失败，Snug 将自动重试。",
                 (PhoneScreenErrorKind::CreateFailed, true) => "虚拟屏创建失败，已停止自动重试。",
             };
@@ -2754,6 +2719,10 @@ mod tests {
     fn display_diagnostics_offers_manual_creation_after_automatic_retries_stop() {
         for (failure, message) in [
             (PhoneScreenErrorKind::NeverOnline, "虚拟屏未上线，已停止自动重试。"),
+            (PhoneScreenErrorKind::TargetInactive, "Windows 已识别虚拟屏，但尚未扩展桌面。已停止自动重试。"),
+            (PhoneScreenErrorKind::PhysicalDisplayLost, "原有实体屏已离开桌面。请确认连接和显示设置后手动重试。"),
+            (PhoneScreenErrorKind::PrimaryChanged, "主显示器已改变。请核对 Windows 主显示器设置后手动重试。"),
+            (PhoneScreenErrorKind::PhysicalIdentityUncertain, "无法确认原有实体屏的身份。请核对显示设置后手动重试。"),
             (PhoneScreenErrorKind::SharedSource, "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。"),
         ] {
             let ctx = egui::Context::default();
@@ -4372,13 +4341,16 @@ mod tests {
         assert_eq!(window.last_hint, None);
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_label(&ctx, &output, "交互", &mut window, &mut cfg);
-        let before = (cfg.gestures, cfg.zoom_steps, cfg.tablet_zoom_steps);
+        let before = cfg.clone();
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_label(&ctx, &output, "开启触控手势", &mut window, &mut cfg);
+        assert_eq!(classify_change(&before, &cfg), ChangeImpact::ReloadGestures);
+        assert!(window.take_actions().is_empty(), "手势变化已由配置提交处理，不能再排队");
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_id(&ctx, &output, touch_zoom_control_id("phone", "plus"), &mut window, &mut cfg);
-        assert_eq!((cfg.gestures, cfg.zoom_steps, cfg.tablet_zoom_steps), (!before.0, before.1 + 1, before.2));
-        assert_eq!(window.take_actions(), vec![SettingsAction::ApplyGestureSettings]);
+        assert_eq!((cfg.gestures, cfg.zoom_steps, cfg.tablet_zoom_steps),
+            (!before.gestures, before.zoom_steps + 1, before.tablet_zoom_steps));
+        assert!(window.take_actions().is_empty());
         let output = settle_settings(&ctx, &mut window, &mut cfg);
         click_settings_label(&ctx, &output, "通用", &mut window, &mut cfg);
         assert_eq!(window.tab(), SettingsTab::Home);
@@ -4769,9 +4741,10 @@ mod tests {
         let before = standard();
         let mut after = before.clone();
         after.screenshot = true;
-        after.gestures = false;
+        after.gestures = !before.gestures;
         after.zoom_steps = 3;
         assert_eq!(classify_change(&before, &after), ChangeImpact::RebuildPhoneScreen);
+        assert!(gestures_changed(&before, &after));
     }
 
     #[test]
