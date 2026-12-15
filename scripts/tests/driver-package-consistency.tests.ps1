@@ -81,6 +81,44 @@ try {
         if ($issues.Count -ne 0) { throw ($issues -join '；') }
     }
 
+    Test-Case 'only a pinned change to the test-only IPC mock can reuse the signed source tree' {
+        $src = Join-Path $root 'driver-ipc/src'
+        $mock = Join-Path $src 'mock.rs'
+        $lib = Join-Path $src 'lib.rs'
+        $null = [IO.Directory]::CreateDirectory($src)
+        try {
+            [IO.File]::WriteAllText($lib, "#[cfg(test)]`nmod mock;")
+            [IO.File]::WriteAllText($mock, 'old mock')
+            $pins = @{
+                releaseArchiveSha256 = 'A' * 64
+                releaseSourceTreeSha256 = Get-DriverSourceTreeSha256 -SourceRoot $root
+                releaseIpcMockSha256 = (Get-FileHash -LiteralPath $mock -Algorithm SHA256).Hash
+            }
+            [IO.File]::WriteAllText($mock, 'new mock')
+            $pins.sourceTreeSha256 = Get-DriverSourceTreeSha256 -SourceRoot $root
+            Assert-DriverPackageReleasePin -Lock $pins -SourceRoot $root
+            $invalid = $pins.Clone()
+            $invalid.releaseIpcMockSha256 = '0' * 64
+            Assert-Throws '源码树不一致' { Assert-DriverPackageReleasePin -Lock $invalid -SourceRoot $root }
+            $invalid.Remove('releaseIpcMockSha256')
+            Assert-Throws '源码树不一致' { Assert-DriverPackageReleasePin -Lock $invalid -SourceRoot $root }
+            [IO.File]::WriteAllText($mock, 'unapproved mock')
+            Assert-Throws 'SHA-256 与 source.lock.json 不一致' {
+                Assert-DriverPackageReleasePin -Lock $pins -SourceRoot $root
+            }
+            [IO.File]::WriteAllText($lib, 'mod mock;')
+            $pins.sourceTreeSha256 = Get-DriverSourceTreeSha256 -SourceRoot $root
+            Assert-Throws '源码树不一致' {
+                Assert-DriverPackageReleasePin -Lock $pins -SourceRoot $root
+            }
+        } finally {
+            [IO.File]::Delete($mock)
+            [IO.File]::Delete($lib)
+            [IO.Directory]::Delete($src)
+            [IO.Directory]::Delete((Split-Path -Parent $src))
+        }
+    }
+
     Test-Case 'missing release approval is rejected' {
         $lock.releaseArchiveSha256 = $null
         $lock.releaseSourceTreeSha256 = $null
@@ -179,7 +217,6 @@ try {
     if ($SignedArchive) {
         $signedLock = Read-DriverSourceLock -RepositoryRoot $repo
         $signedLock.releaseArchiveSha256 = (Get-FileHash -LiteralPath $SignedArchive -Algorithm SHA256).Hash
-        $signedLock.releaseSourceTreeSha256 = $signedLock.sourceTreeSha256
         $signedLock.Remove('releaseSignaturePolicy')
         $signedLock.Remove('releaseSignerThumbprint')
         Test-Case 'the real self-signed package cannot silently fall back from kernel policy' {
@@ -189,6 +226,9 @@ try {
         $signedLock.releaseSignerThumbprint = $SignerThumbprint
         Test-Case 'the real self-signed package verifies its pinned signer and catalog members' {
             $verified = Read-VerifiedDriverPackage -Lock $signedLock -ArchivePath $SignedArchive
+            if ($verified.sourceTreeSha256 -cne $signedLock.releaseSourceTreeSha256) {
+                throw '驱动清单未保留实际签名时的源码树'
+            }
             if ($verified.signaturePolicy -cne 'self-signed' -or $verified.signerThumbprint -ine $SignerThumbprint) {
                 throw '已校验清单缺少签名策略证据'
             }

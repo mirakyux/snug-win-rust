@@ -32,7 +32,9 @@ cargo test --workspace --locked
 cargo build --release --locked -p snug-app
 ```
 
-带驱动的构建需要与当前源码匹配的签名归档。在 `driver/source.lock.json` 登记 `releaseArchiveSha256` 和 `releaseSourceTreeSha256`，并按下节选择签名策略。标准流程的 `driver/release/virtual-desktop-driver-installer-x64.zip` 需要维护者自行准备，仓库不提供这份输入。自签发行可从对应 Release 下载独立驱动归档，核对公开 CER 后，在构建测试机建立证书信任，再运行 `prepare-driver.ps1`。准备好驱动后，执行构建、签名、打包和预检。 [驱动构建说明](../driver/README.md)
+带驱动的构建需要在 `driver/source.lock.json` 登记签名归档的 `releaseArchiveSha256` 和构建时的 `releaseSourceTreeSha256`，并按下节选择签名策略。只更新 IPC 测试用的 `mock.rs` 时，按[驱动源码校验规则](../driver/README.md#源码与版本)同时核对当前源码和签名时的源码。
+
+标准流程的 `driver/release/virtual-desktop-driver-installer-x64.zip` 需要维护者自行准备，仓库不提供这份输入。自签发行可从对应 Release 下载独立驱动归档，核对公开 CER 后，在构建测试机建立证书信任，再运行 `prepare-driver.ps1`。准备好驱动后，执行构建、签名、打包和预检。 [驱动构建说明](../driver/README.md)
 
 ```powershell
 pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip

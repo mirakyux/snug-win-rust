@@ -1,10 +1,6 @@
-use std::{io, sync::Arc};
-
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::windows::named_pipe,
-    sync::{broadcast, Notify},
-    task,
 };
 
 use crate::*;
@@ -12,11 +8,10 @@ use crate::*;
 use self::client::EOF;
 
 pub struct MockServer {
-    server: Arc<named_pipe::NamedPipeServer>,
+    pipe: BufReader<named_pipe::NamedPipeServer>,
+    connected: bool,
     state: Vec<Monitor>,
-    command_rx: broadcast::Receiver<ServerCommand>,
-    command_tx: broadcast::Sender<ServerCommand>,
-    notify_closed: Arc<Notify>,
+    checks: Vec<Box<dyn FnOnce(ServerCommand) + Send>>,
 }
 
 impl MockServer {
@@ -27,58 +22,12 @@ impl MockServer {
             .reject_remote_clients(true)
             .create(format!(r"\\.\pipe\{}", name))
             .unwrap();
-        let server = Arc::new(server);
-
-        let notify_closed = Arc::new(Notify::new());
-
-        let (command_tx, command_rx) = broadcast::channel(64);
-
-        {
-            let server = server.clone();
-            let command_tx = command_tx.clone();
-            let notify_closed = notify_closed.clone();
-            task::spawn(async move {
-                let server = unsafe {
-                    (server.as_ref() as *const _ as *mut named_pipe::NamedPipeServer)
-                        .as_mut()
-                        .unwrap()
-                };
-
-                server.connect().await.expect("Failed to connect to server");
-
-                loop {
-                    let mut buf = vec![];
-                    loop {
-                        let byte = tokio::select! {
-                            _ = notify_closed.notified() => return,
-                            r = server.read_u8() => r,
-                        };
-
-                        let v = match byte {
-                            Ok(v) => v,
-                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return, // Client disconnected
-                            Err(_) => continue,
-                        };
-                        if v == EOF {
-                            break;
-                        }
-                        buf.push(v);
-                    }
-
-                    let cmd = serde_json::from_slice::<ServerCommand>(&buf)
-                        .expect("Failed to deserialize request");
-
-                    command_tx.send(cmd).expect("Failed to send command");
-                }
-            });
-        }
 
         Self {
-            server,
-            state: vec![],
-            command_rx,
-            command_tx,
-            notify_closed,
+            pipe: BufReader::new(server),
+            connected: false,
+            state: Vec::new(),
+            checks: Vec::new(),
         }
     }
 
@@ -87,30 +36,29 @@ impl MockServer {
     }
 
     pub fn check_next(&mut self, cb: impl FnOnce(ServerCommand) + Send + 'static) {
-        let mut rx = self.command_tx.subscribe();
-
-        task::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(cmd) => {
-                        cb(cmd);
-                        break;
-                    }
-                    Err(_) => continue,
-                }
-            }
-        });
+        self.checks.push(Box::new(cb));
     }
 
     pub async fn pump(&mut self) {
-        let cmd = self.command_rx.recv().await.unwrap();
+        if !self.connected {
+            self.pipe
+                .get_ref()
+                .connect()
+                .await
+                .expect("Failed to connect");
+            self.connected = true;
+        }
 
-        let server = unsafe {
-            (self.server.as_ref() as *const _ as *mut named_pipe::NamedPipeServer)
-                .as_mut()
-                .unwrap()
-        };
+        // Keep any bytes read past this frame for the next pump.
+        let mut frame = Vec::new();
+        self.pipe.read_until(EOF, &mut frame).await.unwrap();
+        assert_eq!(frame.pop(), Some(EOF), "Pipe closed before end of command");
+        let cmd: ServerCommand = serde_json::from_slice(&frame).expect("Invalid command");
+        for check in self.checks.drain(..) {
+            check(cmd.clone());
+        }
 
+        let server = self.pipe.get_mut();
         let changed = match cmd {
             ServerCommand::Request(RequestCommand::SnugUpdate {
                 monitors,
@@ -172,8 +120,28 @@ impl MockServer {
     }
 }
 
-impl Drop for MockServer {
-    fn drop(&mut self) {
-        self.notify_closed.notify_waiters();
+#[tokio::test]
+async fn pump_handles_one_frame_at_a_time_and_finishes_each_reply() {
+    const NAME: &str = "virtualdisplaydriver-mock-pipelined-state";
+    let mut server = MockServer::new(NAME);
+    let client = named_pipe::ClientOptions::new()
+        .open(format!(r"\\.\pipe\{NAME}"))
+        .unwrap();
+    let mut client = BufReader::new(client);
+    let mut request = serde_json::to_vec(&RequestCommand::State).unwrap();
+    request.push(EOF);
+    client
+        .get_mut()
+        .write_all(&request.repeat(2))
+        .await
+        .unwrap();
+
+    let mut expected = serde_json::to_vec(&ReplyCommand::State(Vec::new())).unwrap();
+    expected.push(EOF);
+    for _ in 0..2 {
+        server.pump().await;
+        let mut reply = Vec::new();
+        client.read_until(EOF, &mut reply).await.unwrap();
+        assert_eq!(reply, expected);
     }
 }
