@@ -664,6 +664,38 @@ fn projection_size(width: i32, height: i32) -> (i32, i32) {
 /// 真机截图后端。
 pub struct WinScreens;
 
+/// Inspect only our own visible client area. Never fall back to the desktop:
+/// another window covering the client would invalidate this diagnostic.
+pub fn own_client_uniformity(handle: u64, title: &str) -> Option<(i32, i32, bool)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsIconic, IsWindowVisible};
+
+    if !crate::window::own_window_has_title(handle, title) {
+        return None;
+    }
+    let hwnd = HWND(handle as usize as *mut c_void);
+    let mut rect = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        GetClientRect(hwnd, &mut rect).ok()?;
+    }
+    const PW_CLIENTONLY: u32 = 1;
+    WinScreens::capture_bitmap(
+        rect.right,
+        rect.bottom,
+        |memory, _| unsafe {
+            PrintWindow(hwnd, memory, PW_CLIENTONLY | PW_RENDERFULLCONTENT).as_bool()
+        },
+        |bgra| {
+            let (pixels, _) = bgra.as_chunks::<4>();
+            let uniform = pixels.iter().all(|pixel| pixel[..3] == bgra[..3]);
+            (rect.right, rect.bottom, uniform)
+        },
+    )
+}
+
 impl WinScreens {
     /// 创建自上而下的 32 位 DIB，将设备上下文交给 `draw`，再读取同步后的 BGRA。
     fn capture_bitmap<T>(
@@ -819,6 +851,16 @@ fn with_clipboard_owner(write: impl FnOnce(HWND) -> bool) -> bool {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn client_readback_rejects_foreign_or_hidden_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        let desktop = unsafe { GetDesktopWindow() };
+        assert_eq!(own_client_uniformity(desktop.0 as usize as u64, ""), None);
+        assert!(with_clipboard_owner(|window| {
+            own_client_uniformity(window.0 as usize as u64, "").is_none()
+        }));
+    }
 
     #[test]
     fn screenshot_clipboard_owner_exists_only_for_the_write() {

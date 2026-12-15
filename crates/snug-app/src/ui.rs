@@ -1358,6 +1358,7 @@ impl eframe::App for PhoneHomeApp {
                     self.open_desktop_settings(tab);
                     ctx.request_repaint();
                 }
+                TrayCommand::RebuildSettings => self.desktop_settings.rebuild(ctx),
                 TrayCommand::OpenPreview => {
                     crate::debug!("托盘：预览手机界面");
                     self.open_preview(ctx);
@@ -1435,8 +1436,12 @@ impl eframe::App for PhoneHomeApp {
         {
             self.start_display_diagnostics(ctx, trigger);
         }
+        let desktop_open = self.desktop_settings.is_open();
+        if let Some(tray) = &self.tray {
+            tray.set_settings_open(desktop_open);
+        }
         let settings_open = self.settings.is_open()
-            || self.desktop_settings.is_open()
+            || desktop_open
             || self
                 .secondary
                 .values()

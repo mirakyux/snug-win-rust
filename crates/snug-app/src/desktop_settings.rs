@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, ViewportBuilder, ViewportClass, ViewportCommand, ViewportId};
 use snug_core::{AppConfig, Rect};
@@ -10,11 +10,19 @@ use crate::settings::{SettingsAction, SettingsOutcome, SettingsTab, SettingsWind
 
 const TITLE: &str = "Snug 桌面设置";
 const STATUS_REPAINT: Duration = Duration::from_millis(150);
+const STALLED_REPAINT: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct DesktopSettings {
     state: Arc<Mutex<DesktopState>>,
     displays: Arc<WinPhoneDisplays>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Rebuild {
+    Idle,
+    Retiring,
+    Replacing,
 }
 
 struct DesktopState {
@@ -25,7 +33,11 @@ struct DesktopState {
     repaint: bool,
     projection: Option<Projection>,
     window: Option<u64>,
+    rebuild: Rebuild,
     visible: bool,
+    next_paint_wake: Option<Instant>,
+    preview_only: bool,
+    client_probe_at: Option<Instant>,
     focus: bool,
     display_id: Option<u32>,
 }
@@ -43,7 +55,11 @@ impl DesktopSettings {
                 repaint: false,
                 projection: None,
                 window: None,
+                rebuild: Rebuild::Idle,
                 visible: false,
+                next_paint_wake: None,
+                preview_only: read_only,
+                client_probe_at: None,
                 focus: false,
                 display_id: None,
             })),
@@ -70,6 +86,22 @@ impl DesktopSettings {
 
     pub(crate) fn close(&self) {
         self.state.lock().expect("desktop settings").close();
+    }
+
+    pub(crate) fn rebuild(&self, ctx: &egui::Context) {
+        let mut state = self.state.lock().expect("desktop settings");
+        if !state.settings.is_open() || state.rebuild != Rebuild::Idle {
+            return;
+        }
+        if let Some(projection) = &mut state.projection {
+            projection.suspend(ctx);
+        }
+        state.reset_window();
+        state.rebuild = Rebuild::Retiring;
+        state.focus = true;
+        state.repaint = true;
+        crate::info!("桌面设置：从托盘请求重建窗口");
+        ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -139,10 +171,20 @@ impl DesktopSettings {
         physical: Option<Arc<PhysicalMonitors>>,
         display_id: Option<u32>,
     ) {
+        let viewport = ViewportId::from_hash_of("snug-desktop-settings");
         let repaint = {
             let mut state = self.state.lock().expect("desktop settings");
             if !state.settings.is_open() {
                 return;
+            }
+            if state.rebuild == Rebuild::Retiring {
+                // Omit the child until eframe has released its HWND and GL surface.
+                // The editor and its drafts live in DesktopState across this gap.
+                if ctx.input(|input| input.raw.viewports.contains_key(&viewport)) {
+                    ctx.request_repaint();
+                    return;
+                }
+                state.rebuild = Rebuild::Replacing;
             }
             if state.display_id != display_id {
                 if let Some(projection) = &mut state.projection {
@@ -151,9 +193,8 @@ impl DesktopSettings {
                 state.display_id = display_id;
                 state.repaint = true;
             }
-            std::mem::take(&mut state.repaint) || !state.visible
+            std::mem::take(&mut state.repaint)
         };
-        let viewport = ViewportId::from_hash_of("snug-desktop-settings");
         let builder = ViewportBuilder::default()
             .with_title(TITLE)
             .with_visible(false)
@@ -161,14 +202,14 @@ impl DesktopSettings {
             .with_min_inner_size([380.0, 300.0]);
         let state = Arc::clone(&self.state);
         let displays = Arc::clone(&self.displays);
-        let child_monitors = physical.clone();
+        let have_monitors = physical.is_some();
         ctx.show_viewport_deferred(viewport, builder, move |ui, class| {
             let child = ui.ctx().clone();
             let Ok(mut state) = state.try_lock() else {
                 child.request_repaint();
                 return;
             };
-            if !state.settings.is_open() {
+            if !state.settings.is_open() || state.rebuild == Rebuild::Retiring {
                 return;
             }
             if class == ViewportClass::Immediate || child.input(|i| i.viewport().close_requested()) {
@@ -176,21 +217,34 @@ impl DesktopSettings {
                 child.request_repaint_of(ViewportId::ROOT);
                 return;
             }
-            state.draw(ui, child_monitors.as_deref(), &displays);
+            let placed = physical
+                .as_deref()
+                .is_some_and(|monitors| state.ensure_physical_position(monitors));
+            state.draw(ui, placed, &displays);
         });
-        {
+        let probe = {
             let mut state = self.state.lock().expect("desktop settings");
-            // A hidden deferred viewport may receive no redraw event until it is visible.
-            // Once winit has created the HWND, reveal it from this root pass.
-            if !state.visible
-                && physical.as_ref().is_some_and(|monitors| state.ensure_physical_position(monitors))
+            let now = Instant::now();
+            if have_monitors
+                && state.paint_wake_due(ctx, viewport, now)
+                && let Some(window) = state.own_window()
             {
-                state.set_visibility(ctx, viewport, true);
-                if let Some(window) = state.window {
-                    snug_win::request_own_window_redraw(window);
-                }
+                state.schedule_paint_wake(ctx, viewport, now);
+                snug_win::request_own_window_redraw(window);
             }
             state.focus_if_requested(ctx, viewport);
+            if state.client_probe_at.is_some_and(|at| now >= at) {
+                state.client_probe_at = None;
+                state.window
+            } else {
+                None
+            }
+        };
+        if let Some(window) = probe {
+            match snug_win::screenshot::own_client_uniformity(window, TITLE) {
+                Some((width, height, uniform)) => log_readback("Windows 客户区", width, height, uniform),
+                None => crate::warn!("桌面设置预览：Windows 客户区无法读取"),
+            }
         }
         if repaint {
             ctx.request_repaint_of(viewport);
@@ -200,21 +254,75 @@ impl DesktopSettings {
     }
 }
 
+fn log_readback(source: &str, width: i32, height: i32, uniform: bool) {
+    let result = if uniform { "纯色" } else { "非纯色" };
+    crate::info!("桌面设置预览：{source} {width}×{height}，{result}");
+}
+
 impl DesktopState {
     fn close(&mut self) {
         self.settings.close();
         self.projection = None;
-        self.window = None;
-        self.visible = false;
+        self.reset_window();
+        self.rebuild = Rebuild::Idle;
         self.focus = false;
     }
 
+    fn reset_window(&mut self) {
+        self.window = None;
+        self.visible = false;
+        self.next_paint_wake = None;
+        self.client_probe_at = None;
+    }
+
+    // On Windows a busy root can starve a visible child of WM_PAINT (egui#8466).
+    // egui merges new requests until a paint consumes the outstanding one.
+    fn paint_wake_due(&self, ctx: &egui::Context, viewport: ViewportId, now: Instant) -> bool {
+        if self.next_paint_wake.is_some_and(|next| now < next) {
+            return false;
+        }
+        !self.visible || ctx.input(|input| {
+            input.raw.viewports.get(&viewport).and_then(egui::ViewportInfo::visible) != Some(false)
+        })
+    }
+
+    fn schedule_paint_wake(&mut self, ctx: &egui::Context, viewport: ViewportId, now: Instant) {
+        if self.visible {
+            self.next_paint_wake = Some(now + STALLED_REPAINT);
+            return;
+        }
+        if self.next_paint_wake.is_none() {
+            ctx.send_viewport_cmd_to(viewport, ViewportCommand::RequestPaintWhileHidden);
+            crate::debug!("桌面设置：等待首帧绘制");
+        }
+        self.next_paint_wake = Some(now + STATUS_REPAINT);
+    }
+
     fn set_visibility(&mut self, ctx: &egui::Context, viewport: ViewportId, visible: bool) {
+        self.next_paint_wake = visible.then(|| Instant::now() + STALLED_REPAINT);
         if self.visible != visible {
             ctx.send_viewport_cmd_to(viewport, ViewportCommand::Visible(visible));
             self.visible = visible;
             if visible {
-                crate::info!("桌面设置：已在实体屏显示");
+                self.rebuild = Rebuild::Idle;
+                crate::info!("桌面设置：首帧布局完成，已请求在实体屏显示");
+                if self.preview_only && self.projection.is_none() {
+                    // glow reads the next frame before swap. Check the window separately
+                    // on a later root pass, outside the state lock and after presentation.
+                    ctx.request_screenshot(|image| {
+                        let [width, height] = image.resolution();
+                        let pixels = image.pixels();
+                        let Some(first) = pixels.first() else {
+                            crate::warn!("桌面设置预览：OpenGL 帧缓冲为空");
+                            return;
+                        };
+                        let uniform = pixels.iter().all(|p| p.to_array()[..3] == first.to_array()[..3]);
+                        log_readback("OpenGL 帧缓冲", width as i32, height as i32, uniform);
+                    });
+                    self.client_probe_at = Some(Instant::now() + Duration::from_millis(500));
+                }
+            } else {
+                self.client_probe_at = None;
             }
         }
     }
@@ -226,22 +334,26 @@ impl DesktopState {
         }
     }
 
-    fn draw(
-        &mut self,
-        ui: &mut egui::Ui,
-        physical: Option<&PhysicalMonitors>,
-        displays: &Arc<WinPhoneDisplays>,
-    ) {
+    fn draw(&mut self, ui: &mut egui::Ui, placed: bool, displays: &Arc<WinPhoneDisplays>) {
         let ctx = ui.ctx().clone();
-        let placed = physical.is_some_and(|monitors| self.ensure_physical_position(monitors));
-        self.set_visibility(&ctx, ctx.viewport_id(), placed);
         if !placed {
+            self.set_visibility(&ctx, ctx.viewport_id(), false);
             if let Some(projection) = &mut self.projection {
                 projection.suspend(&ctx);
             }
             return;
         }
-        self.focus_if_requested(&ctx, ctx.viewport_id());
+        self.draw_content(ui, displays);
+        // eframe/glow processes the child's commands after swapping its buffers.
+        // Revealing it from the root can expose an empty native client area.
+        if self.settings.is_open() {
+            self.set_visibility(&ctx, ctx.viewport_id(), true);
+            self.focus_if_requested(&ctx, ctx.viewport_id());
+        }
+    }
+
+    fn draw_content(&mut self, ui: &mut egui::Ui, displays: &Arc<WinPhoneDisplays>) {
+        let ctx = ui.ctx().clone();
         if let Some(projection) = &mut self.projection {
             if projection.show(ui, self.display_id) {
                 self.projection = None;
@@ -268,22 +380,36 @@ impl DesktopState {
         }
     }
 
+    fn own_window(&mut self) -> Option<u64> {
+        self.window = self
+            .window
+            .filter(|&window| snug_win::window::own_window_has_title(window, TITLE))
+            .or_else(|| snug_win::find_own_window(TITLE));
+        self.window
+    }
+
     fn ensure_physical_position(&mut self, physical: &PhysicalMonitors) -> bool {
         if !physical.geometry_is_current() {
             return false;
         }
-        let Some(window) = self.window.or_else(|| snug_win::find_own_window(TITLE)) else {
+        let Some(window) = self.own_window() else {
             return false;
         };
         let Some(bounds) = snug_win::window::own_window_rect(window) else {
             self.window = None;
             return false;
         };
-        self.window = Some(window);
         if self.visible && physical.contains_physical_point(bounds.center()) {
             return true;
         }
-        let Some(work_area) = physical.preferred_work_area(bounds.center()) else {
+        // The Windows primary display starts at (0, 0). The verified list
+        // selects another physical display if the primary one is virtual.
+        let preferred = if self.rebuild == Rebuild::Replacing {
+            snug_core::Point::new(0.0, 0.0)
+        } else {
+            bounds.center()
+        };
+        let Some(work_area) = physical.preferred_work_area(preferred) else {
             return false;
         };
         let target = clamp_to_work_area(bounds, work_area);
@@ -345,6 +471,141 @@ fn desktop_settings_draws_as_a_deferred_viewport() {
 
     desktop.close();
     assert!(!render_root().viewport_output.contains_key(&viewport));
+}
+
+#[cfg(test)]
+#[test]
+fn rebuilding_retires_the_old_viewport_and_retains_the_editor_and_pending_changes() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()), false);
+    let viewport = ViewportId::from_hash_of("snug-desktop-settings");
+    let render_root = |old_window_present| {
+        let mut raw = egui::RawInput::default();
+        if old_window_present {
+            raw.viewports.entry(viewport).or_default().parent = Some(ViewportId::ROOT);
+        }
+        let mut output = ctx.run_ui(raw, |ui| desktop.show(ui.ctx(), None, None));
+        output.textures_delta.clear();
+        output
+    };
+    desktop.open(SettingsTab::Gestures);
+    assert!(render_root(false).viewport_output.contains_key(&viewport));
+    {
+        let mut state = desktop.state.lock().unwrap();
+        state.visible = true;
+        state.focus = false;
+        state.config.set_phone_screen_mode(snug_core::PhoneScreenMode::Always);
+        state.dirty = true;
+        state.actions.push(SettingsAction::OpenPreview);
+    }
+    desktop.rebuild(&ctx);
+    assert!(!render_root(true).viewport_output.contains_key(&viewport));
+    let replacement = render_root(false);
+    assert_eq!(replacement.viewport_output[&viewport].builder.visible, Some(false));
+    {
+        let state = desktop.state.lock().unwrap();
+        assert!(state.settings.is_open() && state.focus && !state.visible);
+        assert_eq!(state.settings.tab(), SettingsTab::Gestures);
+    }
+    let (config, actions) = desktop.take_changes();
+    assert_eq!(config.unwrap().phone_screen_mode(), snug_core::PhoneScreenMode::Always);
+    assert_eq!(actions, [SettingsAction::OpenPreview]);
+    assert_eq!(desktop.take_changes(), (None, Vec::new()));
+    desktop.close();
+    desktop.rebuild(&ctx);
+    assert!(!desktop.is_open());
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_settings_retries_a_missed_paint_without_revealing_an_empty_window() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    crate::theme::apply(&ctx, false);
+    let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()), true);
+    desktop.open(SettingsTab::Home);
+    let viewport = ViewportId::from_hash_of("snug-desktop-settings");
+    let now = Instant::now();
+    let mut root = ctx.run_ui(egui::RawInput::default(), |ui| {
+        desktop.show(ui.ctx(), None, None);
+        let mut state = desktop.state.lock().unwrap();
+        assert!(state.paint_wake_due(&ctx, viewport, now));
+        state.schedule_paint_wake(&ctx, viewport, now);
+        assert!(!state.paint_wake_due(&ctx, viewport, now));
+        assert!(state.paint_wake_due(&ctx, viewport, now + STATUS_REPAINT));
+        state.schedule_paint_wake(&ctx, viewport, now + STATUS_REPAINT);
+    });
+    root.textures_delta.clear();
+    assert!(matches!(
+        root.viewport_output[&viewport].commands.as_slice(),
+        [ViewportCommand::RequestPaintWhileHidden]
+    ));
+
+    let render = |placed| {
+        let mut raw = egui::RawInput { viewport_id: viewport, ..Default::default() };
+        raw.viewports.entry(viewport).or_default().parent = Some(ViewportId::ROOT);
+        let mut output = ctx.run_ui(raw, |ui| {
+            desktop.state.lock().unwrap().draw(ui, placed, &desktop.displays);
+        });
+        output.textures_delta.clear();
+        output
+    };
+    let unplaced = render(false);
+    assert!(unplaced.viewport_output[&viewport]
+        .commands
+        .iter()
+        .all(|command| matches!(command, ViewportCommand::SetTheme(_))));
+    let painted = render(true);
+    assert!(painted.shapes.iter().any(|shape| matches!(shape.shape, egui::Shape::Text(_))));
+    assert!(matches!(
+        painted.viewport_output[&viewport].commands.as_slice(),
+        [
+            ViewportCommand::Visible(true),
+            ViewportCommand::Screenshot(_),
+            ViewportCommand::Minimized(false),
+            ViewportCommand::Focus
+        ]
+    ));
+    assert!(render(true).viewport_output[&viewport].commands.is_empty());
+    assert!(matches!(
+        render(false).viewport_output[&viewport].commands.as_slice(),
+        [ViewportCommand::Visible(false)]
+    ));
+    desktop.close();
+    desktop.open(SettingsTab::Screens);
+    let state = desktop.state.lock().unwrap();
+    assert!(!state.visible && state.focus && state.next_paint_wake.is_none());
+    assert!(state.client_probe_at.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn visible_settings_wake_only_after_a_stall_and_skip_minimized_windows() {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    let desktop = DesktopSettings::new(&AppConfig::default(), Arc::new(WinPhoneDisplays::new()), false);
+    desktop.open(SettingsTab::Home);
+    let viewport = ViewportId::from_hash_of("snug-desktop-settings");
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        desktop.show(ui.ctx(), None, None);
+        let mut state = desktop.state.lock().unwrap();
+        state.set_visibility(&ctx, viewport, true);
+        let due = state.next_paint_wake.unwrap();
+        assert!(!state.paint_wake_due(&ctx, viewport, due - STATUS_REPAINT));
+        assert!(state.paint_wake_due(&ctx, viewport, due));
+        state.schedule_paint_wake(&ctx, viewport, due);
+        assert!(!state.paint_wake_due(&ctx, viewport, due + STATUS_REPAINT));
+        assert!(state.client_probe_at.is_none());
+    });
+    output.textures_delta.clear();
+    assert!(matches!(output.viewport_output[&viewport].commands.as_slice(), [ViewportCommand::Visible(true)]));
+    let mut input = egui::RawInput::default();
+    input.viewports.entry(viewport).or_default().minimized = Some(true);
+    ctx.run_ui(input, |ui| {
+        let state = desktop.state.lock().unwrap();
+        assert!(!state.paint_wake_due(ui.ctx(), viewport, state.next_paint_wake.unwrap()));
+    }).drop_without_applying_deltas();
 }
 
 #[cfg(test)]

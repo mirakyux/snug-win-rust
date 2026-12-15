@@ -28,6 +28,7 @@ const CONNECTED_ICON: &[u8; ICON_BYTES] = include_bytes!("../assets/snugwin-conn
 pub enum TrayCommand {
     /// 打开设置窗并切到指定页（C# 的 `ShowSettings(index)`）。
     OpenSettings(usize),
+    RebuildSettings,
     OpenProjection,
     /// 桌面预览手机界面（C# `OpenPhonePreview`）。
     OpenPreview,
@@ -43,7 +44,7 @@ pub enum TrayCommand {
 
 impl TrayCommand {
     pub(crate) fn available_in_preview(&self) -> bool {
-        matches!(self, Self::OpenSettings(0) | Self::OpenPreview | Self::Quit)
+        matches!(self, Self::OpenSettings(0) | Self::RebuildSettings | Self::OpenPreview | Self::Quit)
     }
 }
 
@@ -58,6 +59,7 @@ pub struct Tray {
     clear_primary_item: MenuItem,
     primary_screen: Option<String>,
     settings_id: MenuId,
+    rebuild_settings: MenuItem,
     update_id: MenuId,
     diagnostics_id: MenuId,
     projection_id: MenuId,
@@ -97,9 +99,15 @@ impl Tray {
         }
         let quit_label = if preview_only { "退出预览" } else { "退出 SnugWin（先还原窗口）" };
         let quit = MenuItem::new(quit_label, true, None);
+        let rebuild_settings = MenuItem::new("重建设置窗口", false, None);
 
         let menu = Menu::new();
-        menu.append_items(&[&status_item, &PredefinedMenuItem::separator(), &settings]).ok()?;
+        menu.append_items(&[
+            &status_item,
+            &PredefinedMenuItem::separator(),
+            &settings,
+            &rebuild_settings,
+        ]).ok()?;
         if preview_only {
             menu.append(&preview).ok()?;
         } else {
@@ -143,6 +151,7 @@ impl Tray {
             clear_primary_item,
             primary_screen: None,
             settings_id: settings.id().clone(),
+            rebuild_settings,
             preview_id: preview.id().clone(),
             update_id: update.id().clone(),
             diagnostics_id: diagnostics.id().clone(),
@@ -159,6 +168,8 @@ impl Tray {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.settings_id {
                 out.push(TrayCommand::OpenSettings(0));
+            } else if event.id == self.rebuild_settings.id() && self.rebuild_settings.is_enabled() {
+                out.push(TrayCommand::RebuildSettings);
             } else if event.id == self.preview_id {
                 out.push(TrayCommand::OpenPreview);
             } else if event.id == self.update_id {
@@ -203,6 +214,12 @@ impl Tray {
     pub fn set_reenter_available(&mut self, available: bool) {
         if self.reentry_item.is_enabled() != available {
             self.reentry_item.set_enabled(available);
+        }
+    }
+
+    pub fn set_settings_open(&self, open: bool) {
+        if self.rebuild_settings.is_enabled() != open {
+            self.rebuild_settings.set_enabled(open);
         }
     }
 
@@ -267,6 +284,7 @@ mod tests {
     #[test]
     fn preview_tray_only_opens_read_only_windows_or_quits() {
         assert!(TrayCommand::OpenSettings(0).available_in_preview());
+        assert!(TrayCommand::RebuildSettings.available_in_preview());
         assert!(TrayCommand::OpenPreview.available_in_preview());
         assert!(TrayCommand::Quit.available_in_preview());
         assert!(!TrayCommand::OpenSettings(3).available_in_preview());

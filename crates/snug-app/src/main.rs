@@ -219,6 +219,14 @@ fn main() -> eframe::Result<()> {
         "Snug",
         options,
         Box::new(move |cc| {
+            if let Some(gl) = &cc.gl {
+                use eframe::glow::{HasContext, RENDERER, VERSION};
+                // eframe keeps the OpenGL context current on the app creation thread.
+                let (renderer, version) = unsafe {
+                    (gl.get_parameter_string(RENDERER), gl.get_parameter_string(VERSION))
+                };
+                crate::info!("界面渲染器 OpenGL {version}，{renderer}");
+            }
             embedded_fonts::install(&cc.egui_ctx)?;
             let repaint_ctx = cc.egui_ctx.clone();
             // 托盘、退出请求和搬窗仍由主线程处理。egui 会合并未消费的重绘请求，
