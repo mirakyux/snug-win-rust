@@ -3844,6 +3844,31 @@ mod tests {
     }
 
     #[test]
+    fn narrow_model_picker_shows_the_full_model_name() {
+        let mut cfg = standard().sanitize();
+        let mut window = SettingsWindow::new();
+        window.open();
+        window.adding_screen = true;
+        let name = "Samsung Galaxy Z Fold Special Edition 内屏";
+        window.new_screen_model = Some(PhoneChoice {
+            model: Some(name.into()),
+            ..PhoneChoice::standard()
+        });
+
+        let output = draw_settings_at(320.0, &mut window, &mut cfg);
+        let label = format!("机型 · {name}");
+        let header = output.shapes.iter().find(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+        }).expect("model header must show the full name");
+        let bounds = drawn_bounds(&header.shape);
+        assert!(
+            header.clip_rect.expand(1.0).contains_rect(bounds),
+            "{bounds:?} exceeds {:?}",
+            header.clip_rect
+        );
+    }
+
+    #[test]
     fn fused_editor_and_expanded_general_fit_narrow_screens_with_long_text() {
         for width in [320.0, 400.0, 540.0] {
             for page in 0..5 {

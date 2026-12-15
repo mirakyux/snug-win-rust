@@ -53,6 +53,7 @@ fn model_picker(
     let label = format!("机型 · {}", selected.unwrap_or("自定义"));
     egui::CollapsingHeader::new(label)
         .id_salt(("device-model", kind))
+        .wrap_mode(egui::TextWrapMode::Wrap)
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(44.0);
             let current = selected.and_then(|name| catalog.find_model_of_kind(name, kind));
