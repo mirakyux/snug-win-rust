@@ -16,6 +16,14 @@ impl FitRemote {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Uu => tr!("UU远程", "UU Remote", "UU Remote"),
+            Self::AskLink => tr!("连连控", "AskLink", "AskLink"),
+            _ => self.config_value(),
+        }
+    }
+
+    pub(crate) fn config_value(self) -> &'static str {
+        match self {
             Self::Uu => "UU远程",
             Self::CrossDesk => "CrossDesk",
             Self::RustDesk => "RustDesk",
@@ -26,7 +34,7 @@ impl FitRemote {
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
-            .find(|r| r.name().eq_ignore_ascii_case(text.trim()))
+            .find(|r| r.config_value().eq_ignore_ascii_case(text.trim()))
             .or_else(|| text.trim().eq_ignore_ascii_case("uu").then_some(Self::Uu))
             .or_else(|| {
                 text.trim()

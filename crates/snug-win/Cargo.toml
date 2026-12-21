@@ -15,6 +15,7 @@ snug-core = { path = "../snug-core" }
 # Win32 绑定。feature 按模块增量打开，避免把整个元数据都编译进来。
 windows = { version = "0.101.0", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",

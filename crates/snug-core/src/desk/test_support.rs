@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::desk::engine::{Desk, DeskEvents, DeskOptions};
 use crate::desk::model::{DeskGone, DeskState};
 use crate::desk::services::{
-    AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, PhoneScreenException, Timeline,
+    AppControl, CancelToken, LayoutRepair, PhoneDisplays, PhoneScreenErrorKind, PhoneScreenException, Timeline,
     WindowControl, WindowLook,
 };
 use crate::desk::set::{DeskSet, DeskSetEvents, DeskSetOptions};
@@ -51,6 +51,8 @@ impl Timeline for FakeTimeline {
     }
 }
 
+type LayoutHook = Box<dyn FnOnce(&FakeDisplays, &dyn Fn()) -> bool + Send>;
+
 /// 假显示器服务，对应 C# `FakeDisplays`。
 pub struct FakeDisplays {
     active: Mutex<Option<u32>>,
@@ -70,6 +72,7 @@ pub struct FakeDisplays {
     keep_online_after_retire: AtomicBool,
     mode_sets: Mutex<Vec<(u32, DisplayModeInfo, bool)>>,
     drift_on_create: Mutex<Option<(u32, DisplayModeInfo)>>,
+    layout_hook: Mutex<Option<LayoutHook>>,
 }
 
 impl Default for FakeDisplays {
@@ -92,6 +95,7 @@ impl Default for FakeDisplays {
             keep_online_after_retire: AtomicBool::new(false),
             mode_sets: Mutex::new(Vec::new()),
             drift_on_create: Mutex::new(None),
+            layout_hook: Mutex::new(None),
         }
     }
 }
@@ -151,6 +155,15 @@ impl FakeDisplays {
         self.mode_sets.lock().expect("mode sets").clone()
     }
 
+    pub fn on_next_layout(&self, hook: impl FnOnce(&Self, &dyn Fn()) -> bool + Send + 'static) {
+        *self.layout_hook.lock().expect("layout hook") = Some(Box::new(hook));
+    }
+
+    fn take_layout_repair(&self) -> Option<LayoutRepair<'_>> {
+        let hook = self.layout_hook.lock().expect("layout hook").take()?;
+        Some(Box::new(move |notify| hook(self, notify)))
+    }
+
     /// 登记一块"别的屏"，返回它原来的模式。
     pub fn push_other_display(&self, display_id: u32, friendly_name: &str) -> DisplayModeInfo {
         let mode =
@@ -186,6 +199,19 @@ impl FakeDisplays {
 }
 
 impl PhoneDisplays for FakeDisplays {
+    fn create_with_layout(
+        &self,
+        fit: ScreenFit,
+        name: &str,
+    ) -> Result<(u32, Option<LayoutRepair<'_>>), PhoneScreenException> {
+        let repair = self.take_layout_repair();
+        self.create_named(fit, name).map(|id| (id, repair))
+    }
+
+    fn retire_with_layout(&self, display_id: u32) -> (bool, Option<LayoutRepair<'_>>) {
+        (self.retire(display_id), self.take_layout_repair())
+    }
+
     fn create_named(&self, fit: ScreenFit, name: &str) -> Result<u32, PhoneScreenException> {
         self.create_names.lock().expect("create names").push(name.to_string());
         self.create(fit)

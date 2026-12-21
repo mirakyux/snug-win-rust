@@ -54,7 +54,9 @@ fn panel_destination(ready: bool, preview: bool, settings_open: bool, reentry: b
 
 /// 手机屏窗口的标题。托盘生命周期里靠它找到自己的 `HWND`（eframe 不对外暴露句柄），
 /// 改这里必须和 `main.rs` 里 `ViewportBuilder::with_title` 保持一致。
-pub const WINDOW_TITLE: &str = "Snug 手机屏";
+pub(crate) fn window_title() -> &'static str {
+    snug_core::i18n::screen_name(snug_core::PHONE_SCREEN_NAME)
+}
 
 struct AutostartProbe {
     enabled: bool,
@@ -89,7 +91,7 @@ pub struct PhoneHomeApp {
     driver_health: Option<snug_win::driver_health::DriverHealth>,
     driver_health_checked: Option<std::time::Instant>,
     driver_retry: Option<std::sync::mpsc::Receiver<Result<snug_win::VddProtocol, String>>>,
-    driver_connection_result: Option<String>,
+    driver_connection_result: Option<driver::ConnectionResult>,
     display_diagnostics: Option<DisplayDiagnosticsJob>,
     captured_display_failure: bool,
     autostart: Option<bool>,
@@ -356,7 +358,7 @@ impl PhoneHomeApp {
     ///
     /// 对应 C# `PhoneReentryWindow`：屏收起时在**主屏右下角**留一个小胶囊，
     /// 点一下就回到手机屏。C# 那是独立的置顶窗口；我们只有一块窗口，
-    /// 收起时就把它本身缩成这个胶囊（不新开视口，见 `docs/multi-screen.md`）。
+    /// 收起时就把它本身缩成这个胶囊（不新开视口，见 `docs/guide/multi-screen.md`）。
     fn pill_mode(&self) -> bool {
         self.preview.is_none()
             && !self.reentry_pill_hidden
@@ -402,7 +404,7 @@ impl PhoneHomeApp {
                 ui.horizontal(|ui| {
                     let enter = ui.add(
                         egui::Button::new(
-                            egui::RichText::new("📱 进入手机屏")
+                            egui::RichText::new(tr!("📱 进入手机屏", "📱 Open phone screen", "📱 スマホ画面を開く"))
                                 .size(crate::theme::tokens::FONT_LABEL)
                                 .color(palette.text),
                         )
@@ -418,7 +420,9 @@ impl PhoneHomeApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(egui::Button::new(egui::RichText::new("×").size(15.0)).frame(false))
-                            .on_hover_text("收起这个按钮（仍可从托盘菜单重进）")
+                            .on_hover_text(tr!("收起这个按钮（仍可从托盘菜单重进）",
+                                "Hide this button. You can reopen the screen from the tray.",
+                                "このボタンを隠します。トレイから再表示できます。"))
                             .clicked()
                         {
                             crate::info!("重入胶囊：用户收起");
@@ -587,7 +591,7 @@ impl PhoneHomeApp {
             // 做法改成"挪到屏幕外"：Windows 认为它可见（帧照常来），用户看不见。
             self.last_phone_rect = None;
             if self.phone_window.is_none() {
-                self.phone_window = snug_win::find_own_window(WINDOW_TITLE);
+                self.phone_window = snug_win::find_own_window(window_title());
             }
             if self.last_offscreen != Some(true) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -607,10 +611,10 @@ impl PhoneHomeApp {
         self.last_offscreen = Some(false);
 
         if self.phone_window.is_none() {
-            self.phone_window = snug_win::find_own_window(WINDOW_TITLE);
+            self.phone_window = snug_win::find_own_window(window_title());
         }
         let Some(hwnd) = self.phone_window else {
-            crate::warn!("找不到自己的窗口「{WINDOW_TITLE}」，等待确认手机屏位置");
+            crate::warn!("找不到自己的窗口「{}」，等待确认手机屏位置", window_title());
             return false;
         };
 
@@ -715,7 +719,7 @@ impl PhoneHomeApp {
         }
         let Some(hwnd) = self
             .phone_window
-            .or_else(|| snug_win::find_own_window(WINDOW_TITLE))
+            .or_else(|| snug_win::find_own_window(window_title()))
         else {
             return;
         };
@@ -894,7 +898,8 @@ impl PhoneHomeApp {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.autostart_error = Some("后台启动状态读取失败".into());
+                    self.autostart_error = Some(tr!("后台启动状态读取失败",
+                        "Couldn't read startup settings.", "自動起動の設定を読み取れませんでした。").into());
                 }
             }
             self.autostart_job = None;
@@ -915,7 +920,8 @@ impl PhoneHomeApp {
             let enabled = service.is_enabled();
             let error = match change {
                 Some(Err(error)) => Some(error),
-                Some(Ok(())) if requested != Some(enabled) => Some("未能确认后台启动设置已生效".into()),
+                Some(Ok(())) if requested != Some(enabled) => Some(tr!("未能确认后台启动设置已生效",
+                    "Couldn't confirm the startup change.", "自動起動の変更を確認できませんでした。").into()),
                 _ => None,
             };
             if let Some(error) = &error {
@@ -928,7 +934,8 @@ impl PhoneHomeApp {
             Ok(receiver) => self.autostart_job = Some(AutostartJob { changing: requested.is_some(), receiver }),
             Err(error) => {
                 self.autostart_checked = Some(std::time::Instant::now());
-                self.autostart_error = Some(format!("后台启动状态读取失败：{error}"));
+                self.autostart_error = Some(trf!("后台启动状态读取失败：{error}",
+                    "Couldn't read startup settings: {error}", "自動起動の設定を読み取れませんでした：{error}"));
             }
         }
     }
@@ -943,8 +950,10 @@ impl PhoneHomeApp {
         let driver_broker_connected = matches!(broker_status, snug_win::vdd_broker::BrokerStatus::Connected);
         let driver_connection_result = match broker_status {
             snug_win::vdd_broker::BrokerStatus::Failed(snug_win::vdd_broker::BrokerFailure::Cancelled)
-                if self.driver_retry.is_none() => Some("已取消管理员授权，可重试连接。".into()),
-            _ => self.driver_connection_result.clone(),
+                if self.driver_retry.is_none() => Some(tr!("已取消管理员授权，可重试连接。",
+                    "Administrator access was canceled. Try connecting again.",
+                    "管理者権限の要求がキャンセルされました。もう一度接続してください。").into()),
+            _ => self.driver_connection_result.as_ref().map(driver::ConnectionResult::text),
         };
         let status = StatusInfo {
             autostart: self.autostart,
@@ -1010,6 +1019,25 @@ impl PhoneHomeApp {
         }
     }
 
+    fn apply_settings_outcome(&mut self, ctx: &egui::Context, outcome: SettingsOutcome) {
+        if let SettingsOutcome::Changed(before) = outcome {
+            self.apply_settings_change(ctx, &before);
+        }
+    }
+
+    fn refresh_language(&mut self, ctx: &egui::Context) {
+        snug_core::i18n::activate(self.config.language, snug_win::system_language());
+        crate::embedded_fonts::refresh(ctx);
+        if let Some(tray) = &mut self.tray {
+            tray.refresh_language();
+        }
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Title(window_title().into()));
+        let viewports = ctx.input(|i| i.raw.viewports.keys().copied().collect::<Vec<_>>());
+        for viewport in viewports {
+            ctx.request_repaint_of(viewport);
+        }
+    }
+
     fn apply_settings_change(&mut self, ctx: &egui::Context, before: &AppConfig) {
         // A failed edit that removes a pinned desk must restore its screen and mode as well.
         let saved = self.save_config();
@@ -1022,6 +1050,9 @@ impl PhoneHomeApp {
             self.primary_retry = Some(PrimaryRetry::Edit(Box::new(attempted)));
             ctx.request_repaint_of(egui::ViewportId::ROOT);
             return;
+        }
+        if self.config.language != before.language {
+            self.refresh_language(ctx);
         }
         let mode = self.config.phone_screen_mode();
         if mode != before.phone_screen_mode() {
@@ -1169,21 +1200,25 @@ impl PhoneHomeApp {
     /// 手机屏当前阶段的简短文案。
     fn phase_text(phase: PhoneScreenPhase) -> &'static str {
         match phase {
-            PhoneScreenPhase::Off => "屏幕已关闭",
-            PhoneScreenPhase::Preparing => "屏幕准备中",
-            PhoneScreenPhase::Ready => "屏幕在线",
-            PhoneScreenPhase::Failed => "屏幕启动失败",
+            PhoneScreenPhase::Off => tr!("屏幕已关闭", "Display off", "画面オフ"),
+            PhoneScreenPhase::Preparing => tr!("屏幕准备中", "Preparing display", "画面を準備中"),
+            PhoneScreenPhase::Ready => tr!("屏幕在线", "Display online", "画面はオンラインです"),
+            PhoneScreenPhase::Failed => tr!("屏幕启动失败", "Display failed to start", "画面の起動に失敗しました"),
         }
     }
 
     fn screen_status_summary(&self, phase: PhoneScreenPhase) -> String {
         let status = Self::phase_text(phase);
         if self.controller.reconnect_ticket().is_some() {
-            format!("{status} · 等待远控重连")
+            trf!("{status} · 等待远控重连", "{status} · Waiting for reconnection", "{status} · 再接続待ち")
         } else if phase == PhoneScreenPhase::Ready && self.controller.asklink_new_screen() {
-            format!("{status} · 连连控连接后新增了屏幕，请断开后在 15 秒内重连，再选择新屏")
+            trf!("{status} · 连连控连接后新增了屏幕，请断开后在 15 秒内重连，再选择新屏",
+                "{status} · To select the new display, disconnect AskLink and reconnect within 15 seconds.",
+                "{status} · AskLink を切断し、15 秒以内に再接続して新しい画面を選んでください。")
         } else if phase == PhoneScreenPhase::Ready && self.controller.crossdesk_new_screen() {
-            format!("{status} · 若 CrossDesk 未列出新屏，请在所有远控断开后重启被控端，再重新选屏")
+            trf!("{status} · 若 CrossDesk 未列出新屏，请在所有远控断开后重启被控端，再重新选屏",
+                "{status} · Display missing? End all remote sessions, restart the CrossDesk host and select it again.",
+                "{status} · 画面がない場合はすべての接続を切り、CrossDesk ホストを再起動して選び直してください。")
         } else {
             status.to_string()
         }
@@ -1477,8 +1512,9 @@ impl eframe::App for PhoneHomeApp {
         }
         let showing_settings = self.settings.is_open();
         if showing_settings && !self.root_positioned { self.library_ui.hide(); self.computer_library.hide(); ctx.request_repaint_after(std::time::Duration::from_millis(100)); return; }
-        if showing_settings && let SettingsOutcome::Changed(before) = self.settings.show(ui, &mut self.config) {
-            self.apply_settings_change(&ctx, &before);
+        if showing_settings {
+            let outcome = self.settings.show(ui, &mut self.config);
+            self.apply_settings_outcome(&ctx, outcome);
         }
         if self.request_exit { self.finish(); ctx.send_viewport_cmd(egui::ViewportCommand::Close); return; }
         if showing_settings || self.settings.is_open() { self.library_ui.hide(); self.computer_library.hide(); return; }
@@ -1621,7 +1657,7 @@ impl PhoneHomeApp {
         let state = self.controller.state_of(displayed_screen(&self.active_screen, &self.preview));
         let name = selected_screen_config(&self.config, displayed_screen(&self.active_screen, &self.preview))
             .map(|screen| crate::controller::screen_label(&screen))
-            .unwrap_or_else(|| "没有已启用的屏幕".into());
+            .unwrap_or_else(|| tr!("没有已启用的屏幕", "No displays enabled", "有効な画面がありません").into());
         let action = self.library_ui.show(
             ui,
             &mut self.library.lock().expect("library"),
@@ -1859,7 +1895,7 @@ fn screen_picker(
     let response = egui::Modal::new(id).show(&ctx, |ui| {
         let viewport = ctx.viewport_rect();
         ui.set_width((viewport.width() - 56.0).clamp(180.0, 440.0));
-        ui.heading("切换屏幕");
+        ui.heading(tr!("切换屏幕", "Switch display", "画面を切り替える"));
         ui.add_space(8.0);
         egui::ScrollArea::vertical()
             .max_height((viewport.height() - 156.0).max(60.0))
@@ -1867,17 +1903,19 @@ fn screen_picker(
             .show(ui, |ui| {
                 for (id, name) in screens {
                     let check = if selected == Some(&id) { "✓  " } else { "" };
-                    let matched = if uu_match == Some(&id) { " · 当前 UU 设备" } else { "" };
+                    let matched = if uu_match == Some(&id) {
+                        tr!(" · 当前 UU 设备", " · Current UU device", " · 使用中の UU 端末")
+                    } else { "" };
                     if touch_button(ui, &format!("{check}{name}{matched}")).clicked() {
                         choice = Some(ScreenChoice::Select(id));
                     }
                 }
-                if touch_button(ui, "屏幕与分辨率设置").clicked() {
+                if touch_button(ui, tr!("屏幕与分辨率设置", "Displays and resolution", "画面と解像度の設定")).clicked() {
                     choice = Some(ScreenChoice::Settings);
                 }
             });
         ui.add_space(8.0);
-        if touch_button(ui, "取消").clicked() {
+        if touch_button(ui, tr!("取消", "Cancel", "キャンセル")).clicked() {
             choice = Some(ScreenChoice::Cancel);
         }
     });
@@ -1924,35 +1962,37 @@ fn return_bar(
             let id = ui.make_persistent_id(("bar-zoom", ui.ctx().viewport_id(), placed.window.key));
             let draft = ui.data(|data| data.get_temp::<i32>(id));
             if let Some(mut steps) = draft {
-                if ui.add_sized([48.0, height], egui::Button::new("原级")).on_hover_text("恢复放入窗口时的字号").clicked() {
+                if ui.add_sized([48.0, height], egui::Button::new(tr!("原级", "Reset", "標準")))
+                    .on_hover_text(tr!("恢复放入窗口时的字号", "Restore original text size", "元の文字サイズに戻す")).clicked() {
                     steps = 0;
                     action = Some(ReturnBarAction::Zoom(0));
                 }
                 ui.spacing_mut().slider_width = (ui.available_width() - 58.0).clamp(48.0, 220.0);
                 let slider = ui.add(egui::Slider::new(&mut steps, snug_core::zoom::MIN_STEPS..=snug_core::zoom::MAX_STEPS)
-                    .show_value(false)).on_hover_text(format!("字号级别 {steps:+}"));
+                    .show_value(false)).on_hover_text(trf!("字号级别 {steps:+}", "Text size {steps:+}", "文字サイズ {steps:+}"));
                 if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
                     action = Some(ReturnBarAction::Zoom(steps));
                 }
-                if ui.add_sized([48.0, height], egui::Button::new("完成")).clicked() {
+                if ui.add_sized([48.0, height], egui::Button::new(tr!("完成", "Done", "完了"))).clicked() {
                     ui.data_mut(|data| data.remove::<i32>(id));
                 } else {
                     ui.data_mut(|data| data.insert_temp(id, steps));
                 }
                 return;
-            } else if ui.add_sized([48.0, height], egui::Button::new("字号")).clicked() {
+            } else if ui.add_sized([48.0, height], egui::Button::new(tr!("字号", "Text", "文字"))).clicked() {
                 ui.data_mut(|data| data.insert_temp(id, placed.zoom));
             }
         }
         if screenshot {
+            let capture = tr!("截图当前窗口", "Capture this window", "このウィンドウを撮影");
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(48.0, height), egui::Sense::click());
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "截图当前窗口")
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), capture)
             });
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "截图",
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr!("截图", "Snap", "撮影"),
                 egui::FontId::proportional(14.0), palette.text);
-            if response.on_hover_text("截图当前窗口").clicked() {
+            if response.on_hover_text(capture).clicked() {
                 action = Some(ReturnBarAction::Capture);
             }
         }
@@ -1961,7 +2001,7 @@ fn return_bar(
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "返回 App 资源库")
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("返回 App 资源库", "Back to app library", "アプリ一覧に戻る"))
         });
         let center = rect.center();
         let start_id = response.id.with("swipe-start");
@@ -2027,11 +2067,15 @@ fn return_bar(
             || drag.is_some_and(|d| d.y <= -12.0 && -d.y > d.x.abs());
         let previous = drag.is_some_and(|d| d.x.abs() >= 30.0 && d.x.abs() > d.y.abs());
         response.on_hover_text(if constrained {
-            "尺寸受限；返回资源库查看详情"
+            tr!("尺寸受限；返回资源库查看详情", "Size limited. See the app library for details.", "サイズ制限あり。詳しくはアプリ一覧で確認してください。")
         } else if placed.is_some_and(|window| !window.zoomable()) {
-            "上滑或点按返回 App 资源库；浏览器支持 Ctrl + 加号或减号调整字号"
+            tr!("上滑或点按返回 App 资源库；浏览器支持 Ctrl + 加号或减号调整字号",
+                "Swipe up or tap to return to the library. Use Ctrl + or Ctrl − in a browser to zoom.",
+                "上にスワイプまたはタップしてアプリ一覧へ。ブラウザーでは Ctrl と ＋ / − で拡大・縮小します。")
         } else {
-            "上滑或点按返回 App 资源库，横滑切换上一个窗口"
+            tr!("上滑或点按返回 App 资源库，横滑切换上一个窗口",
+                "Swipe up or tap for the library. Swipe sideways for the previous window.",
+                "上にスワイプまたはタップしてアプリ一覧へ。横にスワイプすると前のウィンドウに戻ります。")
         });
         if previous {
             action = Some(ReturnBarAction::Previous);

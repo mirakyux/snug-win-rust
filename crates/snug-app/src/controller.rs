@@ -241,7 +241,7 @@ pub struct Controller {
     crossdesk_restart: Arc<std::sync::Mutex<restart::Restart>>,
     keep_screen_on_dismiss: Arc<AtomicBool>,
     asklink_new_screen: Arc<AtomicBool>,
-    windows_primary_status: Arc<std::sync::Mutex<Option<String>>>,
+    windows_primary_status: Arc<std::sync::Mutex<Option<crate::primary_session::PrimaryStatus>>>,
     /// 上一次真的装到钩子上的区域；`set_region` 会起线程，不能每帧重复装。
     touch_region: Arc<std::sync::Mutex<Vec<(u32, TouchRegion)>>>,
     /// 钩子抛出的事件队列（关闭窗口 / 选区结束 / 选区取消）。
@@ -392,7 +392,11 @@ impl Controller {
                     }
                 })
                 .map_err(|error| {
-                    std::io::Error::new(error.kind(), format!("无法启动 UU 探测线程：{error}"))
+                    std::io::Error::new(error.kind(), trf!(
+                        "无法启动 UU 探测线程：{error}",
+                        "Could not start UU detection: {error}",
+                        "UU の検出を開始できませんでした：{error}"
+                    ))
                 })?;
         }
         let session_worker = controller.session.clone();
@@ -926,7 +930,7 @@ impl Controller {
                             && let Some(screen) = state.display_id.and_then(|id| startup_displays.projection_monitor(id))
                         {
                             if panel_handle.is_none() {
-                                panel_handle = snug_win::find_own_window(crate::ui::WINDOW_TITLE);
+                                panel_handle = snug_win::find_own_window(crate::ui::window_title());
                             }
                             if let Some(hwnd) = panel_handle {
                                 match snug_win::frame_of(hwnd) {
@@ -960,7 +964,11 @@ impl Controller {
                 running.store(false, Ordering::Relaxed);
                 return Err(std::io::Error::new(
                     error.kind(),
-                    format!("无法启动手机屏控制线程：{error}"),
+                    trf!(
+                        "无法启动手机屏控制线程：{error}",
+                        "Could not start the phone display controller: {error}",
+                        "スマホ画面の制御を開始できませんでした：{error}"
+                    ),
                 ));
             }
         };
@@ -1167,7 +1175,7 @@ impl Controller {
             .crossdesk_restart
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        (state.offered.clone(), state.status.clone())
+        (state.offered.clone(), state.status())
     }
 
     pub(crate) fn rustdesk_viewport(&self) -> Option<(u32, u32)> {
@@ -1198,7 +1206,7 @@ impl Controller {
     }
 
     pub(crate) fn windows_primary_status(&self) -> Option<String> {
-        self.windows_primary_status.lock().ok()?.clone()
+        self.windows_primary_status.lock().ok()?.as_ref().map(|status| status.text())
     }
 
     pub(crate) fn end_interrupted_remote(&self, ticket: ReconnectTicket) {
@@ -1569,7 +1577,7 @@ fn panel_recovery_bounds(state: &DeskState, frame: Rect, screen: Rect) -> Option
 }
 
 pub(crate) fn screen_label(screen: &snug_core::ScreenConfig) -> String {
-    format!("{} · {}", screen.effective_display_name(), screen.name)
+    format!("{} · {}", screen.effective_display_name(), snug_core::i18n::screen_name(&screen.name))
 }
 
 fn should_return_interrupted_cursor(
@@ -1876,6 +1884,18 @@ mod tests {
             super::screen_label(&screen),
             format!("Desk · {}", screen.name)
         );
+        use snug_core::i18n::{Language, with_language};
+        for (language, expected) in [
+            (Language::English, "Desk · Snug Phone"),
+            (Language::Japanese, "Desk · Snug スマホ画面"),
+        ] {
+            with_language(language, || {
+                assert_eq!(super::screen_label(&screen), expected);
+                let mut custom = screen.clone();
+                custom.name = "我的手机".into();
+                assert_eq!(super::screen_label(&custom), "Desk · 我的手机");
+            });
+        }
     }
 
     #[test]

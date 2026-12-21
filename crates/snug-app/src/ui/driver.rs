@@ -8,6 +8,36 @@ use super::PhoneHomeApp;
 use super::probes::{DriverProbeWorker, start_settings_probe};
 use crate::settings::DisplayDiagnosticsStatus;
 
+pub(super) enum ConnectionResult {
+    Connected,
+    Failed,
+    Stopped,
+    StartFailed(std::io::Error),
+}
+
+impl ConnectionResult {
+    pub(super) fn text(&self) -> String {
+        match self {
+            Self::Connected => tr!("上次连接成功", "Last connection succeeded", "前回の接続に成功しました").into(),
+            Self::Failed => tr!(
+                "虚拟屏准备失败。可重试连接或修复组件，详情见运行日志。",
+                "The virtual display is not ready. Retry or repair the driver. See the log for details.",
+                "仮想画面を準備できませんでした。再接続するか、ドライバーを修復してください。詳細はログをご確認ください。"
+            ).into(),
+            Self::Stopped => tr!(
+                "连接任务已停止，可重试连接。",
+                "Connection stopped. Try again.",
+                "接続が中断されました。もう一度お試しください。"
+            ).into(),
+            Self::StartFailed(error) => trf!(
+                "无法启动连接任务：{error}",
+                "Could not start the connection: {error}",
+                "接続を開始できませんでした：{error}"
+            ),
+        }
+    }
+}
+
 pub(super) struct DisplayDiagnosticsJob {
     stop: Option<std::sync::mpsc::Sender<()>>,
     result: std::sync::mpsc::Receiver<std::io::Result<SavedReport>>,
@@ -83,21 +113,21 @@ impl PhoneHomeApp {
                         .retry_failed_screen(self.active_screen.as_deref());
                 }
                 crate::info!("驱动：连接成功（{protocol:?}）");
-                "上次连接成功"
+                ConnectionResult::Connected
             }
             Ok(Err(error)) => {
                 crate::warn!("驱动：{error}");
-                "虚拟屏准备失败。可重试连接或修复组件，详情见运行日志。"
+                ConnectionResult::Failed
             }
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 crate::warn!("驱动：连接任务意外停止");
-                "连接任务已停止，可重试连接。"
+                ConnectionResult::Stopped
             }
         };
         self.driver_retry = None;
         self.driver_health_checked = None;
-        self.driver_connection_result = Some(message.into());
+        self.driver_connection_result = Some(message);
         self.controller.complete_driver_startup();
     }
 
@@ -124,7 +154,7 @@ impl PhoneHomeApp {
                 self.driver_connection_result = None;
             }
             Err(error) => {
-                self.driver_connection_result = Some(format!("无法启动连接任务：{error}"))
+                self.driver_connection_result = Some(ConnectionResult::StartFailed(error))
             }
         }
     }
@@ -246,7 +276,11 @@ impl PhoneHomeApp {
             Ok(Err(error)) => DisplayDiagnosticsStatus::Failed(error.to_string()),
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
-                DisplayDiagnosticsStatus::Failed("诊断任务意外中止".into())
+                DisplayDiagnosticsStatus::Failed(tr!(
+                    "诊断任务意外中止",
+                    "Diagnostics stopped unexpectedly",
+                    "診断が予期せず終了しました"
+                ).into())
             }
         };
         self.display_diagnostics = None;

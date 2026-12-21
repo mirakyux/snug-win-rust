@@ -22,13 +22,43 @@
 
 use eframe::egui;
 use crate::theme::tokens;
-use snug_core::config::ScreenResolution;
+use snug_core::config::{MAX_ZOOM_STEPS, MIN_ZOOM_STEPS, ScreenResolution};
 use snug_core::desk::PhoneScreenErrorKind;
+use snug_core::i18n::{Language, screen_name};
 use snug_core::{AppConfig, AppThemeMode, PhoneChoice, PhoneScreenMode, PhoneScreenSpec, ScreenConfig};
 
 mod desktop;
 mod models;
 mod resolution;
+
+const THEMES: [AppThemeMode; 3] = [AppThemeMode::Light, AppThemeMode::Dark, AppThemeMode::Auto];
+
+fn theme_label(theme: AppThemeMode) -> &'static str {
+    match theme {
+        AppThemeMode::Light => tr!("浅色", "Light", "ライト"),
+        AppThemeMode::Dark => tr!("深色", "Dark", "ダーク"),
+        AppThemeMode::Auto => tr!("跟随系统", "System", "システム"),
+    }
+}
+
+fn language_picker(ui: &mut egui::Ui, cfg: &mut AppConfig) {
+    let label = ui.label(tr!("语言", "Language", "言語"));
+    let compact = ui.spacing().interact_size.y < tokens::TOUCH_TARGET;
+    egui::ComboBox::from_id_salt("settings-language")
+        .width(156.0)
+        .height((tokens::TOUCH_TARGET + tokens::SPACE_S) * Language::ALL.len() as f32)
+        .selected_text(cfg.language.label())
+        .show_ui(ui, |ui| {
+            if compact {
+                crate::theme::compact_controls(ui);
+            }
+            for language in Language::ALL {
+                ui.selectable_value(&mut cfg.language, language, language.label());
+            }
+        })
+        .response
+        .labelled_by(label.id);
+}
 
 fn screen_spec_text(screen: &ScreenConfig) -> String {
     let resolution = screen.applied_resolution();
@@ -39,16 +69,18 @@ fn screen_behavior_controls(ui: &mut egui::Ui, screen: &mut ScreenConfig) -> boo
     use snug_core::ScreenBehavior::{Computer, TouchScreen};
     let previous = screen.behavior;
     let palette = crate::theme::palette(ui.visuals().dark_mode);
-    ui.label("屏幕模式");
+    ui.label(tr!("屏幕模式", "Screen mode", "画面モード"));
     let selected = match screen.behavior {
         None => 0,
         Some(TouchScreen) => 1,
         Some(Computer) => 2,
     };
+    let touch = tr!("触摸", "Touch", "タッチ");
+    let desktop = tr!("桌面", "Desktop", "デスクトップ");
     let (_, clicked) = crate::theme::segmented_control(
         ui,
         egui::Id::unique(("settings", "screen-behavior")),
-        &["按设备", "触摸", "桌面"],
+        &[tr!("按设备", "Auto", "自動"), touch, desktop],
         selected,
         None,
         palette,
@@ -60,18 +92,43 @@ fn screen_behavior_controls(ui: &mut egui::Ui, screen: &mut ScreenConfig) -> boo
             _ => Some(Computer),
         };
     }
-    let mode = match screen.effective_behavior() { Computer => "桌面", TouchScreen => "触摸" };
-    ui.weak(format!("已选{mode}模式。切换前会先归还窗口。"));
-    ui.collapsing("两种模式有什么不同？", |ui| {
-        ui.label("触摸模式一次铺满一个窗口，支持触控手势，可为支持的应用调整字号。");
-        ui.label("桌面模式可自由排布多个窗口，点按和拖动使用鼠标操作，适合键盘和鼠标。");
-        ui.label("按设备时，手机、平板使用触摸模式，电脑使用桌面模式。");
+    let mode = match screen.effective_behavior() {
+        Computer => desktop,
+        TouchScreen => touch,
+    };
+    ui.weak(trf!(
+        "已选{mode}模式。切换前会先归还窗口。",
+        "{mode} mode. Windows return to their original screens before you switch.",
+        "現在は{mode}モードです。切り替える前にウィンドウを元の画面に戻します。"
+    ));
+    ui.collapsing(tr!("两种模式有什么不同？", "How do these modes differ?", "モードの違い"), |ui| {
+        ui.label(tr!(
+            "触摸模式一次铺满一个窗口，支持触控手势，可为支持的应用调整字号。",
+            "Touch shows one window at a time, with gestures and text zoom in supported apps.",
+            "タッチではウィンドウを1つずつ全画面に表示します。ジェスチャーや対応アプリの文字サイズ調整が使えます。",
+        ));
+        ui.label(tr!(
+            "桌面模式可自由排布多个窗口，点按和拖动使用鼠标操作，适合键盘和鼠标。",
+            "Desktop lets you arrange multiple windows using a mouse and keyboard.",
+            "デスクトップではマウスとキーボードを使って複数のウィンドウを自由に配置できます。",
+        ));
+        ui.label(tr!(
+            "按设备时，手机、平板使用触摸模式，电脑使用桌面模式。",
+            "Auto uses Touch on phones and tablets, and Desktop on computers.",
+            "自動ではスマホとタブレットはタッチ、パソコンはデスクトップになります。",
+        ));
     });
     previous != screen.behavior
 }
 
 /// 字号放大档位（C# `ZoomCombo` 的 0~4），与 core 的 `MIN_ZOOM_STEPS`/`MAX_ZOOM_STEPS` 一致。
-pub const ZOOM_LABELS: [&str; 5] = ["0 级（原始字号）", "+1 级", "+2 级", "+3 级", "+4 级"];
+fn zoom_labels() -> [&'static str; 5] {
+    snug_core::i18n::current().select(
+        ["0 级（原始字号）", "+1 级", "+2 级", "+3 级", "+4 级"],
+        ["0 (original size)", "+1", "+2", "+3", "+4"],
+        ["0（元のサイズ）", "+1", "+2", "+3", "+4"],
+    )
+}
 
 pub(crate) const PHONE_SCREEN_MODES: [PhoneScreenMode; 3] = [
     PhoneScreenMode::Off,
@@ -81,14 +138,14 @@ pub(crate) const PHONE_SCREEN_MODES: [PhoneScreenMode; 3] = [
 
 pub(crate) fn phone_screen_mode_label(mode: PhoneScreenMode) -> &'static str {
     match mode {
-        PhoneScreenMode::Off => "关闭",
-        PhoneScreenMode::WhileConnected => "连接时显示",
-        PhoneScreenMode::Always => "始终显示",
+        PhoneScreenMode::Off => tr!("关闭", "Off", "オフ"),
+        PhoneScreenMode::WhileConnected => tr!("连接时显示", "Connected", "接続時"),
+        PhoneScreenMode::Always => tr!("始终显示", "Always", "常時"),
     }
 }
 
 fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
-    ui.strong("屏幕显示策略");
+    ui.strong(tr!("屏幕显示策略", "When to show screens", "画面の表示タイミング"));
     let palette = crate::theme::palette(ui.visuals().dark_mode);
     let mode = cfg.phone_screen_mode();
     let selected = PHONE_SCREEN_MODES
@@ -108,12 +165,28 @@ fn phone_screen_mode_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
         cfg.set_phone_screen_mode(PHONE_SCREEN_MODES[index]);
     }
     let hint = match cfg.phone_screen_mode() {
-        PhoneScreenMode::Off => "已启用的屏幕也会保持关闭。",
+        PhoneScreenMode::Off => tr!(
+            "已启用的屏幕也会保持关闭。",
+            "All screens stay off, even if enabled.",
+            "有効な画面も含め、すべての画面を非表示にします。",
+        ),
         PhoneScreenMode::WhileConnected if cfg.windows_primary_screen.is_some() => {
-            "指定的 Windows 主屏常驻，其他屏幕随远控会话显示。"
+            tr!(
+                "指定的 Windows 主屏常驻，其他屏幕随远控会话显示。",
+                "The Windows main display stays on. Other screens appear only during remote sessions.",
+                "Windows のメイン画面は常時表示し、ほかの画面はリモート接続時だけ表示します。",
+            )
         }
-        PhoneScreenMode::WhileConnected => "远控连入后显示屏幕，会话结束后收起。",
-        PhoneScreenMode::Always => "无需连接远控，屏幕也会保持在线。",
+        PhoneScreenMode::WhileConnected => tr!(
+            "远控连入后显示屏幕，会话结束后收起。",
+            "Show screens while connected and hide them when the session ends.",
+            "リモート接続時に画面を表示し、セッション終了時に閉じます。",
+        ),
+        PhoneScreenMode::Always => tr!(
+            "无需连接远控，屏幕也会保持在线。",
+            "Keep screens on even without a remote connection.",
+            "リモート接続がなくても画面を表示します。",
+        ),
     };
     ui.label(egui::RichText::new(hint).small().weak());
 }
@@ -125,13 +198,13 @@ fn touch_zoom_control_id(device: &str, direction: &str) -> egui::Id {
 fn touch_zoom_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
     let palette = crate::theme::palette(ui.visuals().dark_mode);
     for (device, label, steps) in [
-        ("phone", "手机", &mut cfg.zoom_steps),
-        ("tablet", "平板", &mut cfg.tablet_zoom_steps),
+        ("phone", snug_core::DeviceKind::Phone.display_name(), &mut cfg.zoom_steps),
+        ("tablet", snug_core::DeviceKind::Tablet.display_name(), &mut cfg.tablet_zoom_steps),
     ] {
         ui.horizontal(|ui| {
             ui.label(label);
             let target = egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET);
-            let decrement = format!("减小{label}应用字号");
+            let decrement = trf!("减小{label}应用字号", "{label}: decrease text size", "{label}のアプリの文字を小さくする");
             if ui
                 .add_enabled_ui(*steps > 0, |ui| {
                     crate::mobile_library::library_icon_control(
@@ -151,12 +224,14 @@ fn touch_zoom_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
                 *steps -= 1;
             }
             let level = if *steps == 0 {
-                "0 级"
+                tr!("0 级", "0", "0")
             } else {
                 zoom_label(*steps)
             };
-            ui.add_sized(target, egui::Label::new(level));
-            let increment = format!("增大{label}应用字号");
+            let level_width = (ui.available_width() - target.x - ui.spacing().item_spacing.x)
+                .clamp(1.0, target.x);
+            ui.add_sized([level_width, target.y], egui::Label::new(level));
+            let increment = trf!("增大{label}应用字号", "{label}: increase text size", "{label}のアプリの文字を大きくする");
             if ui
                 .add_enabled_ui(*steps < 4, |ui| {
                     crate::mobile_library::library_icon_control(
@@ -178,7 +253,11 @@ fn touch_zoom_controls(ui: &mut egui::Ui, cfg: &mut AppConfig) {
         });
     }
     ui.label(
-        egui::RichText::new("适用于终端和代码编辑器。0 级为原始字号。电脑屏触摸模式沿用平板设置。")
+        egui::RichText::new(tr!(
+            "适用于终端和代码编辑器。0 级为原始字号。电脑屏触摸模式沿用平板设置。",
+            "For terminals and code editors. 0 keeps the original size. Computers in Touch mode use the tablet setting.",
+            "ターミナルとコードエディターに適用します。0は元のサイズです。パソコンのタッチモードにはタブレットの設定を使います。",
+        ))
             .small()
             .weak(),
     );
@@ -205,22 +284,22 @@ impl SettingsTab {
     /// 左侧导航文字。
     pub fn nav_title(self) -> &'static str {
         match self {
-            SettingsTab::Home => "通用",
-            SettingsTab::Gestures => "交互",
-            SettingsTab::Diagnostics => "驱动与日志",
-            SettingsTab::About => "关于与更新",
-            SettingsTab::Screens => "屏幕",
+            SettingsTab::Home => tr!("通用", "General", "一般"),
+            SettingsTab::Gestures => tr!("交互", "Input", "操作"),
+            SettingsTab::Diagnostics => tr!("驱动与日志", "Driver & logs", "ドライバーとログ"),
+            SettingsTab::About => tr!("关于与更新", "About & updates", "Snug について・更新"),
+            SettingsTab::Screens => tr!("屏幕", "Screens", "画面"),
         }
     }
 
     /// 页面标题（对应 C# 子页顶部标题；首页是品牌行，用程序名）。
     pub fn page_title(self) -> &'static str {
         match self {
-            SettingsTab::Home => "通用",
-            SettingsTab::Gestures => "交互",
-            SettingsTab::Diagnostics => "驱动状态与实时日志",
-            SettingsTab::About => "关于与版本更新",
-            SettingsTab::Screens => "屏幕",
+            SettingsTab::Home => tr!("通用", "General", "一般"),
+            SettingsTab::Gestures => tr!("交互", "Input", "操作"),
+            SettingsTab::Diagnostics => tr!("驱动状态与实时日志", "Driver status & live logs", "ドライバーの状態とリアルタイムログ"),
+            SettingsTab::About => tr!("关于与版本更新", "About & updates", "Snug について・更新"),
+            SettingsTab::Screens => tr!("屏幕", "Screens", "画面"),
         }
     }
 
@@ -327,7 +406,7 @@ pub struct StatusInfo {
     pub watched_screen: Option<String>,
     pub phone_scale_percent: Option<i32>,
     pub phone_target_scale_percent: Option<i32>,
-    /// 能不能"重新进入手机屏"（C# `CanReenterPhoneScreen`：会话中且被收起过）。
+    /// 能不能tr!("重新进入手机屏", "Reopen phone screen", "スマホ画面を再表示")（C# `CanReenterPhoneScreen`：会话中且被收起过）。
     pub can_reenter: bool,
     /// 一句话状态（C# `GetStatusSummary()`）。
     pub status_summary: String,
@@ -361,7 +440,7 @@ impl Default for StatusInfo {
             phone_scale_percent: None,
             phone_target_scale_percent: None,
             can_reenter: false,
-            status_summary: "待机中".to_string(),
+            status_summary: tr!("待机中", "Standby", "待機中").to_string(),
             current_version: snug_core::version::APP_VERSION.to_string(),
             self_contained: true,
         }
@@ -393,18 +472,45 @@ impl UpdateUiState {
     /// 页面上的状态文案（逐字对齐 C# `RefreshUpdateUi` / `OnCheckUpdate` / `OnInstallUpdate`）。
     pub fn status_text(&self, current_version: &str) -> String {
         match self {
-            UpdateUiState::Idle => "点击右侧按钮检查 GitHub 最新正式版".to_string(),
-            UpdateUiState::Checking => "正在向 GitHub 查询最新版本...".to_string(),
-            UpdateUiState::UpToDate => format!("已是最新版本（v{current_version}）"),
+            UpdateUiState::Idle => tr!(
+                "点击右侧按钮检查 GitHub 最新正式版",
+                "Check GitHub for the latest stable release.",
+                "GitHub で最新の正式版を確認できます。",
+            ).to_string(),
+            UpdateUiState::Checking => tr!("正在向 GitHub 查询最新版本...", "Checking GitHub for updates…", "GitHub で更新を確認中…").to_string(),
+            UpdateUiState::UpToDate => trf!(
+                "已是最新版本（v{current_version}）",
+                "Up to date (v{current_version})",
+                "最新バージョンです（v{current_version}）"
+            ),
             UpdateUiState::Available { version, .. } => {
-                format!("发现新版本 v{version}（点击可直接下载、校验 SHA-256 并重启升级）")
+                trf!(
+                    "发现新版本 v{version}（点击可直接下载、校验 SHA-256 并重启升级）",
+                    "v{version} is available. Download, verify the SHA-256 checksum and restart to update.",
+                    "v{version} が利用できます。ダウンロード後、SHA-256 を検証して再起動します。"
+                )
             }
-            UpdateUiState::Downloading { version, progress } => {
-                format!("正在下载 v{version}... {:.0}%", progress * 100.0)
-            }
-            UpdateUiState::Ready => "校验通过，正在还原窗口并重启更新...".to_string(),
-            UpdateUiState::CheckFailed(message) => format!("检查更新失败：{message}"),
-            UpdateUiState::InstallFailed { message, .. } => format!("更新失败：{message}"),
+            UpdateUiState::Downloading { version, progress } => trf!(
+                "正在下载 v{version}... {:.0}%",
+                "Downloading v{version}… {:.0}%",
+                "v{version} をダウンロード中… {:.0}%",
+                progress * 100.0,
+            ),
+            UpdateUiState::Ready => tr!(
+                "校验通过，正在还原窗口并重启更新...",
+                "Verified. Restoring windows and restarting to update…",
+                "検証が完了しました。ウィンドウを元に戻し、再起動して更新しています…",
+            ).to_string(),
+            UpdateUiState::CheckFailed(message) => trf!(
+                "检查更新失败：{message}",
+                "Could not check for updates: {message}",
+                "更新を確認できませんでした：{message}"
+            ),
+            UpdateUiState::InstallFailed { message, .. } => trf!(
+                "更新失败：{message}",
+                "Update failed: {message}",
+                "更新に失敗しました：{message}"
+            ),
         }
     }
 
@@ -501,11 +607,27 @@ pub(crate) fn gestures_changed(before: &AppConfig, after: &AppConfig) -> bool {
 pub fn change_hint(impact: ChangeImpact) -> Option<&'static str> {
     match impact {
         ChangeImpact::None => None,
-        ChangeImpact::RefreshHomeBar => Some("截图按钮会在底栏即时刷新。"),
-        ChangeImpact::ReloadGestures => Some("手势设置会在下一次接管触控时生效。"),
-        ChangeImpact::RebuildPhoneScreen => Some("显示与字号设置已保存。"),
+        ChangeImpact::RefreshHomeBar => Some(tr!(
+            "截图按钮会在底栏即时刷新。",
+            "The screenshot button updates immediately.",
+            "下部バーのスクリーンショットボタンにすぐに反映されます。",
+        )),
+        ChangeImpact::ReloadGestures => Some(tr!(
+            "手势设置会在下一次接管触控时生效。",
+            "Gesture settings take effect the next time Snug handles touch input.",
+            "次にタッチ入力を受け付ける際にジェスチャー設定が反映されます。",
+        )),
+        ChangeImpact::RebuildPhoneScreen => Some(tr!(
+            "显示与字号设置已保存。",
+            "Display and text size settings saved.",
+            "表示と文字サイズの設定を保存しました。",
+        )),
         ChangeImpact::Theme => None,
-        ChangeImpact::Screens => Some("屏幕设置已保存。切换应用不会更改分辨率。"),
+        ChangeImpact::Screens => Some(tr!(
+            "屏幕设置已保存。切换应用不会更改分辨率。",
+            "Screen settings saved. Switching apps keeps the same resolution.",
+            "画面設定を保存しました。アプリを切り替えても解像度は変わりません。",
+        )),
     }
 }
 
@@ -514,7 +636,11 @@ pub fn change_hint(impact: ChangeImpact) -> Option<&'static str> {
 /// C# 允许这么配（没有拦截），这里同样不阻止，只提示——否则用户会以为更新坏了。
 pub fn both_off_hint(cfg: &AppConfig, autostart: bool) -> Option<&'static str> {
     if !autostart && !cfg.auto_check_updates {
-        Some("自启与自动检查更新都已关闭：程序不会随登录启动，也不会主动发现新版本。")
+        Some(tr!(
+            "自启与自动检查更新都已关闭：程序不会随登录启动，也不会主动发现新版本。",
+            "Snug won’t start at sign-in or check for updates automatically.",
+            "サインイン時の自動起動と更新の自動確認はどちらもオフです。",
+        ))
     } else {
         None
     }
@@ -522,8 +648,16 @@ pub fn both_off_hint(cfg: &AppConfig, autostart: bool) -> Option<&'static str> {
 
 /// 关于页的版本行（C# `AboutVersionText`）。
 pub fn version_line(current_version: &str, self_contained: bool) -> String {
-    let kind = if self_contained { "自包含版" } else { "框架依赖版" };
-    format!("当前版本：v{current_version}（{kind}）")
+    let kind = if self_contained {
+        tr!("自包含版", "standalone", "自己完結型")
+    } else {
+        tr!("框架依赖版", "framework-dependent", "フレームワーク依存型")
+    };
+    trf!(
+        "当前版本：v{current_version}（{kind}）",
+        "Current version: v{current_version} ({kind})",
+        "現在のバージョン：v{current_version}（{kind}）"
+    )
 }
 
 fn virtual_display_status(status: &StatusInfo) -> &str {
@@ -531,59 +665,82 @@ fn virtual_display_status(status: &StatusInfo) -> &str {
     use snug_win::driver_health::PipeAccess;
 
     if status.driver_reconnecting {
-        return "正在准备虚拟屏…";
+        return tr!("正在准备虚拟屏…", "Preparing virtual display…", "仮想ディスプレイを準備中…");
     }
+    let detected = tr!(
+        "已检测到，可尝试连接",
+        "Driver detected. Try connecting.",
+        "ドライバーを検出しました。接続をお試しください。",
+    );
     if let Some(health) = &status.driver_health {
         if !health.installed {
-            return "尚未安装";
+            return tr!("尚未安装", "Not installed", "未インストール");
         }
         if health.problem_code.is_some() || health.started == Some(false) {
-            return "Windows 设备异常，可尝试修复";
+            return tr!(
+                "Windows 设备异常，可尝试修复",
+                "Windows reported a device problem. Try repairing the driver.",
+                "Windows がデバイスの異常を検出しました。ドライバーを修復してください。",
+            );
         }
         return match health.access {
-            PipeAccess::Direct(VddProtocol::Legacy) => "需要修复",
-            PipeAccess::Direct(VddProtocol::V2) => "已检测到，可尝试连接",
-            PipeAccess::RequiresElevation if status.driver_broker_connected => "连接成功",
-            PipeAccess::RequiresElevation => "连接需要管理员权限",
-            PipeAccess::Busy => "连接繁忙，可稍后重试",
-            PipeAccess::ElevatedAccessDenied | PipeAccess::Missing | PipeAccess::Unavailable => "暂不可用",
+            PipeAccess::Direct(VddProtocol::Legacy) => tr!("需要修复", "Repair needed", "修復が必要です"),
+            PipeAccess::Direct(VddProtocol::V2) => detected,
+            PipeAccess::RequiresElevation if status.driver_broker_connected => tr!("连接成功", "Connected", "接続済み"),
+            PipeAccess::RequiresElevation => tr!(
+                "连接需要管理员权限",
+                "Administrator access required to connect",
+                "接続には管理者権限が必要です",
+            ),
+            PipeAccess::Busy => tr!("连接繁忙，可稍后重试", "Connection busy. Try again later.", "使用中です。しばらくしてから再試行してください。"),
+            PipeAccess::ElevatedAccessDenied | PipeAccess::Missing | PipeAccess::Unavailable => tr!(
+                "暂不可用",
+                "Temporarily unavailable",
+                "一時的に利用できません",
+            ),
         };
     }
-    if status.pipe_available { "已检测到，可尝试连接" } else { "尚未检测到" }
+    if status.pipe_available {
+        detected
+    } else {
+        tr!("尚未检测到", "Not detected", "未検出")
+    }
 }
 
 /// 提权文案（C# `ElevationText`）。
 pub fn elevation_text(elevated: bool) -> &'static str {
     if elevated {
-        "管理员权限运行中"
+        tr!("管理员权限运行中", "Running as administrator", "管理者として実行中")
     } else {
-        "当前权限：普通用户"
+        tr!("当前权限：普通用户", "Running as a standard user", "標準ユーザーとして実行中")
     }
 }
 
 /// 字号档位 → 下拉选项下标（越界夹回 0~4）。
 pub fn zoom_index(steps: i32) -> usize {
-    steps.clamp(0, ZOOM_LABELS.len() as i32 - 1) as usize
+    steps.clamp(MIN_ZOOM_STEPS, MAX_ZOOM_STEPS) as usize
 }
 
 /// 档位 → 下拉文字。
 pub fn zoom_label(steps: i32) -> &'static str {
-    ZOOM_LABELS[zoom_index(steps)]
+    zoom_labels()[zoom_index(steps)]
 }
 
 /// 仅在用户点应用时写入配置的分辨率草稿。
-const RESOLUTION_PRESETS: &[(i32, i32, &str)] = &[
-    (720, 1280, "720 × 1280 · 轻量竖屏"),
-    (900, 1600, "900 × 1600 · 均衡竖屏"),
-    (1080, 1920, "1080 × 1920 · 默认"),
-    (1080, 2400, "1080 × 2400 · 长屏"),
-    (1440, 2560, "1440 × 2560 · 高清竖屏"),
-    (1280, 720, "1280 × 720 · 轻量横屏"),
-    (1920, 1080, "1920 × 1080 · 全高清横屏"),
-    (1200, 1920, "1200 × 1920 · 平板竖屏"),
-    (1536, 2048, "1536 × 2048 · 平板 4:3"),
-    (1600, 1200, "1600 × 1200 · 平板横屏"),
-];
+fn resolution_presets() -> [(i32, i32, &'static str); 10] {
+    [
+        (720, 1280, tr!("720 × 1280 · 轻量竖屏", "720 × 1280 · Light portrait", "720 × 1280 · 縦・軽量")),
+        (900, 1600, tr!("900 × 1600 · 均衡竖屏", "900 × 1600 · Balanced", "900 × 1600 · 縦・標準")),
+        (1080, 1920, tr!("1080 × 1920 · 默认", "1080 × 1920 · Default", "1080 × 1920 · 既定")),
+        (1080, 2400, tr!("1080 × 2400 · 长屏", "1080 × 2400 · Tall", "1080 × 2400 · 縦長")),
+        (1440, 2560, tr!("1440 × 2560 · 高清竖屏", "1440 × 2560 · HD portrait", "1440 × 2560 · 縦・高精細")),
+        (1280, 720, tr!("1280 × 720 · 轻量横屏", "1280 × 720 · Light landscape", "1280 × 720 · 横・軽量")),
+        (1920, 1080, tr!("1920 × 1080 · 全高清横屏", "1920 × 1080 · Full HD", "1920 × 1080 · 横・フルHD")),
+        (1200, 1920, tr!("1200 × 1920 · 平板竖屏", "1200 × 1920 · Tablet portrait", "1200 × 1920 · タブレット縦")),
+        (1536, 2048, tr!("1536 × 2048 · 平板 4:3", "1536 × 2048 · Tablet 4:3", "1536 × 2048 · タブレット 4:3")),
+        (1600, 1200, tr!("1600 × 1200 · 平板横屏", "1600 × 1200 · Tablet landscape", "1600 × 1200 · タブレット横")),
+    ]
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct DirectionDraft {
@@ -622,7 +779,7 @@ impl ResolutionDraft {
             width: resolution.width.to_string(),
             height: resolution.height.to_string(),
             last_direction: resolution.orientation(),
-            custom: !RESOLUTION_PRESETS
+            custom: !resolution_presets()
                 .iter()
                 .any(|&(width, height, _)| resolution == ScreenResolution { width, height }),
         }
@@ -663,7 +820,7 @@ impl ResolutionDraft {
     }
 
     fn select_preset(&mut self, index: usize) {
-        let (width, height, _) = RESOLUTION_PRESETS[index];
+        let (width, height, _) = resolution_presets()[index];
         self.fill_size(ScreenResolution { width, height });
     }
 
@@ -677,7 +834,12 @@ impl ResolutionDraft {
         let candidate = self.resolution();
         let direction = candidate.map_or(fallback, ScreenResolution::orientation);
         let suggested = ScreenResolution::for_device(device, direction);
-        let label = format!("填入机型建议 · {} × {}", suggested.width, suggested.height);
+        let label = trf!(
+            "填入机型建议 · {} × {}",
+            "Use suggested size · {} × {}",
+            "機種の推奨値を入力 · {} × {}",
+            suggested.width, suggested.height,
+        );
         let response = ui.add_enabled_ui(candidate != Some(suggested), |ui| {
             ui.add_sized(
                 [ui.available_width(), target_height],
@@ -690,10 +852,10 @@ impl ResolutionDraft {
     }
 
     fn label(&self) -> &'static str {
-        if self.custom { return "自定义"; }
-        RESOLUTION_PRESETS.iter().find_map(|&(width, height, label)| {
+        if self.custom { return tr!("自定义", "Custom", "カスタム"); }
+        resolution_presets().iter().find_map(|&(width, height, label)| {
             (self.resolution() == Some(ScreenResolution { width, height })).then_some(label)
-        }).unwrap_or("自定义")
+        }).unwrap_or(tr!("自定义", "Custom", "カスタム"))
     }
 
     fn resolution(&self) -> Option<ScreenResolution> {
@@ -741,13 +903,13 @@ impl ResolutionDraft {
 }
 
 fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
-    ui.label("分辨率（物理像素）");
+    ui.label(tr!("分辨率（物理像素）", "Resolution (pixels)", "解像度（物理ピクセル）"));
     egui::ComboBox::from_id_salt(("resolution-preset", id))
         .selected_text(draft.label())
         .width(ui.available_width())
         .truncate()
         .show_ui(ui, |ui| {
-            for (index, &(_, _, label)) in RESOLUTION_PRESETS.iter().enumerate() {
+            for (index, &(_, _, label)) in resolution_presets().iter().enumerate() {
                 if ui
                     .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new(label))
                     .clicked()
@@ -756,7 +918,11 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
                 }
             }
             if ui
-                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new("自定义"))
+                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new(tr!(
+                    "自定义",
+                    "Custom",
+                    "カスタム",
+                )))
                 .clicked()
             {
                 draft.custom = true;
@@ -766,14 +932,14 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
         let field_width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(48.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label("宽");
+                ui.label(tr!("宽", "Width", "幅"));
                 ui.add_sized(
                     [field_width, tokens::FIELD_HEIGHT],
                     egui::TextEdit::singleline(&mut draft.width),
                 );
             });
             ui.vertical(|ui| {
-                ui.label("高");
+                ui.label(tr!("高", "Height", "高さ"));
                 ui.add_sized(
                     [field_width, tokens::FIELD_HEIGHT],
                     egui::TextEdit::singleline(&mut draft.height),
@@ -783,7 +949,11 @@ fn resolution_fields(ui: &mut egui::Ui, draft: &mut ResolutionDraft, id: &str) {
         if let Some(size) = draft.resolution() {
             draft.last_direction = size.orientation();
         } else {
-            ui.label("宽高需为 320–8192 之间的偶数。");
+            ui.label(tr!(
+                "宽高需为 320–8192 之间的偶数。",
+                "Use even numbers from 320 to 8192 for both dimensions.",
+                "幅と高さには320～8192の偶数を入力してください。",
+            ));
         }
     }
 }
@@ -800,11 +970,19 @@ pub(super) fn screen_list_row(
 ) -> bool {
     let palette = crate::theme::palette(ui.visuals().dark_mode);
     let arrow_width = 24.0;
-    let pending_width = if has_unapplied_resolution { 48.0 } else { 0.0 };
+    let pending = has_unapplied_resolution.then(|| {
+        ui.painter().layout_no_wrap(
+            tr!("待应用", "Pending", "未適用").to_owned(),
+            egui::FontId::proportional(tokens::FONT_CAPTION),
+            palette.warn,
+        )
+    });
+    let pending_width = pending.as_ref().map_or(0.0, |text| text.size().x + tokens::SPACE_S);
+    let name = screen_name(&screen.name);
     let text_width =
         (ui.available_width() - 2.0 * tokens::SPACE_M - arrow_width - pending_width).max(1.0);
     let mut title = egui::text::LayoutJob::simple(
-        screen.name.clone(),
+        name.to_owned(),
         egui::FontId::proportional(tokens::FONT_TOUCH_LABEL),
         palette.text,
         text_width,
@@ -842,7 +1020,7 @@ pub(super) fn screen_list_row(
     } else {
         tokens::DESKTOP_CONTROL_RADIUS
     };
-    let description = format!("编辑屏幕设置：{}，{}", screen.name, summary);
+    let description = trf!("编辑屏幕设置：{name}，{summary}", "Edit screen: {name}, {summary}", "画面設定を編集：{name}、{summary}");
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, description.clone())
     });
@@ -864,14 +1042,10 @@ pub(super) fn screen_list_row(
     let caption_pos = title_pos + egui::vec2(0.0, title.size().y);
     ui.painter().galley(title_pos, title, palette.text);
     ui.painter().galley(caption_pos, caption, palette.text_weak);
-    if has_unapplied_resolution {
-        ui.painter().text(
-            egui::pos2(rect.right() - tokens::SPACE_M - arrow_width, center_y),
-            egui::Align2::RIGHT_CENTER,
-            "待应用",
-            egui::FontId::proportional(tokens::FONT_CAPTION),
-            palette.warn,
-        );
+    if let Some(pending) = pending {
+        let right = rect.right() - tokens::SPACE_M - arrow_width;
+        let pos = egui::pos2(right - pending.size().x, center_y - pending.size().y / 2.0);
+        ui.painter().galley(pos, pending, palette.warn);
     }
     crate::mobile_library::paint_glyph(
         ui.painter(),
@@ -882,7 +1056,7 @@ pub(super) fn screen_list_row(
         crate::mobile_library::Glyph::ArrowRight,
         palette.text_weak,
     );
-    let response = response.on_hover_text("编辑屏幕设置");
+    let response = response.on_hover_text(tr!("编辑屏幕设置", "Edit screen settings", "画面設定を編集"));
     response.clicked()
 }
 
@@ -906,18 +1080,17 @@ pub(super) fn screen_resolution_editor(
 
     crate::theme::card_frame(palette, tokens::CARD_PADDING).show(ui, |ui| {
         ui.label(
-            egui::RichText::new("分辨率与画面")
+            egui::RichText::new(tr!("分辨率与画面", "Resolution & scaling", "解像度と表示"))
                 .size(tokens::FONT_SECTION)
                 .strong(),
         );
         let current = screen.applied_resolution();
         let candidate = draft.resolution();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("当前 {} × {}", current.width, current.height));
+            ui.label(trf!("当前 {} × {}", "Current: {} × {}", "現在 {} × {}", current.width, current.height));
             if draft.differs_from_screen(screen) {
                 if let Some(candidate) = candidate {
-                    ui.label(egui::RichText::new(format!(
-                        "→ 待应用 {} × {}",
+                    ui.label(egui::RichText::new(trf!("→ 待应用 {} × {}", "→ Pending: {} × {}", "→ 未適用 {} × {}",
                         candidate.width, candidate.height
                     )).color(palette.accent));
                 }
@@ -933,9 +1106,9 @@ pub(super) fn screen_resolution_editor(
         let can_apply = candidate.is_some() && (dirty || failed);
         ui.horizontal_wrapped(|ui| {
             let apply_label = if failed && !dirty {
-                "重新应用"
+                tr!("重新应用", "Reapply", "再適用")
             } else {
-                "应用分辨率"
+                tr!("应用分辨率", "Apply", "適用")
             };
             let mut apply_clicked = false;
             ui.add_enabled_ui(can_apply, |ui| {
@@ -981,7 +1154,11 @@ pub(super) fn screen_resolution_editor(
                     visuals.fg_stroke.color,
                 );
                 apply_clicked = response.clicked();
-                response.on_hover_text("将预览中的分辨率与画面设置应用到这块屏");
+                response.on_hover_text(tr!(
+                    "将预览中的分辨率与画面设置应用到这块屏",
+                    "Apply the previewed resolution and display settings to this screen",
+                    "プレビューの解像度と表示設定をこの画面に適用",
+                ));
             });
             if apply_clicked {
                 if draft.apply(screen) {
@@ -1006,7 +1183,11 @@ pub(super) fn screen_resolution_editor(
                     "resolution-default",
                     id.as_str(),
                 )),
-                "载入默认分辨率到草稿；点击应用后才生效",
+                tr!(
+                    "载入默认分辨率到草稿；点击应用后才生效",
+                    "Load the default resolution. Select Apply to use it.",
+                    "既定の解像度を入力します。「適用」で反映します。",
+                ),
                 crate::mobile_library::Glyph::Restore,
                 palette,
                 egui::vec2(target_height, target_height),
@@ -1032,7 +1213,7 @@ pub(super) fn screen_resolution_editor(
                         "resolution-undo",
                         id.as_str(),
                     )),
-                    "撤销尚未应用的分辨率和画面更改",
+                    tr!("撤销尚未应用的分辨率和画面更改", "Undo pending resolution and display changes", "解像度と表示の未適用の変更を取り消す"),
                     crate::mobile_library::Glyph::Undo,
                     palette,
                     egui::vec2(target_height, target_height),
@@ -1052,27 +1233,41 @@ pub(super) fn screen_resolution_editor(
             if candidate.is_none() {
                 ui.colored_label(
                     ui.visuals().error_fg_color,
-                    "分辨率草稿无效，修正后再应用。",
+                    tr!("分辨率草稿无效，修正后再应用。", "Enter a valid resolution before applying.", "解像度を修正してから適用してください。"),
                 );
             } else {
-                ui.weak("未应用的更改会保留在屏幕列表中，返回后可继续编辑或撤销。");
+                ui.weak(tr!(
+                    "未应用的更改会保留在屏幕列表中，返回后可继续编辑或撤销。",
+                    "Changes stay in the screen list until you apply or undo them.",
+                    "未適用の変更は画面一覧に残ります。戻って編集や取り消しができます。",
+                ));
             }
         }
         if let Some(other) = draft.pending_other(screen) {
-            ui.weak(format!(
+            ui.weak(trf!(
                 "{}待应用 {} × {}，可在「调整清晰度」中切换。",
+                "{}: {} × {} pending. Switch orientation under Adjust clarity.",
+                "{}の {} × {} は未適用です。「鮮明さを調整」で向きを切り替えられます。",
                 other.orientation().display_name(), other.width, other.height,
             ));
         }
         if reset_notice.as_deref() == Some(id.as_str()) {
-            ui.label(egui::RichText::new("默认分辨率已载入草稿；点击应用后生效。")
+            ui.label(egui::RichText::new(tr!(
+                "默认分辨率已载入草稿；点击应用后生效。",
+                "Default resolution loaded. Select Apply to use it.",
+                "既定の解像度を入力しました。「適用」で反映します。",
+            ))
                 .small()
                 .color(palette.accent));
         }
         if failed {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                "Windows 未确认目标分辨率，请重新应用。",
+                tr!(
+                    "Windows 未确认目标分辨率，请重新应用。",
+                    "Windows didn’t confirm this resolution. Try applying it again.",
+                    "Windows で解像度の変更を確認できません。もう一度適用してください。",
+                ),
             );
         }
 
@@ -1217,7 +1412,7 @@ impl SettingsWindow {
     fn select_screen_detail(&mut self, screen: &ScreenConfig) {
         self.screen_detail = Some(screen.id.clone());
         self.last_hint = None;
-        self.screen_name_draft.clone_from(&screen.name);
+        self.reset_name_draft(screen);
         self.screen_display_name_draft = screen.display_name.clone().unwrap_or_default();
         self.confirm_delete = false;
         self.reset_scroll = true;
@@ -1271,7 +1466,7 @@ impl SettingsWindow {
             && let Some(old) = previous.iter().find(|old| old.id == *id)
         {
             if old.name != screen.name {
-                self.screen_name_draft.clone_from(&screen.name);
+                self.reset_name_draft(screen);
             }
             if old.display_name != screen.display_name {
                 self.screen_display_name_draft = screen.display_name.clone().unwrap_or_default();
@@ -1357,7 +1552,7 @@ impl SettingsWindow {
 
     pub fn show_update_only(&mut self, ui: &mut egui::Ui) {
         egui::CentralPanel::default().show(ui, |ui| {
-            Self::card(ui, "软件更新", |ui| self.update_controls(ui));
+            Self::card(ui, tr!("软件更新", "Software update", "ソフトウェア更新"), |ui| self.update_controls(ui));
         });
     }
 
@@ -1403,9 +1598,9 @@ impl SettingsWindow {
                     let screen_form = !live_screen
                         && (self.screen_detail.is_some() || self.adding_screen);
                     let back_label = if back_to_screen || screen_form {
-                        "‹ 屏幕设置"
+                        tr!("‹ 屏幕设置", "‹ Screen settings", "‹ 画面設定")
                     } else {
-                        "‹ 应用"
+                        tr!("‹ 应用", "‹ Apps", "‹ アプリ")
                     };
                     if crate::mobile_library::library_icon_control(
                         ui,
@@ -1426,11 +1621,11 @@ impl SettingsWindow {
                         }
                     }
                     let title = if self.adding_screen {
-                        "添加屏幕"
+                        tr!("添加屏幕", "Add screen", "画面を追加")
                     } else if self.tab == SettingsTab::Screens && self.screen_detail.is_some() {
-                        "屏幕设置"
+                        tr!("屏幕设置", "Screen settings", "画面設定")
                     } else {
-                        "设置"
+                        tr!("设置", "Settings", "設定")
                     };
                     ui.label(
                         egui::RichText::new(title)
@@ -1439,8 +1634,12 @@ impl SettingsWindow {
                     );
                     if self.read_only {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new("只读预览").color(palette.accent))
-                                .on_hover_text("正常启动后，可在托盘的「桌面设置」中修改。");
+                            ui.label(egui::RichText::new(tr!("只读预览", "Read-only", "プレビュー")).color(palette.accent))
+                                .on_hover_text(tr!(
+                                    "正常启动后，可在托盘的「桌面设置」中修改。",
+                                    "Start Snug normally and open Desktop settings from the tray to make changes.",
+                                    "通常起動し、トレイの「デスクトップ設定」から変更できます。",
+                                ));
                         });
                     }
                 });
@@ -1555,14 +1754,16 @@ impl SettingsWindow {
             ui.add_space(6.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(format!(
-                        "配置保存失败：{error}。当前设置尚未保存，退出或重启后可能丢失。"
+                    egui::RichText::new(trf!(
+                        "配置保存失败：{error}。当前设置尚未保存，退出或重启后可能丢失。",
+                        "Could not save settings: {error}. Changes may be lost when you exit or restart.",
+                        "設定を保存できませんでした：{error}。終了や再起動で変更が失われる可能性があります。"
                     ))
                     .color(ui.visuals().error_fg_color),
                 )
                 .wrap(),
             );
-            if ui.button("重试保存").clicked() {
+            if ui.button(tr!("重试保存", "Retry save", "保存を再試行")).clicked() {
                 self.actions.push(SettingsAction::RetrySaveConfig);
             }
         }
@@ -1632,7 +1833,7 @@ impl SettingsWindow {
     /// 通用：常用设置在前，更新与驱动诊断按需展开。
     fn page_home(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, scroll_to_diagnostics: bool) {
         let palette = crate::theme::palette(ui.visuals().dark_mode);
-        Self::card(ui, "启动", |ui| {
+        Self::card(ui, tr!("启动", "Startup", "起動"), |ui| {
             self.editing_controls(ui);
             let mut enabled = self.status.autostart.unwrap_or(false);
             let label = self.autostart_label();
@@ -1645,37 +1846,40 @@ impl SettingsWindow {
             self.show_autostart_error(ui);
         });
         ui.add_space(tokens::SPACE_S);
-        Self::card(ui, "外观", |ui| {
+        Self::card(ui, tr!("外观", "Appearance", "外観"), |ui| {
             self.editing_controls(ui);
-            let modes = [AppThemeMode::Light, AppThemeMode::Dark, AppThemeMode::Auto];
-            let selected = modes
+            let selected = THEMES
                 .iter()
                 .position(|&mode| mode == cfg.theme)
                 .expect("every theme mode has a visible option");
             let (_, clicked) = crate::theme::segmented_control(
                 ui,
                 egui::Id::unique(("settings", "theme")),
-                &["浅色", "深色", "跟随系统"],
+                &THEMES.map(theme_label),
                 selected,
                 None,
                 palette,
             );
             if let Some(index) = clicked {
-                cfg.theme = modes[index];
+                cfg.theme = THEMES[index];
             }
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().interact_size.y = tokens::TOUCH_TARGET;
+                language_picker(ui, cfg);
+            });
         });
         ui.add_space(8.0);
         if ui
             .add_sized(
                 [ui.available_width(), tokens::TOUCH_TARGET],
-                egui::Button::new("更新与关于").selected(self.show_updates),
+                egui::Button::new(tr!("更新与关于", "Updates & about", "更新とアプリ情報")).selected(self.show_updates),
             )
             .clicked()
         {
             self.show_updates = !self.show_updates;
         }
         if self.show_updates {
-            Self::card(ui, "软件更新", |ui| {
+            Self::card(ui, tr!("软件更新", "Software update", "ソフトウェア更新"), |ui| {
                 self.editing_controls(ui);
                 self.page_about(ui, cfg);
             });
@@ -1684,51 +1888,83 @@ impl SettingsWindow {
         let diagnostics_header = ui
             .add_sized(
                 [ui.available_width(), tokens::TOUCH_TARGET],
-                egui::Button::new("驱动与日志").selected(self.show_diagnostics),
+                egui::Button::new(tr!("驱动与日志", "Driver & logs", "ドライバーとログ")).selected(self.show_diagnostics),
             );
         if diagnostics_header.clicked() {
             self.show_diagnostics = !self.show_diagnostics;
         }
         if scroll_to_diagnostics && self.show_diagnostics {
-            ui.scroll_to_rect(diagnostics_header.rect, Some(egui::Align::Min));
+            ui.scroll_to_rect_animation(
+                diagnostics_header.rect,
+                Some(egui::Align::Min),
+                egui::style::ScrollAnimation::none(),
+            );
         }
         if self.show_diagnostics {
-            Self::card(ui, "驱动诊断", |ui| {
+            Self::card(ui, tr!("驱动诊断", "Driver diagnostics", "ドライバーの診断"), |ui| {
                 self.page_diagnostics(ui);
             });
         }
-        ui.collapsing("Windows 专属远控", |ui| {
+        ui.collapsing(tr!("Windows 专属远控", "Remote access on Windows", "Windows のリモート接続"), |ui| {
             self.editing_controls(ui);
-            ui.label(egui::RichText::new("只影响 Windows 上对应远控客户端的识别与连接。")
+            ui.label(egui::RichText::new(tr!(
+                "只影响 Windows 上对应远控客户端的识别与连接。",
+                "These settings only affect how Snug detects and connects to Windows remote clients.",
+                "Windows の各リモートアプリの検出と接続にのみ反映されます。",
+            ))
                 .small()
                 .weak());
             ui.add_space(tokens::SPACE_XS);
-            Self::labeled_checkbox(ui, &mut cfg.uu_background_wait, "UU 切后台时保留屏幕",
-                "会话信号暂失时最多等待 10 分钟；可从托盘立即结束。");
+            Self::labeled_checkbox(ui, &mut cfg.uu_background_wait, tr!(
+                "UU 切后台时保留屏幕",
+                "Keep screens when UU is in the background",
+                "UU がバックグラウンドでも画面を維持",
+            ),
+                tr!(
+                    "会话信号暂失时最多等待 10 分钟；可从托盘立即结束。",
+                    "Wait up to 10 minutes if the signal drops. End the session sooner from the tray.",
+                    "接続信号が途切れても最大10分待ちます。トレイからすぐに終了できます。",
+                ));
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.crossdesk_enabled,
-                "启用 CrossDesk（实验性）",
-                "识别 CrossDesk 被控端；手机端请使用绝对鼠标。",
+                tr!("启用 CrossDesk（实验性）", "Enable CrossDesk (experimental)", "CrossDesk を有効にする（試験機能）"),
+                tr!(
+                    "识别 CrossDesk 被控端；手机端请使用绝对鼠标。",
+                    "Detect CrossDesk host sessions. Use absolute mouse mode on your phone.",
+                    "CrossDesk のホスト接続を検出します。スマホではマウスの絶対座標モードをお使いください。",
+                ),
             );
             self.crossdesk_restart_controls(ui, cfg);
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.rustdesk_enabled,
-                "启用 RustDesk（实验性）",
-                "检测 Windows 受控会话；画布适配需要支持 Snug 视口协议。",
+                tr!("启用 RustDesk（实验性）", "Enable RustDesk (experimental)", "RustDesk を有効にする（試験機能）"),
+                tr!(
+                    "检测 Windows 受控会话；画布适配需要支持 Snug 视口协议。",
+                    "Detect incoming Windows sessions. Canvas sizing requires Snug viewport support.",
+                    "Windows への接続を検出します。キャンバスの調整には Snug のビューポート機能への対応が必要です。",
+                ),
             );
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.asklink_enabled,
-                "启用连连控（实验性）",
-                "识别被控悬浮窗；建议始终显示，并在手机端选择触控。",
+                tr!("启用连连控（实验性）", "Enable AskLink (experimental)", "AskLink を有効にする（試験機能）"),
+                tr!(
+                    "识别被控悬浮窗；建议始终显示，并在手机端选择触控。",
+                    "Detect the host overlay. Use Always and select Touch after connecting.",
+                    "ホストのフローティングウィンドウを検出します。「常時」を選び、接続後にタッチモードをお使いください。",
+                ),
             );
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.sunlogin_enabled,
-                "启用向日葵（实验性）",
-                "检测被控会话，并按手机屏设置建屏或收屏。",
+                tr!("启用向日葵（实验性）", "Enable Sunlogin (experimental)", "Sunlogin を有効にする（試験機能）"),
+                tr!(
+                    "检测被控会话，并按手机屏设置建屏或收屏。",
+                    "Detect incoming sessions and show or hide screens based on your settings.",
+                    "リモート接続を検出し、スマホ画面の設定に合わせて画面を表示・非表示にします。",
+                ),
             );
         });
         self.page_footer(ui, cfg);
@@ -1736,11 +1972,11 @@ impl SettingsWindow {
 
     fn autostart_label(&self) -> &'static str {
         if self.status.autostart_changing {
-            "正在保存登录自启设置…"
+            tr!("正在保存登录自启设置…", "Saving startup settings…", "自動起動の設定を保存中…")
         } else if self.status.autostart.is_none() {
-            "正在读取登录自启状态…"
+            tr!("正在读取登录自启状态…", "Checking startup settings…", "自動起動の設定を確認中…")
         } else {
-            "登录后以管理员身份启动"
+            tr!("登录后以管理员身份启动", "Start as administrator at sign-in", "サインイン時に管理者として起動")
         }
     }
 
@@ -1750,9 +1986,17 @@ impl SettingsWindow {
 
     fn autostart_description(&self) -> &'static str {
         if self.status.elevated {
-            "登录约 20 秒后在后台启动，无需再次确认 UAC"
+            tr!(
+                "登录约 20 秒后在后台启动，无需再次确认 UAC",
+                "Starts in the background about 20 seconds after sign-in without another UAC prompt.",
+                "サインインから約20秒後、UAC の再確認なしでバックグラウンド起動します。",
+            )
         } else {
-            "请在管理员 Snug 中修改此设置"
+            tr!(
+                "请在管理员 Snug 中修改此设置",
+                "Run Snug as administrator to change this setting.",
+                "変更するには Snug を管理者として実行してください。",
+            )
         }
     }
 
@@ -1777,7 +2021,7 @@ impl SettingsWindow {
         let screens = cfg.effective_screens();
         crate::theme::card_frame(palette, tokens::CARD_PADDING).show(ui, |ui| {
             ui.label(
-                egui::RichText::new(format!("当前状态　{}", self.status.status_summary))
+                egui::RichText::new(trf!("当前状态　{}", "Status: {}", "状態：{}", self.status.status_summary))
                     .strong()
                     .color(palette.accent),
             );
@@ -1786,7 +2030,11 @@ impl SettingsWindow {
                     .iter()
                     .find(|screen| screen.id == watched_id)
                     .map_or_else(|| watched_id.to_owned(), ScreenConfig::effective_display_name);
-                ui.label(egui::RichText::new(format!("正在看「{watched_name}」"))
+                ui.label(egui::RichText::new(trf!(
+                    "正在看「{watched_name}」",
+                    "Viewing “{watched_name}”",
+                    "「{watched_name}」を表示中"
+                ))
                     .small()
                     .weak());
             }
@@ -1795,7 +2043,7 @@ impl SettingsWindow {
         self.show_windows_display_scale(ui, cfg.use_uu_super_screen);
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new("屏幕列表")
+                egui::RichText::new(tr!("屏幕列表", "Screens", "画面一覧"))
                     .size(tokens::FONT_SECTION)
                     .strong(),
             );
@@ -1806,7 +2054,7 @@ impl SettingsWindow {
                 crate::mobile_library::library_icon_control(
                     ui,
                     egui::Id::unique(("settings", "mobile", "add-screen")),
-                    "添加屏幕",
+                    tr!("添加屏幕", "Add screen", "画面を追加"),
                     crate::mobile_library::Glyph::Plus,
                     palette,
                     egui::vec2(tokens::ICON_CONTROL_TARGET, tokens::ICON_CONTROL_TARGET),
@@ -1821,7 +2069,7 @@ impl SettingsWindow {
             if crate::mobile_library::library_icon_control(
                 ui,
                 egui::Id::unique(("settings", "mobile", "preview-screen")),
-                "预览界面",
+                tr!("预览界面", "Preview", "プレビュー"),
                 crate::mobile_library::Glyph::Eye,
                 palette,
                 egui::vec2(tokens::ICON_CONTROL_TARGET, tokens::ICON_CONTROL_TARGET),
@@ -1835,9 +2083,17 @@ impl SettingsWindow {
         });
         if screens.is_empty() {
             ui.label(if self.read_only {
-                "还没有屏幕。正常启动后，请从托盘的「桌面设置」添加。"
+                tr!(
+                    "还没有屏幕。正常启动后，请从托盘的「桌面设置」添加。",
+                    "No screens yet. Start Snug normally and add one in Desktop settings from the tray.",
+                    "画面はまだありません。通常起動し、トレイの「デスクトップ設定」から追加してください。",
+                )
             } else {
-                "还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。"
+                tr!(
+                    "还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。",
+                    "Add a screen to set its orientation, resolution and remote display options.",
+                    "画面を追加すると、画面ごとに向きや解像度、リモート表示を設定できます。",
+                )
             });
         }
         for screen in &screens {
@@ -1846,7 +2102,7 @@ impl SettingsWindow {
                 "{} · {}{}",
                 screen.device.kind.display_name(),
                 screen_spec_text(screen),
-                if watching { " · 正在看" } else { "" }
+                if watching { tr!(" · 正在看", " · Viewing", " · 表示中") } else { "" }
             );
             let pending = self
                 .resolution_drafts
@@ -1879,7 +2135,11 @@ impl SettingsWindow {
                             self.select_screen_detail(screen);
                         }
                         if self.read_only {
-                            let status = if screen.enabled { "已启用" } else { "已停用" };
+                            let status = if screen.enabled {
+                                tr!("已启用", "Enabled", "有効")
+                            } else {
+                                tr!("已停用", "Disabled", "無効")
+                            };
                             let color = if screen.enabled { palette.accent } else { palette.text_weak };
                             ui.add_sized(
                                 [checkbox_width, tokens::TOUCH_TARGET],
@@ -1891,7 +2151,7 @@ impl SettingsWindow {
                         if ui
                             .add_sized(
                                 [checkbox_width, tokens::TOUCH_TARGET],
-                                egui::Checkbox::new(&mut enabled, "启用"),
+                                egui::Checkbox::new(&mut enabled, tr!("启用", "Enable", "有効")),
                             )
                             .changed()
                         {
@@ -1907,9 +2167,16 @@ impl SettingsWindow {
             ui.add_space(tokens::SPACE_S);
         }
         let hint = if self.read_only {
-            "如需修改，请正常启动 Snug，打开托盘的「桌面设置」。".to_owned()
+            tr!(
+                "如需修改，请正常启动 Snug，打开托盘的「桌面设置」。",
+                "To make changes, start Snug normally and open Desktop settings from the tray.",
+                "変更するには通常起動し、トレイの「デスクトップ設定」を開いてください。",
+            ).to_owned()
         } else {
-            format!("勾选「启用」后可选择这块屏幕。最多保存 {} 块。", ScreenConfig::LIMIT)
+            trf!(
+                "勾选「启用」后可选择这块屏幕。最多保存 {} 块。",
+                "Select Enable to use a screen. Save up to {} screens.",
+                "「有効」にすると選択できます。最大{}画面まで保存できます。", ScreenConfig::LIMIT)
         };
         ui.label(egui::RichText::new(hint).small().weak());
         ui.add_space(tokens::SPACE_S);
@@ -1918,16 +2185,24 @@ impl SettingsWindow {
             phone_screen_mode_controls(ui, cfg);
         });
         if !cfg.use_uu_super_screen && !self.status.pipe_available {
-            ui.label("虚拟显示器驱动未就绪");
-            if ui.add_enabled(!self.read_only, egui::Button::new("安装 / 修复驱动")).clicked() {
+            ui.label(tr!("虚拟显示器驱动未就绪", "Virtual display driver not ready", "仮想ディスプレイドライバーの準備ができていません"));
+            if ui.add_enabled(!self.read_only, egui::Button::new(tr!(
+                "安装 / 修复驱动",
+                "Install or repair driver",
+                "ドライバーをインストール・修復",
+            ))).clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
         }
         ui.add_space(tokens::SPACE_S);
-        ui.collapsing("Windows 专属显示行为", |ui| {
+        ui.collapsing(tr!("Windows 专属显示行为", "Windows display options", "Windows の表示オプション"), |ui| {
             self.editing_controls(ui);
             ui.label(
-                egui::RichText::new("多屏、UU 复用和 Windows 系统显示选项。")
+                egui::RichText::new(tr!(
+                    "多屏、UU 复用和 Windows 系统显示选项。",
+                    "Multiple screens, UU Super Screen and Windows display settings.",
+                    "複数画面、UU スーパー画面の利用、Windows のディスプレイ設定。",
+                ))
                     .small()
                     .weak(),
             );
@@ -1944,15 +2219,27 @@ impl SettingsWindow {
         if cfg.phone_screen_mode() == PhoneScreenMode::Always {
             ui.checkbox(
                 &mut cfg.keep_windows_between_sessions,
-                "远控断开后，将窗口留在当前虚拟屏",
+                tr!("远控断开后，将窗口留在当前虚拟屏", "Keep windows on the virtual screen after disconnecting", "切断後もウィンドウを仮想画面に残す"),
             );
         }
-        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
+        ui.checkbox(&mut cfg.simultaneous_screens, tr!(
+            "同时显示已启用的屏幕",
+            "Show all enabled screens at once",
+            "有効な画面をすべて同時に表示",
+        ));
         ui.checkbox(
             &mut cfg.phone_safe_area,
-            "下次建屏时避让竖屏手机刘海和底部工具栏",
+            tr!(
+                "下次建屏时避让竖屏手机刘海和底部工具栏",
+                "Leave room for the notch and bottom toolbar on new portrait phone screens",
+                "次回からスマホの縦画面でノッチと下部ツールバーを避ける",
+            ),
         )
-        .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
+        .on_hover_text(tr!(
+            "下次创建虚拟手机屏时生效，适用于实际远控画面。",
+            "Takes effect in remote sessions the next time the phone screen is created.",
+            "次にスマホ画面を作成したときにリモート画面に反映されます。",
+        ));
         self.windows_primary_controls(ui, cfg);
     }
 
@@ -1962,51 +2249,79 @@ impl SettingsWindow {
         }
         ui.add_space(tokens::SPACE_S);
         if use_uu_super_screen {
-            ui.label("UU 超级屏的分辨率和缩放由 UU 管理。");
+            ui.label(tr!(
+                "UU 超级屏的分辨率和缩放由 UU 管理。",
+                "UU controls the resolution and scale of UU Super Screen.",
+                "UU スーパー画面の解像度と拡大率は UU で管理します。",
+            ));
         } else if let Some(percent) = self.status.phone_scale_percent {
             if self.status.phone_target_scale_percent == Some(200) && percent < 200 {
                 ui.colored_label(
                     crate::theme::palette(ui.visuals().dark_mode).warn,
-                    format!("当前缩放 {percent}% · 建议 Snug 手机屏设为 200%"),
+                    trf!(
+                        "当前缩放 {percent}% · 建议 Snug 手机屏设为 200%",
+                        "Scale: {percent}% · Recommended for the Snug phone screen: 200%",
+                        "現在の拡大率：{percent}% · Snug スマホ画面の推奨値：200%"
+                    ),
                 );
-                ui.label("如果 QQ 等应用内容偏小，请在 Windows 中只选择 Snug 手机屏调整缩放，无需更改分辨率。");
+                ui.label(tr!(
+                    "如果 QQ 等应用内容偏小，请在 Windows 中只选择 Snug 手机屏调整缩放，无需更改分辨率。",
+                    "If apps like QQ look too small, change the scale for the Snug phone screen only in Windows. Keep the resolution as is.",
+                    "QQ などが小さく表示される場合は、Windows で Snug のスマホ画面だけを選び、解像度を変えずに拡大率を調整してください。",
+                ));
             } else {
-                ui.label(format!("Snug 屏幕缩放 {percent}%"));
+                ui.label(trf!("Snug 屏幕缩放 {percent}%", "Snug screen scale: {percent}%", "Snug 画面の拡大率：{percent}%"));
             }
         }
         if !use_uu_super_screen && ui.add_sized(
             [ui.available_width(), tokens::TOUCH_TARGET],
-            egui::Button::new("打开 Windows 显示设置"),
+            egui::Button::new(tr!("打开 Windows 显示设置", "Open Windows display settings", "Windows のディスプレイ設定を開く")),
         ).clicked() {
             self.actions.push(SettingsAction::OpenWindowsDisplaySettings);
         }
     }
 
     fn windows_primary_controls(&self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        ui.checkbox(&mut cfg.use_uu_super_screen, "复用现有 UU 超级屏（重启 Snug 生效）");
+        ui.checkbox(&mut cfg.use_uu_super_screen, tr!(
+            "复用现有 UU 超级屏（重启 Snug 生效）",
+            "Use an existing UU Super Screen (restart Snug to apply)",
+            "既存の UU スーパー画面を使う（Snug の再起動後に反映）",
+        ));
         if cfg.use_uu_super_screen {
             cfg.windows_primary_screen = None;
-            ui.weak("请在 UU 中开启一块独立扩展的超级屏，Snug 会在该屏显示面板。分辨率和缩放由 UU 管理。");
+            ui.weak(tr!(
+                "请在 UU 中开启一块独立扩展的超级屏，Snug 会在该屏显示面板。分辨率和缩放由 UU 管理。",
+                "Enable UU Super Screen as a separate extended display in UU. Snug shows its panel there. UU controls resolution and scale.",
+                "UU でスーパー画面を独立した拡張ディスプレイに設定してください。Snug はそこにパネルを表示します。解像度と拡大率は UU で管理します。",
+            ));
             return;
         }
         let screens = cfg.effective_screens();
         let enabled = screens.iter().filter(|screen| screen.enabled);
         let mut selected = cfg.windows_primary_screen.clone();
         let option_label = |screen: &ScreenConfig| {
-            format!("{} · {}", screen.effective_display_name(), screen.name)
+            format!("{} · {}", screen.effective_display_name(), screen_name(&screen.name))
         };
         let label = enabled.clone()
             .find(|screen| selected.as_deref() == Some(&screen.id))
-            .map_or_else(|| "不指定".to_owned(), option_label);
-        ui.label("Windows 系统主屏");
+            .map_or_else(|| tr!("不指定", "None", "指定しない").to_owned(), option_label);
+        ui.label(tr!("Windows 系统主屏", "Windows main display", "Windows のメイン画面"));
         let mode_off = cfg.phone_screen_mode() == PhoneScreenMode::Off;
         let has_screen = enabled.clone().next().is_some();
         let help = if mode_off {
-            "先选择「连接时显示」或「始终显示」，再指定系统主屏。"
+            tr!(
+                "先选择「连接时显示」或「始终显示」，再指定系统主屏。",
+                "Select Connected or Always before choosing a main display.",
+                "メイン画面を指定するには「接続時」または「常時」を選んでください。",
+            )
         } else if !has_screen {
-            "请先启用一块屏幕。"
+            tr!("请先启用一块屏幕。", "Enable a screen first.", "先に画面を有効にしてください。")
         } else {
-            "指定的屏幕将常驻。任务栏、系统提示和新窗口可能出现在远端屏幕上。"
+            tr!(
+                "指定的屏幕将常驻。任务栏、系统提示和新窗口可能出现在远端屏幕上。",
+                "The selected screen stays on. The taskbar, system notifications and new windows may appear on the remote screen.",
+                "指定した画面は常時表示されます。タスクバー、システム通知、新しいウィンドウがリモート画面に表示されることがあります。",
+            )
         };
         ui.weak(help);
         ui.add_enabled_ui(!mode_off && has_screen, |ui| {
@@ -2020,7 +2335,7 @@ impl SettingsWindow {
                 .width(ui.available_width().min(320.0))
                 .truncate()
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, None, "不指定");
+                    ui.selectable_value(&mut selected, None, tr!("不指定", "None", "指定しない"));
                     for screen in enabled {
                         ui.selectable_value(
                             &mut selected,
@@ -2041,10 +2356,22 @@ impl SettingsWindow {
 
     fn crossdesk_restart_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         if !cfg.crossdesk_enabled { return; }
-        ui.checkbox(&mut cfg.crossdesk_restart_when_idle, "新屏无法选中时，空闲后自动重启 CrossDesk");
+        ui.checkbox(&mut cfg.crossdesk_restart_when_idle, tr!(
+            "新屏无法选中时，空闲后自动重启 CrossDesk",
+            "Restart CrossDesk when idle if a new screen can’t be selected",
+            "新しい画面を選べない場合、待機時に CrossDesk を自動再起動",
+        ));
         let (host, message) = &self.status.crossdesk_restart;
-        if ui.add_enabled(host.is_some(), egui::Button::new("重启 CrossDesk 被控端"))
-            .on_disabled_hover_text("等被控端空闲且远控会话结束后可用。").clicked()
+        if ui.add_enabled(host.is_some(), egui::Button::new(tr!(
+            "重启 CrossDesk 被控端",
+            "Restart CrossDesk host",
+            "CrossDesk ホストを再起動",
+        )))
+            .on_disabled_hover_text(tr!(
+                "等被控端空闲且远控会话结束后可用。",
+                "Available when the host is idle and the remote session has ended.",
+                "接続が終了し、ホストが待機状態になると利用できます。",
+            )).clicked()
             && let Some(host) = host
         {
             self.actions.push(SettingsAction::RestartCrossDesk(host.clone()));
@@ -2060,10 +2387,10 @@ impl SettingsWindow {
         mut changed: bool,
         target_height: f32,
     ) {
-        ui.label(egui::RichText::new("方向与使用模式").strong());
+        ui.label(egui::RichText::new(tr!("方向与使用模式", "Orientation & mode", "向きとモード")).strong());
         changed |= screen_behavior_controls(ui, screen);
         ui.add_space(tokens::SPACE_S);
-        ui.label(egui::RichText::new("设备型号").strong());
+        ui.label(egui::RichText::new(tr!("设备型号", "Device model", "機種")).strong());
         changed |= self.edit_model(ui, screen);
         let draft = self
             .resolution_drafts
@@ -2097,7 +2424,7 @@ impl SettingsWindow {
         };
         ui.add(
             egui::Label::new(
-                egui::RichText::new(&screen.name)
+                egui::RichText::new(screen_name(&screen.name))
                     .size(tokens::FONT_TITLE_COMPACT)
                     .strong(),
             )
@@ -2118,7 +2445,7 @@ impl SettingsWindow {
             changed |= self.edit_screen_name(ui, &mut screen, false);
             changed |= self.edit_display_name(ui, cfg, &mut screen, false);
             ui.add_space(8.0);
-            changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+            changed |= ui.checkbox(&mut screen.enabled, tr!("启用这块屏", "Enable this screen", "この画面を有効にする")).changed();
         }
         ui.add_space(12.0);
         self.edit_screen_options(ui, cfg, &mut screen, changed, tokens::TOUCH_TARGET);
@@ -2126,17 +2453,21 @@ impl SettingsWindow {
             Self::add_other_direction(ui, cfg, &screen);
             ui.add_space(tokens::SPACE_L);
             if self.confirm_delete {
-                ui.label(egui::RichText::new("删除这块屏？").strong());
-                ui.label("屏幕会撤除，上面的窗口放回原处；应用保持打开。");
+                ui.label(egui::RichText::new(tr!("删除这块屏？", "Remove this screen?", "この画面を削除しますか？")).strong());
+                ui.label(tr!(
+                    "屏幕会撤除，上面的窗口放回原处；应用保持打开。",
+                    "Windows return to their original screens. Apps stay open.",
+                    "この画面を削除し、ウィンドウを元の位置に戻します。アプリは閉じません。",
+                ));
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(egui::Button::new("确认删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
+                        .add(egui::Button::new(tr!("确认删除", "Remove", "削除する")).min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                         .clicked()
                     {
                         self.remove_screen(cfg, id);
                     }
                     if ui
-                        .add(egui::Button::new("取消删除").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
+                        .add(egui::Button::new(tr!("取消删除", "Cancel", "キャンセル")).min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)))
                         .clicked()
                     {
                         self.confirm_delete = false;
@@ -2145,7 +2476,7 @@ impl SettingsWindow {
             } else if ui
                 .add(
                     egui::Button::new(
-                        egui::RichText::new("删除这块屏")
+                        egui::RichText::new(tr!("删除这块屏", "Remove screen", "この画面を削除"))
                             .color(crate::theme::palette(ui.visuals().dark_mode).warn),
                     )
                     .min_size(egui::vec2(120.0, tokens::TOUCH_TARGET)),
@@ -2158,13 +2489,27 @@ impl SettingsWindow {
         if on_screen {
             ui.separator();
             if cfg.windows_primary_screen.as_deref() == Some(id) {
-                ui.label("取消后将尝试恢复原来的 Windows 主屏，这块屏仍可继续使用。");
-                if ui.add(egui::Button::new("取消主屏").min_size(egui::vec2(116.0, tokens::TOUCH_TARGET))).clicked() {
+                ui.label(tr!(
+                    "取消后将尝试恢复原来的 Windows 主屏，这块屏仍可继续使用。",
+                    "Snug will try to restore your previous Windows main display. You can still use this screen.",
+                    "以前の Windows メイン画面に戻します。この画面は引き続き使えます。",
+                ));
+                let unpin = egui::Button::new(tr!("取消主屏", "Unset main display", "メイン画面の指定を解除"));
+                if ui.add(unpin.min_size(egui::vec2(116.0, tokens::TOUCH_TARGET))).clicked() {
                     self.actions.push(SettingsAction::UnpinScreenById(id.into()));
                 }
             }
-            ui.label("退出会归还这块屏上的窗口。使用 CrossDesk 或连连控时，会保留显示器供重新选择。");
-            if ui.add(egui::Button::new(if self.confirm_dismiss { "确认退出此屏幕" } else { "退出此屏幕" })
+            ui.label(tr!(
+                "退出会归还这块屏上的窗口。使用 CrossDesk 或连连控时，会保留显示器供重新选择。",
+                "Leaving returns your windows. With CrossDesk or AskLink, the display stays available to select again.",
+                "退出するとウィンドウを元に戻します。CrossDesk と AskLink では、再選択できるように画面を残します。",
+            ));
+            let exit = if self.confirm_dismiss {
+                tr!("确认退出此屏幕", "Confirm exit", "退出する")
+            } else {
+                tr!("退出此屏幕", "Leave screen", "この画面を終了")
+            };
+            if ui.add(egui::Button::new(exit)
                 .min_size(egui::vec2(116.0, tokens::TOUCH_TARGET))).clicked() {
                 if self.confirm_dismiss {
                     self.actions.push(SettingsAction::DismissScreenById(id.into()));
@@ -2173,20 +2518,22 @@ impl SettingsWindow {
                     self.confirm_dismiss = true;
                 }
             }
-            if self.confirm_dismiss && ui.button("取消退出").clicked() { self.confirm_dismiss = false; }
+            if self.confirm_dismiss && ui.button(tr!("取消退出", "Cancel", "キャンセル")).clicked() {
+                self.confirm_dismiss = false;
+            }
         }
         self.page_footer(ui, cfg);
     }
 
     fn page_add_screen(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         ui.label(
-            egui::RichText::new("添加屏幕")
+            egui::RichText::new(tr!("添加屏幕", "Add screen", "画面を追加"))
                 .size(tokens::FONT_TITLE_COMPACT)
                 .strong(),
         );
         ui.add_space(12.0);
         let previous_kind = self.new_screen_kind;
-        ui.label("设备");
+        ui.label(tr!("设备", "Device", "デバイス"));
         let kinds = [
             snug_core::DeviceKind::Phone,
             snug_core::DeviceKind::Tablet,
@@ -2200,7 +2547,7 @@ impl SettingsWindow {
         let (_, clicked) = crate::theme::segmented_control(
             ui,
             egui::Id::unique(("settings", "new-screen-kind")),
-            &["手机", "平板", "电脑"],
+            &kinds.map(snug_core::DeviceKind::display_name),
             selected,
             None,
             palette,
@@ -2213,14 +2560,18 @@ impl SettingsWindow {
         resolution_fields(ui, &mut self.new_screen_resolution, "new-screen");
         self.new_model_controls(ui, tokens::TOUCH_TARGET);
         ui.add_space(8.0);
-        ui.label("名字（可选）");
+        ui.label(tr!("名字（可选）", "Name (optional)", "名前（任意）"));
         ui.add_sized(
             [ui.available_width(), tokens::FIELD_HEIGHT],
-            egui::TextEdit::singleline(&mut self.new_screen_name).hint_text("例如：手机工作区"),
+            egui::TextEdit::singleline(&mut self.new_screen_name).hint_text(tr!(
+                "例如：手机工作区",
+                "e.g. Work phone",
+                "例：仕事用スマホ",
+            )),
         );
         let display_name = self.new_display_name_field(ui, cfg, false);
         ui.add_space(12.0);
-        let add = egui::Button::new("确认添加")
+        let add = egui::Button::new(tr!("确认添加", "Add", "追加する"))
             .min_size(egui::vec2(ui.available_width(), tokens::TOUCH_TARGET));
         self.confirm_add_screen(ui, cfg, display_name, add);
     }
@@ -2228,12 +2579,16 @@ impl SettingsWindow {
     fn screen_session_actions(&mut self, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         if self.confirm_dismiss {
-            ui.label(egui::RichText::new("收起手机屏？").strong());
-            ui.label("窗口还原，应用保持打开，可从胶囊或托盘重新进入。");
+            ui.label(egui::RichText::new(tr!("收起手机屏？", "Hide the phone screen?", "スマホ画面を隠しますか？")).strong());
+            ui.label(tr!(
+                "窗口还原，应用保持打开，可从胶囊或托盘重新进入。",
+                "Windows return to their original screens. Apps stay open. Reopen from the floating button or tray.",
+                "ウィンドウを元に戻します。アプリは閉じません。フローティングボタンやトレイから再表示できます。",
+            ));
             if ui
                 .add_sized(
                     [ui.available_width(), tokens::TOUCH_TARGET],
-                    egui::Button::new("收起并还原窗口"),
+                    egui::Button::new(tr!("收起并还原窗口", "Hide and restore windows", "隠してウィンドウを元に戻す")),
                 )
                 .clicked()
             {
@@ -2242,7 +2597,11 @@ impl SettingsWindow {
                 self.open = false;
             }
             if ui
-                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new("继续使用"))
+                .add_sized([ui.available_width(), tokens::TOUCH_TARGET], egui::Button::new(tr!(
+                    "继续使用",
+                    "Keep using",
+                    "使い続ける",
+                )))
                 .clicked()
             {
                 self.confirm_dismiss = false;
@@ -2251,7 +2610,7 @@ impl SettingsWindow {
             if ui
                 .add_sized(
                     [ui.available_width(), tokens::TOUCH_TARGET],
-                    egui::Button::new("收起手机屏"),
+                    egui::Button::new(tr!("收起手机屏", "Hide phone screen", "スマホ画面を隠す")),
                 )
                 .clicked()
             {
@@ -2261,7 +2620,7 @@ impl SettingsWindow {
             && ui
                 .add_sized(
                     [ui.available_width(), tokens::TOUCH_TARGET],
-                    egui::Button::new("重新进入手机屏"),
+                    egui::Button::new(tr!("重新进入手机屏", "Reopen phone screen", "スマホ画面を再表示")),
                 )
                 .clicked()
         {
@@ -2270,24 +2629,32 @@ impl SettingsWindow {
     }
 
     fn page_gestures(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        Self::card(ui, "触控手势", |ui| {
+        Self::card(ui, tr!("触控手势", "Touch gestures", "タッチジェスチャー"), |ui| {
             self.editing_controls(ui);
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.gestures,
-                "开启触控手势",
-                "将滑动、长按转换为桌面滚动、选字拖拽和右键。",
+                tr!("开启触控手势", "Enable touch gestures", "タッチジェスチャーを有効にする"),
+                tr!(
+                    "将滑动、长按转换为桌面滚动、选字拖拽和右键。",
+                    "Swipe or hold to scroll, select text, drag or right-click.",
+                    "スワイプや長押しでスクロール、文字選択、ドラッグ、右クリックができます。",
+                ),
             );
             ui.add_space(tokens::SPACE_XS);
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.screenshot,
-                "显示截图按钮",
-                "截取当前窗口，可继续裁剪或复制。",
+                tr!("显示截图按钮", "Show screenshot button", "スクリーンショットボタンを表示"),
+                tr!(
+                    "截取当前窗口，可继续裁剪或复制。",
+                    "Capture the current window, then crop or copy it.",
+                    "現在のウィンドウを撮影し、切り抜きやコピーができます。",
+                ),
             );
         });
         ui.add_space(tokens::SPACE_S);
-        Self::card(ui, "字号放大", |ui| {
+        Self::card(ui, tr!("字号放大", "Text size", "文字サイズ"), |ui| {
             self.editing_controls(ui);
             touch_zoom_controls(ui, cfg);
         });
@@ -2295,7 +2662,7 @@ impl SettingsWindow {
 
         // These controls are Windows-specific additions to the common touch
         // controls, so keep them available without crowding the first screen.
-        ui.collapsing("Windows 专属手势选项", |ui| {
+        ui.collapsing(tr!("Windows 专属手势选项", "Windows gesture options", "Windows のジェスチャー設定"), |ui| {
             self.editing_controls(ui);
             if !cfg.gestures {
                 ui.disable();
@@ -2303,26 +2670,42 @@ impl SettingsWindow {
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.gesture_scroll,
-                "单指滑动转为平滑滚动与 60fps 惯性",
-                "长按半秒后拖动可划选；浏览器标签栏仍可直接点击。",
+                tr!(
+                    "单指滑动转为平滑滚动与 60fps 惯性",
+                    "Smooth one-finger scrolling with 60 fps inertia",
+                    "1本指でなめらかにスクロール（60 fps の慣性付き）",
+                ),
+                tr!(
+                    "长按半秒后拖动可划选；浏览器标签栏仍可直接点击。",
+                    "Hold for half a second and drag to select text. You can still tap browser tabs directly.",
+                    "0.5秒長押ししてドラッグすると文字を選択できます。ブラウザーのタブは直接タップできます。",
+                ),
             );
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.copy_after_selection,
-                "划选后显示复制、粘贴、删除操作条",
-                "终端用 Ctrl+Shift+C / V；删除用 Backspace。",
+                tr!("划选后显示复制、粘贴、删除操作条", "Show Copy, Paste and Delete after selecting text", "文字選択後にコピー、貼り付け、削除を表示"),
+                tr!(
+                    "终端用 Ctrl+Shift+C / V；删除用 Backspace。",
+                    "Terminals use Ctrl+Shift+C or Ctrl+Shift+V. Delete uses Backspace.",
+                    "ターミナルでは Ctrl+Shift+C と Ctrl+Shift+V、削除には Backspace を使います。",
+                ),
             );
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.gesture_long_press_right_click,
-                "长按松开触发鼠标右键",
-                "终端内可关闭，避免右键粘贴。",
+                tr!("长按松开触发鼠标右键", "Right-click when you release a long press", "長押しして離すと右クリック"),
+                tr!("终端内可关闭，避免右键粘贴。", "Turn this off to avoid pasting in terminals.", "オフにするとターミナルでの意図しない貼り付けを防げます。"),
             );
             Self::labeled_checkbox(
                 ui,
                 &mut cfg.gestures_injected_only,
-                "仅接管 UU 注入的触控事件",
-                "本机物理鼠标仍可正常点击和拖拽。",
+                tr!("仅接管 UU 注入的触控事件", "Handle only touch input from UU", "UU からのタッチ入力だけを処理"),
+                tr!(
+                    "本机物理鼠标仍可正常点击和拖拽。",
+                    "You can still click and drag with a local mouse.",
+                    "パソコンのマウスでは通常どおりクリックやドラッグができます。",
+                ),
             );
         });
         self.page_footer(ui, cfg);
@@ -2333,10 +2716,10 @@ impl SettingsWindow {
             self.editing_controls(ui);
             self.driver_controls(ui);
         });
-        ui.collapsing("高级与权限", |ui| {
+        ui.collapsing(tr!("高级与权限", "Advanced & permissions", "詳細設定と権限"), |ui| {
             self.editing_controls(ui);
             ui.label(elevation_text(self.status.elevated));
-            if !self.status.elevated && ui.button("以管理员身份重启").clicked() {
+            if !self.status.elevated && ui.button(tr!("以管理员身份重启", "Restart as administrator", "管理者として再起動")).clicked() {
                 self.actions.push(SettingsAction::RestartElevated);
             }
         });
@@ -2352,16 +2735,16 @@ impl SettingsWindow {
                 .add_enabled(
                     !self.status.driver_reconnecting,
                     egui::Button::new(if self.status.driver_reconnecting {
-                        "正在连接…"
+                        tr!("正在连接…", "Connecting…", "接続中…")
                     } else {
-                        "重试驱动连接"
+                        tr!("重试驱动连接", "Retry driver connection", "ドライバーに再接続")
                     }),
                 )
                 .clicked()
             {
                 self.actions.push(SettingsAction::RetryDriverConnection);
             }
-            if ui.button("安装 / 修复驱动").clicked() {
+            if ui.button(tr!("安装 / 修复驱动", "Install or repair driver", "ドライバーをインストール・修復")).clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
         });
@@ -2369,7 +2752,7 @@ impl SettingsWindow {
     }
 
     fn runtime_log(&self, ui: &mut egui::Ui) {
-        ui.collapsing("运行日志", |ui| {
+        ui.collapsing(tr!("运行日志", "Activity log", "動作ログ"), |ui| {
             let mut logs = self.logs.as_str();
             ui.add(
                 egui::TextEdit::multiline(&mut logs)
@@ -2383,33 +2766,77 @@ impl SettingsWindow {
     fn show_display_diagnostics(&mut self, ui: &mut egui::Ui) {
         if let Some(failure) = self.status.screen_failure {
             let message = match (failure, self.status.screen_retry_exhausted) {
-                (PhoneScreenErrorKind::NeverOnline, false) => "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
-                (PhoneScreenErrorKind::NeverOnline, true) => "虚拟屏未上线，已停止自动重试。",
-                (PhoneScreenErrorKind::TargetInactive, false) => "Windows 已识别虚拟屏，但尚未扩展桌面。Snug 将自动重试。",
-                (PhoneScreenErrorKind::TargetInactive, true) => "Windows 已识别虚拟屏，但尚未扩展桌面。已停止自动重试。",
-                (PhoneScreenErrorKind::SharedSource, false) => "Windows 将手机屏与其他显示目标设为共享桌面源，尚未成为独立扩展屏。Snug 将自动重试。",
-                (PhoneScreenErrorKind::SharedSource, true) => "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。",
-                (PhoneScreenErrorKind::PhysicalDisplayLost, _) => "原有实体屏已离开桌面。请确认连接和显示设置后手动重试。",
-                (PhoneScreenErrorKind::PrimaryChanged, _) => "主显示器已改变。请核对 Windows 主显示器设置后手动重试。",
-                (PhoneScreenErrorKind::PhysicalIdentityUncertain, _) => "无法确认原有实体屏的身份。请核对显示设置后手动重试。",
-                (PhoneScreenErrorKind::CreateFailed, false) => "虚拟屏创建失败，Snug 将自动重试。",
-                (PhoneScreenErrorKind::CreateFailed, true) => "虚拟屏创建失败，已停止自动重试。",
+                (PhoneScreenErrorKind::NeverOnline, false) => tr!(
+                    "Windows 尚未将虚拟屏上线，Snug 将自动重试。",
+                    "Windows hasn’t activated the virtual display yet. Snug will retry.",
+                    "Windows で仮想ディスプレイがまだ有効になっていません。自動で再試行します。",
+                ),
+                (PhoneScreenErrorKind::NeverOnline, true) => tr!(
+                    "虚拟屏未上线，已停止自动重试。",
+                    "Virtual display offline. Automatic retries stopped.",
+                    "仮想ディスプレイはオフラインです。自動再試行を停止しました。",
+                ),
+                (PhoneScreenErrorKind::TargetInactive, false) => tr!(
+                    "Windows 已识别虚拟屏，但尚未扩展桌面。Snug 将自动重试。",
+                    "Windows detected the virtual display but hasn’t extended the desktop yet. Snug will retry.",
+                    "Windows が仮想ディスプレイを検出しましたが、デスクトップはまだ拡張されていません。自動で再試行します。",
+                ),
+                (PhoneScreenErrorKind::TargetInactive, true) => tr!(
+                    "Windows 已识别虚拟屏，但尚未扩展桌面。已停止自动重试。",
+                    "Windows detected the virtual display but didn’t extend the desktop. Automatic retries stopped.",
+                    "Windows が仮想ディスプレイを検出しましたが、デスクトップは拡張されませんでした。自動再試行を停止しました。",
+                ),
+                (PhoneScreenErrorKind::SharedSource, false) => tr!(
+                    "Windows 将手机屏与其他显示目标设为共享桌面源，尚未成为独立扩展屏。Snug 将自动重试。",
+                    "Windows is mirroring the phone screen instead of extending the desktop. Snug will retry.",
+                    "Windows がスマホ画面を拡張せず、ほかの画面と複製しています。自動で再試行します。",
+                ),
+                (PhoneScreenErrorKind::SharedSource, true) => tr!(
+                    "Windows 将手机屏与其他显示目标设为共享桌面源，已停止自动重试。可核对 Windows 显示设置后重试建屏。",
+                    "Windows is mirroring the phone screen. Automatic retries stopped. Check display settings, then retry.",
+                    "Windows がスマホ画面を複製しています。自動再試行を停止しました。ディスプレイ設定を確認して再試行してください。",
+                ),
+                (PhoneScreenErrorKind::PhysicalDisplayLost, _) => tr!(
+                    "原有实体屏已离开桌面。请确认连接和显示设置后手动重试。",
+                    "A physical display left the desktop. Check its connection and display settings, then retry.",
+                    "物理ディスプレイがデスクトップから外れました。接続と表示設定を確認して再試行してください。",
+                ),
+                (PhoneScreenErrorKind::PrimaryChanged, _) => tr!(
+                    "主显示器已改变。请核对 Windows 主显示器设置后手动重试。",
+                    "The main display changed. Check the Windows main display setting, then retry.",
+                    "メイン画面が変わりました。Windows のメイン画面の設定を確認して再試行してください。",
+                ),
+                (PhoneScreenErrorKind::PhysicalIdentityUncertain, _) => tr!(
+                    "无法确认原有实体屏的身份。请核对显示设置后手动重试。",
+                    "Couldn’t verify the original physical display. Check display settings, then retry.",
+                    "元の物理ディスプレイを識別できません。ディスプレイ設定を確認して再試行してください。",
+                ),
+                (PhoneScreenErrorKind::CreateFailed, false) => tr!(
+                    "虚拟屏创建失败，Snug 将自动重试。",
+                    "Couldn’t create the virtual display. Snug will retry.",
+                    "仮想ディスプレイを作成できませんでした。自動で再試行します。",
+                ),
+                (PhoneScreenErrorKind::CreateFailed, true) => tr!(
+                    "虚拟屏创建失败，已停止自动重试。",
+                    "Couldn’t create the virtual display. Automatic retries stopped.",
+                    "仮想ディスプレイを作成できませんでした。自動再試行を停止しました。",
+                ),
             };
             ui.add(egui::Label::new(message).wrap());
         }
         ui.horizontal_wrapped(|ui| {
-            if self.status.screen_retry_exhausted && ui.button("重试建屏").clicked() {
+            if self.status.screen_retry_exhausted && ui.button(tr!("重试建屏", "Retry creating screen", "画面の作成を再試行")).clicked() {
                 self.actions.push(SettingsAction::RetryPhoneScreen(self.on_screen_detail.clone()));
             }
-            if ui.button("打开日志目录").clicked() {
+            if ui.button(tr!("打开日志目录", "Open log folder", "ログフォルダーを開く")).clicked() {
                 self.actions.push(SettingsAction::OpenLogDirectory);
             }
             let (label, action) = match self.display_diagnostics_status {
                 DisplayDiagnosticsStatus::Capturing { .. } => {
-                    ("停止并保存", Some(SettingsAction::StopDisplayDiagnostics))
+                    (tr!("停止并保存", "Stop and save", "停止して保存"), Some(SettingsAction::StopDisplayDiagnostics))
                 }
-                DisplayDiagnosticsStatus::Saving => ("停止并保存", None),
-                _ => ("采集显示诊断", Some(SettingsAction::StartDisplayDiagnostics)),
+                DisplayDiagnosticsStatus::Saving => (tr!("停止并保存", "Stop and save", "停止して保存"), None),
+                _ => (tr!("采集显示诊断", "Collect display diagnostics", "ディスプレイの診断情報を収集"), Some(SettingsAction::StartDisplayDiagnostics)),
             };
             if ui
                 .add_enabled(action.is_some(), egui::Button::new(label))
@@ -2422,30 +2849,52 @@ impl SettingsWindow {
         let message = match &self.display_diagnostics_status {
             DisplayDiagnosticsStatus::Idle => {
                 let seconds = snug_win::display_diagnostics::CAPTURE_DURATION.as_secs();
-                egui::RichText::new(format!(
-                    "最多采集 {seconds} 秒，可提前停止并保存。建屏失败时会自动采集。"
+                egui::RichText::new(trf!(
+                    "最多采集 {seconds} 秒，可提前停止并保存。建屏失败时会自动采集。",
+                    "Collect data for up to {seconds} seconds, or stop and save early. Collection starts automatically if screen creation fails.",
+                    "最長{seconds}秒間収集します。途中で停止して保存できます。画面の作成に失敗すると自動で収集を開始します。"
                 ))
                 .weak()
             }
             DisplayDiagnosticsStatus::Capturing { automatic: false } => {
-                egui::RichText::new("正在采集显示诊断。复现后可点「停止并保存」。")
+                egui::RichText::new(tr!(
+                    "正在采集显示诊断。复现后可点「停止并保存」。",
+                    "Collecting display diagnostics. Select Stop and save after reproducing the issue.",
+                    "ディスプレイの診断情報を収集中です。問題を再現したら「停止して保存」を選びます。",
+                ))
             }
             DisplayDiagnosticsStatus::Capturing { automatic: true } => {
-                egui::RichText::new("建屏失败，正在自动采集诊断。可提前停止并保存。")
+                egui::RichText::new(tr!(
+                    "建屏失败，正在自动采集诊断。可提前停止并保存。",
+                    "Screen creation failed. Collecting diagnostics automatically. You can stop and save early.",
+                    "画面の作成に失敗したため、自動で診断情報を収集しています。途中で停止して保存できます。",
+                ))
             }
             DisplayDiagnosticsStatus::Saving => {
-                egui::RichText::new("正在保存显示诊断…")
+                egui::RichText::new(tr!("正在保存显示诊断…", "Saving display diagnostics…", "ディスプレイの診断情報を保存中…"))
             }
             DisplayDiagnosticsStatus::Saved { file_name, partial } => {
                 let summary = if *partial {
-                    "部分数据未能采集。报告已保存到日志目录。"
+                    tr!(
+                        "部分数据未能采集。报告已保存到日志目录。",
+                        "Some data was unavailable. Report saved to the log folder.",
+                        "一部のデータを取得できませんでした。レポートはログフォルダーに保存しました。",
+                    )
                 } else {
-                    "显示诊断已保存到日志目录。"
+                    tr!(
+                        "显示诊断已保存到日志目录。",
+                        "Display diagnostics saved to the log folder.",
+                        "ディスプレイの診断情報をログフォルダーに保存しました。",
+                    )
                 };
                 egui::RichText::new(format!("{summary}\n{file_name}"))
             }
             DisplayDiagnosticsStatus::Failed(reason) => {
-                egui::RichText::new(format!("显示诊断采集失败。{reason}"))
+                egui::RichText::new(trf!(
+                    "显示诊断采集失败。{reason}",
+                    "Couldn’t collect display diagnostics. {reason}",
+                    "ディスプレイの診断情報を収集できませんでした。{reason}"
+                ))
                     .color(ui.visuals().error_fg_color)
             }
         };
@@ -2453,7 +2902,7 @@ impl SettingsWindow {
     }
 
     fn show_virtual_display_status(&self, ui: &mut egui::Ui) {
-        ui.strong("虚拟屏组件");
+        ui.strong(tr!("虚拟屏组件", "Virtual display driver", "仮想ディスプレイドライバー"));
         ui.label(virtual_display_status(&self.status));
         if !self.status.driver_reconnecting
             && let Some(result) = &self.status.driver_connection_result
@@ -2473,13 +2922,13 @@ impl SettingsWindow {
         );
         let status_text = match &self.update {
             UpdateUiState::Available { version, .. } if self.status.protected_login_copy => {
-                format!("发现新版本 v{version}")
+                trf!("发现新版本 v{version}", "v{version} is available", "v{version} が利用できます")
             }
             _ => self.update.status_text(&self.status.current_version),
         };
         ui.label(egui::RichText::new(status_text).small().weak());
         if matches!(self.update, UpdateUiState::Available { .. }) && !self.release_notes.is_empty() {
-            ui.collapsing("各版本更新说明", |ui| {
+            ui.collapsing(tr!("各版本更新说明", "Release notes", "リリースノート"), |ui| {
                 egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                     ui.add(egui::Label::new(&self.release_notes).wrap().selectable(true));
                 });
@@ -2490,15 +2939,15 @@ impl SettingsWindow {
         }
         ui.add_space(8.0);
         let install_label = if self.status.protected_login_copy {
-            "打开发布页"
+            tr!("打开发布页", "Open releases", "リリースページを開く")
         } else {
-            "下载并更新重启"
+            tr!("下载并更新重启", "Update and restart", "更新して再起動")
         };
         let install_enabled = self.update.install_enabled()
             || self.status.protected_login_copy && matches!(self.update, UpdateUiState::Available { .. });
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(self.update.check_enabled(), egui::Button::new("检查更新"))
+                .add_enabled(self.update.check_enabled(), egui::Button::new(tr!("检查更新", "Check for updates", "更新を確認")))
                 .clicked()
             {
                 self.actions.push(SettingsAction::CheckUpdate);
@@ -2514,7 +2963,11 @@ impl SettingsWindow {
             }
         });
         if self.status.protected_login_copy {
-            ui.label("退出此后台实例，再打开平时使用的 Snug 程序进行更新。下次手动打开时会同步登录自启的副本。");
+            ui.label(tr!(
+                "退出此后台实例，再打开平时使用的 Snug 程序进行更新。下次手动打开时会同步登录自启的副本。",
+                "Exit this background instance and open your usual copy of Snug to update. The startup copy syncs the next time you open Snug manually.",
+                "バックグラウンドの Snug を終了し、普段使っている Snug を起動して更新してください。手動起動時に自動起動用のコピーも同期されます。",
+            ));
         }
     }
 
@@ -2525,27 +2978,39 @@ impl SettingsWindow {
         if Self::labeled_checkbox(
             ui,
             &mut cfg.auto_check_updates,
-            "启动时自动检查新版本",
-            "自动下载前会先校对 SHA-256 校验和，确保更新包完整安全",
+            tr!("启动时自动检查新版本", "Check for updates at startup", "起動時に更新を自動で確認"),
+            tr!(
+                "自动下载前会先校对 SHA-256 校验和，确保更新包完整安全",
+                "Snug verifies the update package using its SHA-256 checksum.",
+                "更新パッケージの SHA-256 チェックサムを検証します。",
+            ),
         ) {
             ui.ctx().request_repaint();
         }
 
         ui.separator();
-        ui.label(egui::RichText::new("开源信息").strong());
+        ui.label(egui::RichText::new(tr!("开源信息", "Open source", "オープンソース情報")).strong());
         ui.label(
             egui::RichText::new(
-                "• 本项目基于 MIT License 开源，参考 nicocart/snug-win 与 zephyr4123/snug",
+                tr!(
+                    "• 本项目基于 MIT License 开源，参考 nicocart/snug-win 与 zephyr4123/snug",
+                    "• MIT License. Based on nicocart/snug-win and zephyr4123/snug.",
+                    "• MIT ライセンス。nicocart/snug-win と zephyr4123/snug を参考にしています。",
+                ),
             )
             .small()
             .weak(),
         );
         ui.label(
-            egui::RichText::new("• 虚拟屏组件源自 MolotovCherry/virtual-display-rs")
+            egui::RichText::new(tr!(
+                "• 虚拟屏组件源自 MolotovCherry/virtual-display-rs",
+                "• Virtual display driver: MolotovCherry/virtual-display-rs",
+                "• 仮想ディスプレイドライバー：MolotovCherry/virtual-display-rs",
+            ))
                 .small()
                 .weak(),
         );
-        ui.collapsing("随附字体与图标许可", |ui| {
+        ui.collapsing(tr!("随附字体与图标许可", "Font and icon licenses", "フォントとアイコンのライセンス"), |ui| {
             for (name, license) in [
                 (
                     "Hack-Regular",
@@ -2588,7 +3053,7 @@ impl SettingsWindow {
             }
         });
         ui.add_space(6.0);
-        if ui.button("访问 GitHub 仓库主页").clicked() {
+        if ui.button(tr!("访问 GitHub 仓库主页", "View on GitHub", "GitHub で開く")).clicked() {
             self.actions.push(SettingsAction::OpenRepository);
         }
     }
@@ -3347,6 +3812,95 @@ mod tests {
             &mut cfg,
         );
         assert_eq!((cfg.zoom_steps, cfg.tablet_zoom_steps), (1, 3));
+    }
+
+    #[test]
+    fn desktop_and_touch_language_picker_only_changes_the_language() {
+        for desktop in [true, false] {
+            let ctx = egui::Context::default();
+            crate::embedded_fonts::install(&ctx).unwrap();
+            crate::theme::apply(&ctx, false);
+            ctx.style_mut_of(ctx.theme(), |style| style.animation_time = 0.0);
+            let width = if desktop { 760.0 } else { 320.0 };
+            let mut cfg = standard().sanitize();
+            cfg.language = Language::English;
+            let mut window = SettingsWindow::new();
+            window.open();
+            window.select_tab(SettingsTab::Home);
+            let mut changed = None;
+            let mut frame = |cfg: &mut AppConfig, events| {
+                snug_core::i18n::with_language(cfg.language, || {
+                    crate::settings::test_frame(
+                        &ctx,
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO, egui::vec2(width, 760.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            if let SettingsOutcome::Changed(before) = window.show_on_surface(ui, cfg, desktop) {
+                                changed = Some(*before);
+                            }
+                        },
+                    )
+                })
+            };
+            let before = cfg.clone();
+            for label in ["English", "日本語", "言語"] {
+                frame(&mut cfg, vec![]);
+                let output = frame(&mut cfg, vec![]);
+                let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let rect = drawn_bounds(&shape.shape);
+                        shape.clip_rect.contains_rect(rect).then_some(rect.center())
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {label} on {width}-point screen"));
+                if label == "言語" {
+                    break;
+                }
+                for pressed in [true, false] {
+                    frame(&mut cfg, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            }
+            assert_eq!(changed.as_ref(), Some(&before));
+            assert_eq!(classify_change(&before, &cfg), ChangeImpact::None);
+            let mut expected = before;
+            expected.language = Language::Japanese;
+            assert_eq!(cfg, expected);
+        }
+    }
+
+    #[test]
+    fn switching_languages_keeps_the_default_screen_name_out_of_the_edit_buffer() {
+        let mut cfg = standard().sanitize();
+        let mut window = SettingsWindow::new();
+        window.open_screen_detail(&cfg.effective_screens()[0], false);
+        let before = cfg.clone();
+        for language in [Language::English, Language::Japanese] {
+            snug_core::i18n::with_language(language, || {
+                let output = draw_settings_at(320.0, &mut window, &mut cfg);
+                let name = screen_name(snug_core::PHONE_SCREEN_NAME);
+                assert!(output.shapes.iter().filter(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == name
+                )).count() >= 2, "both the heading and hint should show {name}");
+                assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == snug_core::PHONE_SCREEN_NAME
+                )));
+                assert!(window.screen_name_draft.is_empty());
+                assert_eq!(cfg, before);
+            });
+        }
+        window.screen_name_draft = "手动编辑 My phone".into();
+        snug_core::i18n::with_language(Language::Japanese, || {
+            draw_settings_at(320.0, &mut window, &mut cfg);
+        });
+        assert_eq!(window.screen_name_draft, "手动编辑 My phone");
+        assert_eq!(cfg, before);
     }
 
     #[test]
@@ -4380,9 +4934,16 @@ mod tests {
 
     #[test]
     fn mobile_settings_and_custom_resolution_do_not_overflow_with_long_labels() {
-        for width in [320.0, 400.0, 540.0] {
+        for (width, language) in [
+            (320.0, Language::Chinese),
+            (400.0, Language::Chinese),
+            (540.0, Language::Chinese),
+            (320.0, Language::English),
+            (320.0, Language::Japanese),
+        ] {
             for tab in SettingsTab::ALL {
                 let mut cfg = standard();
+                cfg.language = language;
                 let mut window = SettingsWindow::new();
                 window.open();
                 window.select_tab(tab);
@@ -4391,7 +4952,9 @@ mod tests {
                     progress: 0.42,
                 });
                 window.new_screen_resolution.custom = true;
-                let output = draw_settings_at(width, &mut window, &mut cfg);
+                let output = snug_core::i18n::with_language(language, || {
+                    draw_settings_at(width, &mut window, &mut cfg)
+                });
                 let overflow = output
                     .shapes
                     .iter()
@@ -4399,7 +4962,7 @@ mod tests {
                     .fold(0.0_f32, f32::max);
                 assert!(
                     overflow <= width + 1.0,
-                    "{tab:?} drew to {overflow} at width {width}"
+                    "{language:?} {tab:?} drew to {overflow} at width {width}"
                 );
             }
         }

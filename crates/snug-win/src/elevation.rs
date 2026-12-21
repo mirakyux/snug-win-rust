@@ -3,6 +3,7 @@
 //! 只读查询：打开自己的进程令牌、读 `TokenElevation`，随即关掉令牌句柄。
 //! 不做任何提权动作——"以管理员身份重启"是另一件事（`ShellExecuteW` 的 `runas`）。
 
+use snug_core::{tr, trf};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -93,7 +94,8 @@ pub fn launch_elevated_current_exe(
     };
     unsafe { ShellExecuteExW(&mut info) }.map_err(std::io::Error::other)?;
     if info.hProcess.is_invalid() {
-        return Err(std::io::Error::other("管理员任务没有返回进程句柄"));
+        return Err(std::io::Error::other(tr!("管理员任务没有返回进程句柄",
+            "The administrator task returned no process handle.", "管理者タスクのプロセスハンドルを取得できませんでした。")));
     }
     Ok(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess.0) })
 }
@@ -108,14 +110,17 @@ pub fn run_elevated_current_exe(args: &[String]) -> std::io::Result<()> {
     if unsafe { WaitForSingleObject(handle, 15 * 60 * 1000) } != WAIT_OBJECT_0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "管理员任务未在 15 分钟内完成",
+            tr!("管理员任务未在 15 分钟内完成", "The administrator task timed out after 15 minutes.",
+                "管理者タスクが 15 分以内に完了しませんでした。"),
         ));
     }
     let mut code = 0;
     unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(std::io::Error::other)?;
     if code != 0 {
-        return Err(std::io::Error::other(format!(
-            "管理员任务失败（退出码 {code}），请查看任务错误提示"
+        return Err(std::io::Error::other(trf!(
+            "管理员任务失败（退出码 {code}），请查看任务错误提示",
+            "The administrator task failed (exit code {code}). See the task's error message.",
+            "管理者タスクに失敗しました（終了コード {code}）。タスクのエラー内容を確認してください。"
         )));
     }
     Ok(())
@@ -173,7 +178,8 @@ pub fn wait_for_same_executable_process(pid: u32) -> std::io::Result<()> {
     if pid == 0 || pid == std::process::id() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "只能等待同一程序的先前实例",
+            tr!("只能等待同一程序的先前实例", "Can only wait for an earlier instance of this app.",
+                "同じアプリの前のインスタンスのみ待機できます。"),
         ));
     }
     // Hold one handle through identity validation and waiting so a recycled PID cannot
@@ -197,13 +203,14 @@ pub fn wait_for_same_executable_process(pid: u32) -> std::io::Result<()> {
     if !same_executable_handle(process.0)? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "先前实例不是同一个程序",
+            tr!("先前实例不是同一个程序", "The previous instance belongs to a different app.",
+                "前のインスタンスは別のアプリです。"),
         ));
     }
     if unsafe { WaitForSingleObject(process.0, 30000) } != WAIT_OBJECT_0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
-            "先前实例尚未退出",
+            tr!("先前实例尚未退出", "The previous instance is still running.", "前のインスタンスがまだ実行中です。"),
         ));
     }
     Ok(())

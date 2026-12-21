@@ -32,7 +32,13 @@ const DRIVER_SCRIPT: &[u8] = include_bytes!("../../../driver/Install-SnugDriver.
 const DRIVER_ARCHIVE_NAME: &str = "virtual-desktop-driver-installer-x64.zip";
 const DRIVER_MANIFEST_NAME: &str = "driver-package.json";
 const DRIVER_SCRIPT_NAME: &str = "Install-SnugDriver.ps1";
-const DRIVER_NOT_BUNDLED: &str = "此开发构建未内嵌 Snug 驱动包，无法安装或修复驱动。";
+fn driver_not_bundled() -> &'static str {
+    tr!(
+        "此开发构建未内嵌 Snug 驱动包，无法安装或修复驱动。",
+        "This development build does not include the Snug driver and cannot install or repair it.",
+        "この開発版には Snug ドライバーが含まれていないため、インストールや修復はできません。"
+    )
+}
 static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 独占的临时安装目录；只在安装期间存在，不依赖 exe 所在目录可写。
@@ -43,7 +49,7 @@ struct BundledDriver {
 impl BundledDriver {
     fn prepare() -> std::io::Result<Self> {
         let (archive, manifest) = DRIVER_PAYLOAD.ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, DRIVER_NOT_BUNDLED)
+            std::io::Error::new(std::io::ErrorKind::NotFound, driver_not_bundled())
         })?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -106,10 +112,14 @@ fn should_install_at_launch(installed: bool, bound: Option<[u16; 4]>, bundled: [
 /// Manual elevated startup installs a missing or older driver before accepting its pipe.
 fn ensure_installed() -> Result<(), String> {
     let Some((_, manifest)) = DRIVER_PAYLOAD else {
-        return if driver_installed() { Ok(()) } else { Err(DRIVER_NOT_BUNDLED.into()) };
+        return if driver_installed() { Ok(()) } else { Err(driver_not_bundled().into()) };
     };
     let (bundled_version, bundled) =
-        package_driver_version(manifest).map_err(|error| format!("无法读取内嵌驱动清单：{error}"))?;
+        package_driver_version(manifest).map_err(|error| trf!(
+            "无法读取内嵌驱动清单：{error}",
+            "Could not read the bundled driver manifest: {error}",
+            "内蔵ドライバーのマニフェストを読み込めません：{error}"
+        ))?;
     let health = DriverHealth::probe();
     let bound = health.version.as_deref().and_then(driver_version_parts);
     if should_install_at_launch(health.installed, bound, bundled) {
@@ -118,8 +128,12 @@ fn ensure_installed() -> Result<(), String> {
         install_bundled().map_err(|error| error.to_string())?;
         let installed = DriverHealth::probe().version;
         if !installed.as_deref().and_then(driver_version_parts).is_some_and(|version| version >= bundled) {
-            return Err(format!("驱动仍绑定到 {}，未切换到内嵌版本 {bundled_version}。",
-                installed.as_deref().unwrap_or("未知版本")));
+            return Err(trf!(
+                "驱动仍绑定到 {}，未切换到内嵌版本 {bundled_version}。",
+                "Windows is still using driver {} instead of the bundled version {bundled_version}.",
+                "Windows は内蔵バージョン {bundled_version} に切り替わらず、ドライバー {} を使用しています。",
+                installed.as_deref().unwrap_or(tr!("未知版本", "unknown version", "バージョン不明"))
+            ));
         }
     }
     Ok(())
@@ -128,7 +142,7 @@ fn ensure_installed() -> Result<(), String> {
 /// 自动安装与设置页的显式安装共用内嵌包；等待子进程退出后才释放临时目录。
 fn install_bundled() -> io::Result<()> {
     if DRIVER_PAYLOAD.is_none() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, DRIVER_NOT_BUNDLED));
+        return Err(io::Error::new(io::ErrorKind::NotFound, driver_not_bundled()));
     }
     let _install_guard = match INSTALL_LOCK.try_lock() {
         Ok(guard) => guard,
@@ -136,7 +150,7 @@ fn install_bundled() -> io::Result<()> {
         Err(std::sync::TryLockError::WouldBlock) => {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "Snug 驱动安装任务已在进行。",
+                tr!("Snug 驱动安装任务已在进行。", "Snug is already installing the driver.", "Snug ドライバーをインストール中です。"),
             ));
         }
     };
@@ -144,7 +158,11 @@ fn install_bundled() -> io::Result<()> {
         return crate::privileged::install_driver();
     }
     let bundle = BundledDriver::prepare()
-        .map_err(|error| io::Error::other(format!("无法准备内嵌驱动安装包：{error}")))?;
+        .map_err(|error| io::Error::other(trf!(
+            "无法准备内嵌驱动安装包：{error}",
+            "Could not prepare the bundled driver: {error}",
+            "内蔵ドライバーのインストールを準備できません：{error}"
+        )))?;
     let script = bundle.script();
     crate::info!("驱动：使用内嵌驱动安装包（{}）", script.display());
     let started = Instant::now();
@@ -159,7 +177,11 @@ fn install_bundled() -> io::Result<()> {
          & '{escaped}' -Action Install; exit $LASTEXITCODE"
     );
     let powershell = powershell()
-        .map_err(|error| io::Error::other(format!("无法定位系统 PowerShell：{error}")))?;
+        .map_err(|error| io::Error::other(trf!(
+            "无法定位系统 PowerShell：{error}",
+            "Could not find Windows PowerShell: {error}",
+            "Windows PowerShell が見つかりません：{error}"
+        )))?;
     let modules = powershell.parent().expect("system PowerShell has a parent").join("Modules");
     let output = std::process::Command::new(&powershell)
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
@@ -172,7 +194,11 @@ fn install_bundled() -> io::Result<()> {
         .current_dir(&bundle.directory)
         .creation_flags_hidden()
         .output()
-        .map_err(|error| io::Error::other(format!("无法启动驱动安装脚本：{error}")))?;
+        .map_err(|error| io::Error::other(trf!(
+            "无法启动驱动安装脚本：{error}",
+            "Could not start the driver installer: {error}",
+            "ドライバーのインストールスクリプトを起動できません：{error}"
+        )))?;
     let stdout = decode_console(&output.stdout);
     let stderr = decode_console(&output.stderr);
     for line in stdout.lines().chain(stderr.lines()).filter(|line| !line.trim().is_empty()) {
@@ -191,16 +217,29 @@ fn install_bundled() -> io::Result<()> {
     if !wait_for_pipe(PIPE_WAIT) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("驱动安装后，控制管道未在 {} 秒内就绪。", PIPE_WAIT.as_secs()),
+            trf!(
+                "驱动安装后，控制管道未在 {} 秒内就绪。",
+                "The driver control pipe was not ready within {} seconds of installation.",
+                "インストール後 {} 秒以内にドライバーの制御パイプが使用可能になりませんでした。",
+                PIPE_WAIT.as_secs()
+            ),
         ));
     }
     snug_win::VddClient::default()
         .probe_owner_protocol()
-        .map_err(|error| io::Error::other(format!("驱动安装后归属协议检查失败：{error}")))
+        .map_err(|error| io::Error::other(trf!(
+            "驱动安装后归属协议检查失败：{error}",
+            "Could not verify the driver’s display ownership protocol after installation: {error}",
+            "インストール後にドライバーの画面所有権プロトコルを確認できませんでした：{error}"
+        )))
 }
 
 fn install_script_error(code: i32, stderr: &str, stdout: &str) -> io::Error {
-    let mut message = format!("驱动安装脚本失败（退出码 {code}）。");
+    let mut message = trf!(
+        "驱动安装脚本失败（退出码 {code}）。",
+        "Driver installation failed (exit code {code}).",
+        "ドライバーのインストールに失敗しました（終了コード {code}）。"
+    );
     let stderr = stderr.trim();
     let detail = if stderr.is_empty() { stdout.trim() } else { stderr };
     if !detail.is_empty() {
@@ -220,7 +259,11 @@ pub(crate) fn install_privileged() -> io::Result<()> {
     if !snug_win::elevation::try_is_elevated()? {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "驱动安装需要管理员权限。",
+            tr!(
+                "驱动安装需要管理员权限。",
+                "Administrator rights are required to install the driver.",
+                "ドライバーをインストールするには管理者権限が必要です。"
+            ),
         ));
     }
     install_bundled()
@@ -301,12 +344,15 @@ fn codepage_to_string(bytes: &[u8], code_page: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&wide))
 }
 
-const DRIVER_NOT_READY: &str = "驱动尚未就绪。请在桌面设置中连接驱动或安装修复。";
 const LOGIN_PIPE_WAIT: Duration = Duration::from_secs(20);
 
 fn connect_without_installing() -> Result<snug_win::VddProtocol, String> {
     if !pipe_available() && !(driver_installed() && wait_for_pipe(LOGIN_PIPE_WAIT)) {
-        return Err(DRIVER_NOT_READY.into());
+        return Err(tr!(
+            "驱动尚未就绪。请在桌面设置中连接驱动或安装修复。",
+            "Driver not ready. Open desktop settings to connect, install, or repair the driver.",
+            "ドライバーが使用できません。デスクトップ設定からドライバーに接続するか、インストールまたは修復してください。"
+        ).into());
     }
     snug_win::driver_health::retry_connection_without_prompt()
 }
@@ -324,7 +370,7 @@ pub fn retry_connection() -> Result<snug_win::VddProtocol, String> {
 
 pub fn install_and_connect() -> Result<snug_win::VddProtocol, String> {
     if DRIVER_PAYLOAD.is_none() {
-        return Err(DRIVER_NOT_BUNDLED.into());
+        return Err(driver_not_bundled().into());
     }
     install_bundled().map_err(|error| error.to_string())?;
     retry_connection()

@@ -29,13 +29,72 @@ impl Stage {
     }
 }
 
+/// The primary may stay pinned across language changes. Render the status when
+/// the settings window asks for it, without repeating the display operation.
+#[derive(PartialEq, Eq)]
+pub(crate) enum PrimaryStatus {
+    LayoutChanged,
+    Waiting,
+    Applied,
+    Restored,
+    Unreadable(String),
+    Retained(String),
+    ApplyFailed(String),
+    Pending(String),
+    SaveFailed(String),
+}
+
+impl PrimaryStatus {
+    pub fn text(&self) -> String {
+        match self {
+            Self::LayoutChanged => tr!(
+                "显示布局已变更，保留 Windows 当前设置。可重新选择主屏。",
+                "The layout changed. Snug kept your Windows settings. You can select the main display again.",
+                "画面の配置が変わったため、Windows の設定を維持しました。メイン画面を選び直せます。"
+            ).into(),
+            Self::Waiting => tr!(
+                "等待所选虚拟屏上线。",
+                "Waiting for the selected virtual display.",
+                "選択した仮想画面の接続を待っています。"
+            ).into(),
+            Self::Applied => tr!(
+                "所选虚拟屏已是 Windows 主屏。",
+                "The selected virtual display is now the main display in Windows.",
+                "選択した仮想画面が Windows のメイン画面になりました。"
+            ).into(),
+            Self::Restored => tr!("已恢复原主屏。", "Restored the original main display.", "元のメイン画面に戻しました。").into(),
+            Self::Unreadable(error) => trf!(
+                "无法读取 windows-primary.json：{error}。请核对 Windows 主屏，修复或移走该记录后重启 Snug。",
+                "Cannot read windows-primary.json: {error}. Check the main display in Windows, fix or move the file, then restart Snug.",
+                "windows-primary.json を読み込めません：{error}。Windows のメイン画面を確認し、ファイルを修正または移動してから Snug を再起動してください。"
+            ),
+            Self::Retained(error) => trf!(
+                "主屏恢复记录已保留：{error}",
+                "Kept the main display recovery file: {error}",
+                "メイン画面の復元記録を保持しました：{error}"
+            ),
+            Self::ApplyFailed(error) => trf!(
+                "切换主屏未完成：{error}。可取消选择后重试。",
+                "Could not change the main display: {error}. Clear the selection and try again.",
+                "メイン画面を切り替えられません：{error}。選択を解除してからもう一度お試しください。"
+            ),
+            Self::Pending(error) => trf!(
+                "待确认 Windows 当前显示布局：{error}",
+                "Waiting for Windows to confirm the display layout: {error}",
+                "Windows の画面配置を確認中です：{error}"
+            ),
+            Self::SaveFailed(error) => error.clone(),
+        }
+    }
+}
+
 pub(crate) struct PrimarySession {
     displays: Arc<WinPhoneDisplays>,
     store: JsonFileStore<Record>,
     record: Option<Record>,
     attempted: Option<(String, u32)>,
     healthy: bool,
-    pub status: Arc<Mutex<Option<String>>>,
+    pub status: Arc<Mutex<Option<PrimaryStatus>>>,
 }
 
 impl PrimarySession {
@@ -50,13 +109,13 @@ impl PrimarySession {
         }
     }
 
-    fn report(&self, text: Option<String>) {
+    fn report(&self, status: Option<PrimaryStatus>) {
         let mut current = self.status.lock().unwrap_or_else(|err| err.into_inner());
-        if *current != text {
-            if let Some(msg) = &text {
-                crate::info!("Windows 主屏：{msg}");
+        if *current != status {
+            if let Some(msg) = &status {
+                crate::info!("Windows 主屏：{}", msg.text());
             }
-            *current = text;
+            *current = status;
         }
     }
 
@@ -65,7 +124,11 @@ impl PrimarySession {
             Some(record) => self.store.save(record),
             None => self.store.try_delete(),
         };
-        result.map_err(|error| format!("无法保存主屏恢复记录：{error}"))?;
+        result.map_err(|error| trf!(
+            "无法保存主屏恢复记录：{error}",
+            "Could not save the main display recovery file: {error}",
+            "メイン画面の復元記録を保存できません：{error}"
+        ))?;
         self.record = value;
         Ok(())
     }
@@ -92,7 +155,11 @@ impl PrimarySession {
             .and_then(|record| {
                 if let Some(record) = &record {
                     if record.screen.trim().is_empty() {
-                        return Err("主屏记录缺少屏幕 ID".into());
+                        return Err(tr!(
+                            "主屏记录缺少屏幕 ID",
+                            "The recovery file has no display ID",
+                            "復元記録に画面 ID がありません"
+                        ).into());
                     }
                     if let Some(plan) = record.stage.plan() {
                         plan.validate_recovery()?;
@@ -108,7 +175,7 @@ impl PrimarySession {
             Err(error) => {
                 self.record = None;
                 self.healthy = false;
-                self.report(Some(format!("无法读取 windows-primary.json：{error}。请核对 Windows 主屏，修复或移走该记录后重启 Snug。")));
+                self.report(Some(PrimaryStatus::Unreadable(error)));
             }
         }
     }
@@ -147,14 +214,12 @@ impl PrimarySession {
                     screen,
                     stage: Stage::UserChanged,
                 }))?;
-                self.report(Some(
-                    "显示布局已变更，保留 Windows 当前设置。可重新选择主屏。".into(),
-                ));
+                self.report(Some(PrimaryStatus::LayoutChanged));
                 return Ok(());
             }
         }
         self.save(None)?;
-        self.report(Some("已恢复原主屏。".into()));
+        self.report(Some(PrimaryStatus::Restored));
         Ok(())
     }
 
@@ -165,7 +230,7 @@ impl PrimarySession {
             |plan| displays.primary_layout_state(plan),
             |plan| Self::change(change_displays, desks, plan, true),
         ) {
-            self.report(Some(format!("主屏恢复记录已保留：{error}")));
+            self.report(Some(PrimaryStatus::Retained(error)));
             return false;
         }
         true
@@ -186,7 +251,7 @@ impl PrimarySession {
                 return false;
             }
             if let Err(error) = self.save(None) {
-                self.report(Some(error));
+                self.report(Some(PrimaryStatus::SaveFailed(error)));
                 return false;
             }
             self.attempted = None;
@@ -198,9 +263,7 @@ impl PrimarySession {
         };
         if let Some(record) = &self.record {
             if matches!(record.stage, Stage::UserChanged) {
-                self.report(Some(
-                    "显示布局已变更，保留 Windows 当前设置。可重新选择主屏。".into(),
-                ));
+                self.report(Some(PrimaryStatus::LayoutChanged));
             }
             return true;
         }
@@ -209,7 +272,7 @@ impl PrimarySession {
             .filter(|s| s.screen_phase == snug_core::desk::PhoneScreenPhase::Ready)
             .and_then(|s| s.display_id)
         else {
-            self.report(Some("等待所选虚拟屏上线。".into()));
+            self.report(Some(PrimaryStatus::Waiting));
             self.attempted = None;
             return true;
         };
@@ -231,8 +294,8 @@ impl PrimarySession {
             Ok::<(), String>(())
         })();
         self.report(Some(match result {
-            Ok(()) => "所选虚拟屏已是 Windows 主屏。".into(),
-            Err(error) => format!("切换主屏未完成：{error}。可取消选择后重试。"),
+            Ok(()) => PrimaryStatus::Applied,
+            Err(error) => PrimaryStatus::ApplyFailed(error),
         }));
         true
     }
@@ -268,12 +331,12 @@ impl PrimarySession {
                     screen,
                     stage: Stage::UserChanged,
                 })) {
-                    Ok(()) => "显示布局已变更，保留 Windows 当前设置。可重新选择主屏。".into(),
-                    Err(err) => err,
+                    Ok(()) => PrimaryStatus::LayoutChanged,
+                    Err(err) => PrimaryStatus::SaveFailed(err),
                 };
                 self.report(Some(message));
             }
-            Err(error) => self.report(Some(format!("待确认 Windows 当前显示布局：{error}"))),
+            Err(error) => self.report(Some(PrimaryStatus::Pending(error))),
         }
     }
 }
@@ -282,6 +345,19 @@ impl PrimarySession {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn changing_language_updates_an_existing_primary_status() {
+        use snug_core::i18n::{Language, with_language};
+        let status = PrimaryStatus::Applied;
+        for (language, expected) in [
+            (Language::English, "main display in Windows"),
+            (Language::Japanese, "Windows のメイン画面"),
+            (Language::Chinese, "Windows 主屏"),
+        ] {
+            assert!(with_language(language, || status.text()).contains(expected));
+        }
+    }
 
     struct Fixture(Paths);
 

@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::i18n::Language;
 use crate::screen_plan::{ScreenBehavior, ScreenPlan};
 
 use crate::phone_models::{
@@ -400,6 +401,7 @@ pub struct AppConfig {
     /// App identities in the order the user pinned them; independent of running processes.
     pub pinned_apps: Vec<String>,
     pub theme: AppThemeMode,
+    pub language: Language,
     /// 旧版单屏字段：保留给应用层，迁移/兜底后与 `screens` 里的主手机屏保持一致。
     pub phone: PhoneChoice,
     /// 新版屏列表；`None` 表示老配置还没有这个字段（用 `phone` 迁移）。
@@ -436,6 +438,7 @@ impl Default for AppConfig {
             tablet_zoom_steps: 0,
             pinned_apps: Vec::new(),
             theme: AppThemeMode::Light,
+            language: Language::System,
             phone: PhoneChoice::standard(),
             screens: None,
             welcomed: false,
@@ -716,6 +719,9 @@ impl AppConfig {
         if let Some(theme) = get_value(obj, "theme").and_then(AppThemeMode::parse) {
             cfg.theme = theme;
         }
+        if let Some(language) = get_string(obj, "language") {
+            cfg.language = Language::from_tag(&language);
+        }
         if let Some(phone) = get_value(obj, "phone").and_then(parse_phone_choice) {
             cfg.phone = phone;
         }
@@ -786,7 +792,7 @@ impl AppConfig {
                     "width": resolution.width, "height": resolution.height,
                 });
                 if let Some(remote) = screen.fit_remote {
-                    value["fitRemote"] = Value::from(remote.name());
+                    value["fitRemote"] = Value::from(remote.config_value());
                 }
                 if let Some(behavior) = screen.behavior {
                     value["behavior"] = Value::from(match behavior {
@@ -828,6 +834,7 @@ impl AppConfig {
             "TabletZoomSteps": self.tablet_zoom_steps,
             "PinnedApps": self.pinned_apps,
             "Theme": self.theme.label(),
+            "Language": self.language.tag(),
             "Phone": phone_choice_json(&self.phone),
             "Screens": screens,
             "Welcomed": self.welcomed,
@@ -1039,6 +1046,26 @@ fn parse_orientation(value: &Value) -> Option<ScreenOrientation> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn language_is_optional_and_never_translates_persisted_screen_data() {
+        use crate::i18n::with_language;
+        use crate::remote_viewport::FitRemote;
+        for input in ["{}", r#"{"Language":42}"#, r#"{"language":"xx"}"#] {
+            assert_eq!(AppConfig::from_json_or_default(input).language, Language::System);
+        }
+        for (tag, lang) in [("en-US", Language::English), ("JA", Language::Japanese), ("zh-Hans", Language::Chinese)] {
+            let mut cfg = AppConfig::from_json_or_default(&format!(r#"{{"language":"{tag}"}}"#));
+            assert_eq!(cfg.language, lang);
+            let screen = &mut cfg.screens.as_mut().unwrap()[0];
+            screen.name = "自定義 My display".into();
+            screen.fit_remote = Some(FitRemote::Uu);
+            let saved = with_language(lang, || cfg.to_json());
+            assert_eq!(saved, cfg.to_json());
+            assert!(saved.contains("UU远程"));
+            assert_eq!(with_language(lang, || AppConfig::from_json_or_default(&saved)), cfg);
+        }
+    }
+
     #[test]
     fn duo_upgrade_uses_native_pixels_in_both_directions_and_preserves_manual_sizes() {
         use crate::screen_plan::ScreenPlan;

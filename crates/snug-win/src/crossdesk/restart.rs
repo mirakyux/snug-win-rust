@@ -1,3 +1,4 @@
+use snug_core::{tr, trf};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::{Duration, Instant};
 
@@ -61,11 +62,19 @@ pub(super) fn interactive_candidate(rows: &[(u32, u32)]) -> windows::core::Resul
 
 fn locally_idle(reading: &CrossDeskReading, expected: &(u32, String)) -> Result<(), String> {
     if reading.host.as_ref() != Some(expected) {
-        return Err("CrossDesk 主机已更换或存在多个候选进程".into());
+        return Err(tr!(
+            "CrossDesk 主机已更换或存在多个候选进程",
+            "The CrossDesk host changed or multiple processes match",
+            "CrossDesk ホストが変わったか、候補のプロセスが複数あります"
+        ).into());
     }
     if reading.activity != CrossDeskActivity::Inactive || reading.slots.is_none() {
         return Err(
-            "未能确认本地 CrossDesk 被控端空闲；若界面附着于后台服务，请在 CrossDesk 内管理服务"
+            tr!(
+                "未能确认本地 CrossDesk 被控端空闲；若界面附着于后台服务，请在 CrossDesk 内管理服务",
+                "Cannot confirm the local CrossDesk host is idle. If it runs as a background service, manage it in CrossDesk.",
+                "この PC の CrossDesk ホストが待機中か確認できません。バックグラウンドサービスを使用している場合は、CrossDesk でサービスを管理してください。"
+            )
                 .into(),
         );
     }
@@ -80,7 +89,11 @@ fn process_handle(pid: u32) -> Result<OwnedHandle, String> {
             pid,
         )
     }
-    .map_err(|e| format!("无法打开 CrossDesk 进程：{e}"))?;
+    .map_err(|e| trf!(
+        "无法打开 CrossDesk 进程：{e}",
+        "Could not open the CrossDesk process: {e}",
+        "CrossDesk プロセスを開けません：{e}"
+    ))?;
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
@@ -122,7 +135,11 @@ fn verify_desktop_user(process: HANDLE) -> Result<(), String> {
     let mut shell_pid = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut shell_pid)) };
     let shell = process_handle(shell_pid)?;
-    let reason = |_| "CrossDesk 与 Windows 桌面必须属于同一个普通权限用户".to_string();
+    let reason = |_| tr!(
+        "CrossDesk 与 Windows 桌面必须属于同一个普通权限用户",
+        "CrossDesk and the Windows desktop must run under the same user without administrator rights",
+        "CrossDesk と Windows デスクトップは、同じユーザーの標準権限で実行してください"
+    ).to_string();
     let host = ordinary_user(process).map_err(reason)?;
     let explorer = ordinary_user(HANDLE(shell.as_raw_handle())).map_err(reason)?;
     unsafe {
@@ -164,13 +181,21 @@ impl RestartSession {
             )
         }
         .ok()
-        .map_err(|e| format!("无法确认 CrossDesk 重启影响范围：{e}"))?;
+        .map_err(|e| trf!(
+            "无法确认 CrossDesk 重启影响范围：{e}",
+            "Cannot determine what restarting CrossDesk would affect: {e}",
+            "CrossDesk の再起動による影響範囲を確認できません：{e}"
+        ))?;
         if count != 1
             || reboot != 0
             || app.Process != target
             || (app.ApplicationType != RmMainWindow && app.ApplicationType != RmOtherWindow)
         {
-            return Err("Windows 未确认唯一可单独关闭的 CrossDesk 桌面进程".into());
+            return Err(tr!(
+                "Windows 未确认唯一可单独关闭的 CrossDesk 桌面进程",
+                "Windows could not identify a single CrossDesk process that can be closed independently",
+                "Windows で個別に終了できる CrossDesk のデスクトッププロセスを特定できませんでした"
+            ).into());
         }
         Ok(session)
     }
@@ -183,14 +208,26 @@ pub fn restart_idle_host(expected: &(u32, String)) -> Result<(), String> {
     locally_idle(&sensor.read(), expected)?;
     let guard = process_handle(expected.0)?;
     let handle = HANDLE(guard.as_raw_handle());
-    let (path, generation) = process_identity(expected.0).ok_or("CrossDesk 进程身份已失效")?;
+    let (path, generation) = process_identity(expected.0).ok_or(tr!(
+        "CrossDesk 进程身份已失效",
+        "The CrossDesk process is no longer valid",
+        "CrossDesk のプロセス情報が無効です"
+    ))?;
     if generation != expected.1 {
-        return Err("CrossDesk 进程代次已变化".into());
+        return Err(tr!(
+            "CrossDesk 进程代次已变化",
+            "The CrossDesk process was replaced",
+            "CrossDesk のプロセスが入れ替わりました"
+        ).into());
     }
     let image = path
         .to_str()
         .filter(|_| path.is_absolute())
-        .ok_or("无法解析 CrossDesk 可执行文件路径")?;
+        .ok_or(tr!(
+            "无法解析 CrossDesk 可执行文件路径",
+            "Could not find the CrossDesk executable path",
+            "CrossDesk の実行ファイルのパスを特定できません"
+        ))?;
     verify_desktop_user(handle)?;
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
@@ -205,7 +242,12 @@ pub fn restart_idle_host(expected: &(u32, String)) -> Result<(), String> {
     locally_idle(&sensor.read(), expected)?;
     let status = unsafe { RmShutdown(session.0, 0, None) };
     if unsafe { WaitForSingleObject(handle, 2000) } != WAIT_OBJECT_0 {
-        return Err(format!("CrossDesk 尚未正常退出（Windows {}）", status.0));
+        return Err(trf!(
+            "CrossDesk 尚未正常退出（Windows {}）",
+            "CrossDesk has not exited normally (Windows {})",
+            "CrossDesk が正常に終了していません（Windows {}）",
+            status.0
+        ));
     }
     drop(session);
     // A crash supervisor can relaunch its owner. Prefer that generation when
@@ -217,7 +259,11 @@ pub fn restart_idle_host(expected: &(u32, String)) -> Result<(), String> {
             Ok(Some(pid)) => {
                 if let Some((new_path, stamp)) = process_identity(pid) {
                     if new_path != path {
-                        return Err("出现其他 CrossDesk 安装的进程，已停止启动操作".into());
+                        return Err(tr!(
+                            "出现其他 CrossDesk 安装的进程，已停止启动操作",
+                            "Another installation of CrossDesk is running. Relaunch canceled.",
+                            "別の場所にインストールされた CrossDesk が動作しているため、起動を中止しました。"
+                        ).into());
                     }
                     if (pid, stamp) != *expected {
                         return Ok(());
@@ -227,14 +273,22 @@ pub fn restart_idle_host(expected: &(u32, String)) -> Result<(), String> {
             Ok(None) if !submitted && started.elapsed() >= Duration::from_millis(1500) => {
                 WinSystem::new()
                     .start(image, None, path.parent().and_then(|p| p.to_str()))
-                    .ok_or("CrossDesk 已退出，Windows 桌面未接受重新启动请求")?;
+                    .ok_or(tr!(
+                        "CrossDesk 已退出，Windows 桌面未接受重新启动请求",
+                        "CrossDesk closed, but the Windows desktop rejected the relaunch request",
+                        "CrossDesk は終了しましたが、Windows デスクトップが再起動要求を受け付けませんでした"
+                    ))?;
                 submitted = true;
             }
             _ => {}
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-    Err("CrossDesk 已退出，但尚未确认同一安装的新进程".into())
+    Err(tr!(
+        "CrossDesk 已退出，但尚未确认同一安装的新进程",
+        "CrossDesk closed, but Snug could not confirm that the same installation restarted",
+        "CrossDesk は終了しましたが、同じ場所から再起動したことを確認できませんでした"
+    ).into())
 }
 
 #[cfg(test)]

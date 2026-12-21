@@ -57,12 +57,12 @@ impl DeviceKind {
         }
     }
 
-    /// 界面上的中文名（C# `DisplayName()`）。
+    /// 界面名称，不用于序列化设备类型。
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Phone => "手机",
-            Self::Tablet => "平板",
-            Self::Computer => "电脑",
+            Self::Phone => tr!("手机", "Phone", "スマホ"),
+            Self::Tablet => tr!("平板", "Tablet", "タブレット"),
+            Self::Computer => tr!("电脑", "Computer", "パソコン"),
         }
     }
 
@@ -86,11 +86,11 @@ pub enum ScreenOrientation {
 }
 
 impl ScreenOrientation {
-    /// 界面上的中文名（C# `DisplayName()`）。
+    /// 界面名称，不用于序列化屏幕方向。
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Portrait => "竖屏",
-            Self::Landscape => "横屏",
+            Self::Portrait => tr!("竖屏", "Portrait", "縦向き"),
+            Self::Landscape => tr!("横屏", "Landscape", "横向き"),
         }
     }
 
@@ -177,6 +177,11 @@ pub struct PhoneModel {
 impl PhoneModel {
     pub fn id(&self) -> String {
         format!("{} {}", self.brand, self.name)
+    }
+
+    // Screen rows resolve the saved (untranslated) ID on every frame.
+    fn matches_id(&self, id: &str) -> bool {
+        id.strip_prefix(&self.brand).and_then(|s| s.strip_prefix(' ')) == Some(self.name.as_str())
     }
 }
 
@@ -389,12 +394,12 @@ impl PhoneCatalog {
 
     /// 按机型名找（C# `FindModel(id)`，不限种类）。
     pub fn find_model(&self, id: &str) -> Option<&PhoneModel> {
-        self.models().find(|m| m.id() == id)
+        self.models().find(|m| m.matches_id(id))
     }
 
     /// 按机型名 + 种类找（C# `FindModel(id, kind)`）。
     pub fn find_model_of_kind(&self, id: &str, kind: DeviceKind) -> Option<&PhoneModel> {
-        self.models().find(|m| m.id() == id && m.kind == kind)
+        self.models().find(|m| m.kind == kind && m.matches_id(id))
     }
 
     /// 启动时按机型名核对机型库，命中就用库里的数值（机型库改名/删除时沿用存下的）。

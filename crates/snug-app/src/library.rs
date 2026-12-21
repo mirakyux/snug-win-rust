@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use snug_core::apps::AppAction;
+use snug_core::desk::{DeskWork, DeskWorkKind};
 use snug_core::windows::{AppInfo, RunningApp, WindowKey};
 use snug_core::Rect;
 use snug_win::WinApps;
@@ -22,6 +23,43 @@ use snug_win::window::{WinDesktop, WindowApi};
 
 /// 多久重新扫一次（新装的 App 最多半分钟后出现）。
 const RESCAN_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(crate) fn tab_labels() -> [&'static str; 2] {
+    [running_label(), tr!("全部", "All", "すべて")]
+}
+
+pub(crate) fn running_label() -> &'static str {
+    tr!("运行中", "Running", "起動中")
+}
+
+pub(crate) fn not_open_label() -> &'static str {
+    tr!("未打开", "Not open", "未起動")
+}
+
+pub(crate) fn pinned_heading() -> &'static str {
+    tr!("置顶", "Pinned", "ピン留め")
+}
+
+pub(crate) fn other_apps_heading() -> &'static str {
+    tr!("其他 App", "Other apps", "その他のアプリ")
+}
+
+pub(crate) fn work_status(work: &DeskWork, desktop: bool) -> String {
+    let status = match work.kind {
+        DeskWorkKind::Opening => tr!("正在打开", "Opening", "起動中"),
+        DeskWorkKind::Placing if desktop => tr!("正在移至此屏", "Moving here", "この画面に移動中"),
+        DeskWorkKind::Placing => tr!("正在铺窗", "Fitting window", "ウィンドウを配置中"),
+        DeskWorkKind::PuttingBack => tr!("正在还原窗口", "Restoring window", "ウィンドウを元に戻しています"),
+        DeskWorkKind::Zooming => tr!("正在调整字号", "Adjusting text size", "文字サイズを調整中"),
+        DeskWorkKind::Reshaping if desktop => tr!("正在调整屏幕", "Resizing display", "画面サイズを変更中"),
+        DeskWorkKind::Reshaping => tr!("正在应用分辨率", "Applying resolution", "解像度を適用中"),
+        DeskWorkKind::Dismissing => tr!("正在退出屏幕", "Closing display", "画面を閉じています"),
+    };
+    match &work.label {
+        Some(label) => format!("{status} · {label}"),
+        None => status.to_owned(),
+    }
+}
 
 /// 后台扫描的线程句柄与结果通道。
 struct Scan {

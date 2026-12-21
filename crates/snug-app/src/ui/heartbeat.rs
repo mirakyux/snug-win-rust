@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use super::WINDOW_TITLE;
+use super::window_title;
 
 /// Keeps native redraws arriving even when egui has merged its pending repaint requests.
 pub struct UiHeartbeat {
@@ -17,8 +17,9 @@ impl UiHeartbeat {
     pub fn start(ctx: egui::Context) -> std::io::Result<Self> {
         // Resolve on the owning GUI thread. Reading our title from the worker would
         // synchronously send WM_GETTEXT and could deadlock shutdown's worker join.
-        let window = snug_win::find_own_window(WINDOW_TITLE).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "无法找到界面心跳的主窗口")
+        let window = snug_win::find_own_window(window_title()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound,
+                tr!("无法找到界面心跳的主窗口", "Couldn't find Snug's main window.", "Snug のメインウィンドウが見つかりません。"))
         })?;
         Self::start_with_wake(ctx, move || {
             let _ = snug_win::request_own_window_redraw(window);
@@ -45,7 +46,8 @@ impl UiHeartbeat {
                 }
             })
             .map_err(|error| {
-                std::io::Error::new(error.kind(), format!("无法启动界面心跳线程：{error}"))
+                std::io::Error::new(error.kind(), trf!("无法启动界面心跳线程：{error}",
+                    "Couldn't start UI refresh: {error}", "画面の更新を開始できませんでした：{error}"))
             })?;
         Ok(Self {
             running,

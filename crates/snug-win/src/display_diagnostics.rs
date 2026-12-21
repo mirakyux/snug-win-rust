@@ -318,7 +318,11 @@ impl TimeoutCapture {
         if capture.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "display capture is already active",
+                snug_core::tr!(
+                    "显示诊断正在采集中",
+                    "Display diagnostics are already running",
+                    "ディスプレイの診断はすでに実行中です"
+                ),
             ));
         }
         *capture = Some(CaptureState::default());

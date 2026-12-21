@@ -350,7 +350,8 @@ impl DeskSet {
             let result = hub.change_desktop_origin(&books, change);
             let _ = send.send(result);
         });
-        receive.recv().map_err(|_| "窗口工作线程已退出".to_owned())?
+        receive.recv().map_err(|_| tr!("窗口工作线程已退出", "The window management thread has stopped.",
+            "ウィンドウ管理スレッドが終了しました。").to_owned())?
     }
 
     pub fn verify_placement(&self) {
@@ -646,7 +647,7 @@ impl DeskSet {
     ///
     /// **只在测试里存在**。生产路径调它会把界面和状态更新一起卡住：它等的
     /// "静止"包含 watch（最长 30s/10s/60s），而这期间 `set_wishes` 进不了队列。
-    /// 详见 `docs/desk-threading.md`。
+    /// 详见 `docs/architecture/desk-threading.md`。
     #[cfg(test)]
     pub fn idle(&self) {
         loop {

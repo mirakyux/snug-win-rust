@@ -2,8 +2,11 @@ use super::{
     AppConfig, PhoneChoice, PhoneScreenSpec, ResolutionDraft, ScreenConfig, ScreenResolution,
     SettingsWindow, egui,
 };
-use snug_core::{DeviceKind, PhoneCatalog, ScreenOrientation};
+use snug_core::{DeviceKind, PhoneCatalog, PhoneModel, ScreenOrientation};
 use snug_core::config::DisplayNameError;
+use snug_core::i18n::{self, Language};
+use snug_core::phone_models::Brand;
+use std::borrow::Cow;
 use crate::theme::tokens;
 
 fn display_name_field(
@@ -17,31 +20,107 @@ fn display_name_field(
         || cfg.next_automatic_display_name(),
         ScreenConfig::automatic_display_name,
     );
-    let input = egui::TextEdit::singleline(draft).hint_text(format!("留空使用 {automatic}"));
+    let input = egui::TextEdit::singleline(draft).hint_text(trf!(
+        "留空使用 {automatic}",
+        "Default: {automatic}",
+        "既定：{automatic}"
+    ));
     let response = if desktop {
         ui.horizontal_wrapped(|ui| {
-            ui.label("显示器短名");
+            ui.label(tr!("显示器短名", "Display alias", "表示用の短縮名"));
             ui.add(input.desired_width(180.0))
         }).inner
     } else {
-        ui.label("显示器短名");
+        ui.label(tr!("显示器短名", "Display alias", "表示用の短縮名"));
         ui.add_sized([ui.available_width(), 48.0], input)
     };
     let result = cfg.validate_display_name(screen, draft);
     if let Err(error) = result {
         let message = match error {
-            DisplayNameError::InvalidCharactersOrLength => "请输入最多 13 个英文字母、数字、空格或半角标点。",
-            DisplayNameError::InUse => "这个短名已被另一块屏幕使用。",
+            DisplayNameError::InvalidCharactersOrLength => tr!(
+                "请输入最多 13 个英文字母、数字、空格或半角标点。",
+                "Use up to 13 ASCII letters, digits, spaces or punctuation marks.",
+                "半角英数字、スペース、記号を13文字以内で入力してください。",
+            ),
+            DisplayNameError::InUse => tr!(
+                "这个短名已被另一块屏幕使用。",
+                "Another screen uses this alias.",
+                "ほかの画面がこの短縮名を使用しています。",
+            ),
         };
         ui.colored_label(ui.visuals().error_fg_color, message);
     } else if cfg.use_uu_super_screen {
-        ui.weak("复用 UU 超级屏时，沿用该屏原名。");
+        ui.weak(tr!("复用 UU 超级屏时，沿用该屏原名。", "UU Super Screen keeps its existing name.", "UU スーパー画面では元の名前を使います。"));
     } else if screen.is_some() {
-        ui.weak("下次创建虚拟屏时，将此名称上报给 Windows。");
+        ui.weak(tr!(
+            "下次创建虚拟屏时，将此名称上报给 Windows。",
+            "Windows will see this name the next time the screen is created.",
+            "次回の画面作成時に、この名前を Windows に通知します。",
+        ));
     } else {
-        ui.weak("创建虚拟屏时，将此名称上报给 Windows。");
+        ui.weak(tr!(
+            "创建虚拟屏时，将此名称上报给 Windows。",
+            "Windows will see this name when the screen is created.",
+            "画面の作成時に、この名前を Windows に通知します。",
+        ));
     }
     (response, result)
+}
+
+// Keep the bundled catalog's IDs for lookups and saved choices. Only translate its labels.
+fn brand_label(brand: &Brand) -> &str {
+    if brand.name == "通用" {
+        return tr!("通用", "Generic", "汎用");
+    }
+    if !brand.name.is_ascii() && matches!(i18n::current(), Language::English | Language::Japanese)
+        && let Some(alias) = brand.aliases.iter().find(|alias| alias.is_ascii())
+    {
+        return alias;
+    }
+    &brand.name
+}
+
+fn model_label(model: &PhoneModel) -> Cow<'_, str> {
+    let name = model.name.as_str();
+    let language = i18n::current();
+    if name.is_ascii() || !matches!(language, Language::English | Language::Japanese) {
+        return name.into();
+    }
+    let name = name.split(' ')
+        .map(|part| match part {
+            "内屏" => tr!("内屏", "Inner", "メイン画面"),
+            "外屏" => tr!("外屏", "Cover", "カバー画面"),
+            "天玑版" => "Dimensity",
+            "青春版" => "Lite",
+            "焕新版" => "Refresh",
+            "至尊版" => "Ultra",
+            "探索版" => "Explorer",
+            "极速版" => "Speed",
+            "电竞版" => "Gaming",
+            "游戏增强版" => "Gaming Enhanced",
+            "元气版" => "Energy",
+            "超能版" => "Power",
+            "至臻版" => "Ultimate",
+            "直屏版" => "Flat Display",
+            "竞速版" => "Racing",
+            "活力版" => "Vitality",
+            "大师探索版" => "Master Explorer",
+            "大师版" => "Master",
+            "闪速版" => "Flash",
+            "无界版" => "Unbounded",
+            "拯救者电竞手机" => "Legion Phone",
+            "拯救者" => "Legion",
+            "小新" => "Xiaoxin",
+            _ => part,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    if language == Language::Japanese {
+        name.replace(" 英寸", "インチ").replace("第 ", "第").replace(" 代", "世代").into()
+    } else {
+        name.replace(" 英寸", "-inch").replace("第 ", "Gen ").replace(" 代", "")
+            .replace('（', " (").replace('）', ")").into()
+    }
 }
 
 fn model_picker(
@@ -51,29 +130,37 @@ fn model_picker(
 ) -> Option<Option<PhoneChoice>> {
     let catalog = PhoneCatalog::bundled();
     let mut picked = None;
-    let label = format!("机型 · {}", selected.unwrap_or("自定义"));
+    let brands = catalog.brands_in(&[kind]);
+    let current = selected.and_then(|id| catalog.find_model_of_kind(id, kind));
+    let display_brand = |name: &str| {
+        brands.iter().find(|entry| entry.name == name).map(|entry| brand_label(entry))
+    };
+    let selected_label = current.map(|model| {
+        let brand = display_brand(&model.brand).unwrap_or(&model.brand);
+        format!("{} {}", brand, model_label(model))
+    });
+    let name = selected_label.as_deref().or(selected).unwrap_or(tr!("自定义", "Custom", "カスタム"));
+    let label = trf!("机型 · {name}", "Model · {name}", "機種 · {name}");
     egui::CollapsingHeader::new(label)
         .id_salt(("device-model", kind))
         .wrap_mode(egui::TextWrapMode::Wrap)
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = ui.spacing().interact_size.y.max(44.0);
-            let current = selected.and_then(|name| catalog.find_model_of_kind(name, kind));
-            let brands = catalog.brands_in(&[kind]);
             let key = ui.make_persistent_id(("model-brand", kind));
             let mut brand = ui
                 .data(|data| data.get_temp::<String>(key))
                 .or_else(|| current.map(|m| m.brand.clone()))
                 .or_else(|| brands.first().map(|b| b.name.clone()))
                 .unwrap_or_default();
-            ui.label("品牌");
+            ui.label(tr!("品牌", "Brand", "メーカー"));
             egui::ComboBox::from_id_salt("brand")
-                .selected_text(&brand)
+                .selected_text(display_brand(&brand).unwrap_or(&brand))
                 .width(ui.available_width().min(320.0))
                 .truncate()
                 .show_ui(ui, |ui| {
                     for entry in &brands {
                         if ui
-                            .selectable_label(brand == entry.name, &entry.name)
+                            .selectable_label(brand == entry.name, brand_label(entry))
                             .clicked()
                         {
                             brand.clone_from(&entry.name);
@@ -81,19 +168,19 @@ fn model_picker(
                     }
                 });
             ui.data_mut(|data| data.insert_temp(key, brand.clone()));
-            ui.label("型号");
+            ui.label(tr!("型号", "Model", "モデル"));
             let current_name = current
                 .filter(|model| model.brand == brand)
-                .map_or("选择型号", |model| &model.name);
+                .map(model_label);
             egui::ComboBox::from_id_salt("model")
-                .selected_text(current_name)
+                .selected_text(current_name.as_deref().unwrap_or(tr!("选择型号", "Choose model", "モデルを選択")))
                 .width(ui.available_width().min(320.0))
                 .truncate()
                 .show_ui(ui, |ui| {
                     if let Some(entry) = brands.iter().find(|entry| entry.name == brand) {
                         for model in &entry.models {
                             if ui
-                                .selectable_label(Some(model) == current, &model.name)
+                                .selectable_label(Some(model) == current, model_label(model).as_ref())
                                 .clicked()
                             {
                                 picked = Some(Some(PhoneChoice::from_model(model)));
@@ -101,7 +188,7 @@ fn model_picker(
                         }
                     }
                 });
-            if selected.is_some() && ui.button("改用自定义尺寸").clicked() {
+            if selected.is_some() && ui.button(tr!("改用自定义尺寸", "Use custom dimensions", "カスタムサイズを使う")).clicked() {
                 picked = Some(None);
             }
         });
@@ -160,21 +247,31 @@ impl SettingsWindow {
         display_name_field(ui, cfg, None, &mut self.new_screen_display_name, desktop).1
     }
 
+    pub(super) fn reset_name_draft(&mut self, screen: &ScreenConfig) {
+        // The built-in name is a localized hint, never a value to save after switching languages.
+        if screen.name == snug_core::PHONE_SCREEN_NAME {
+            self.screen_name_draft.clear();
+        } else {
+            self.screen_name_draft.clone_from(&screen.name);
+        }
+    }
+
     pub(super) fn edit_screen_name(
         &mut self,
         ui: &mut egui::Ui,
         screen: &mut ScreenConfig,
         desktop: bool,
     ) -> bool {
-        let input = egui::TextEdit::singleline(&mut self.screen_name_draft);
+        let input = egui::TextEdit::singleline(&mut self.screen_name_draft)
+            .hint_text(super::screen_name(&screen.name));
         let (response, save) = if desktop {
-            ui.label("名称");
-            (ui.add(input.desired_width(180.0)), egui::Button::new("保存名称"))
+            ui.label(tr!("名称", "Name", "名前"));
+            (ui.add(input.desired_width(180.0)), egui::Button::new(tr!("保存名称", "Save name", "名前を保存")))
         } else {
-            ui.label("名字");
+            ui.label(tr!("名字", "Name", "名前"));
             (
                 ui.add_sized([ui.available_width(), tokens::FIELD_HEIGHT], input),
-                egui::Button::new("保存名字").min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
+                egui::Button::new(tr!("保存名字", "Save name", "名前を保存")).min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
             )
         };
         let name = self.screen_name_draft.trim();
@@ -199,7 +296,7 @@ impl SettingsWindow {
             ui, cfg, Some(screen), &mut self.screen_display_name_draft, desktop,
         );
         let can_save = name.as_ref().is_ok_and(|name| *name != screen.display_name);
-        let mut save = egui::Button::new("保存短名");
+        let mut save = egui::Button::new(tr!("保存短名", "Save alias", "短縮名を保存"));
         if !desktop {
             save = save.min_size(egui::vec2(112.0, 48.0));
         }
@@ -234,7 +331,7 @@ impl SettingsWindow {
             .unwrap_or_else(|| manual_device(self.new_screen_kind, size));
         let name = match (self.new_screen_name.trim(), device.model.is_some()) {
             ("", true) => ScreenConfig::suggested_name(&device, orientation),
-            ("", false) => format!("屏幕 {}", screen_count + 1),
+            ("", false) => trf!("屏幕 {}", "Screen {}", "画面 {}", screen_count + 1),
             (name, _) => name.into(),
         };
         *cfg = cfg.with_new_screen(ScreenConfig {
@@ -282,7 +379,7 @@ impl SettingsWindow {
         screen.device = device;
         if automatic_name {
             screen.name = ScreenConfig::suggested_name(&screen.device, screen.orientation);
-            self.screen_name_draft.clone_from(&screen.name);
+            self.reset_name_draft(screen);
         }
         true
     }
@@ -299,7 +396,7 @@ impl SettingsWindow {
             ScreenOrientation::Portrait => ScreenOrientation::Landscape,
             ScreenOrientation::Landscape => ScreenOrientation::Portrait,
         };
-        let label = format!("添加同设备{}", direction.display_name());
+        let label = trf!("添加同设备{}", "Add {} for this device", "同じデバイスの{}を追加", direction.display_name());
         let screens = cfg.effective_screens();
         let available = screens.len() < ScreenConfig::LIMIT
             && !screens
@@ -334,5 +431,31 @@ impl SettingsWindow {
             copy.alternate_resolution = screen.resolution;
             *cfg = cfg.with_new_screen(copy);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_localizes_the_choices_without_renaming_model_ids() {
+        let catalog = PhoneCatalog::bundled();
+        let id = "Apple iPhone Duo 内屏";
+        let model = catalog.find_model_of_kind(id, DeviceKind::Phone).unwrap();
+        i18n::with_language(Language::English, || {
+            for brand in &catalog.brands {
+                assert!(brand_label(brand).is_ascii(), "{}", brand.name);
+                for model in &brand.models {
+                    let label = model_label(model);
+                    assert!(!label.chars().any(|c| ('一'..='鿿').contains(&c)), "{label}");
+                }
+            }
+            assert_eq!(model_label(model), "iPhone Duo Inner");
+        });
+        i18n::with_language(Language::Japanese, || {
+            assert_eq!(model_label(model), "iPhone Duo メイン画面");
+            assert_eq!(PhoneChoice::from_model(model).model.as_deref(), Some(id));
+        });
     }
 }

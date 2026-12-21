@@ -18,10 +18,9 @@ use snug_win::display::DisplayApi;
 
 /// 气泡在屏幕上停留多久（C# `DispatcherTimer` 5.5 秒）。
 const LINGER: Duration = Duration::from_millis(5_500);
-/// 气泡尺寸（点）：120 点复制区 + 64 点取消区、8 点间隔及左右各 16 点边距。
+/// 气泡尺寸（点）：两个等宽按钮、8 点间隔及左右各 16 点边距（含边框）。
 const BUBBLE_SIZE: egui::Vec2 = egui::vec2(224.0, 64.0);
-const COPY_SIZE: egui::Vec2 = egui::vec2(120.0, 48.0);
-const CANCEL_SIZE: egui::Vec2 = egui::vec2(64.0, 48.0);
+const BUTTON_SIZE: egui::Vec2 = egui::vec2(92.0, 48.0);
 
 /// 先放在选区上方；靠近上边缘时改放下方，再夹进当前显示器工作区。
 fn bubble_origin(at: Point, ppp: f64, work_area: Option<Rect>) -> Point {
@@ -156,7 +155,7 @@ impl CopyBubble {
         // eframe's native viewport builder still expects unscaled window coordinates.
         let native_ppp = ppp / f64::from(touch_zoom);
         let builder = egui::ViewportBuilder::default()
-            .with_title("Snug 复制")
+            .with_title(tr!("Snug 复制", "Snug Copy", "Snug コピー"))
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top()
@@ -172,16 +171,21 @@ impl CopyBubble {
                 let p = crate::theme::palette(ui.visuals().dark_mode);
                 egui::CentralPanel::default()
                     .frame(
-                        crate::theme::card_frame(p, crate::theme::tokens::SPACE_L)
+                        crate::theme::card_frame(p, 0.0)
+                            .inner_margin(egui::Margin::symmetric(15, 7))
                             .stroke(egui::Stroke::new(1.0_f32, p.text_weak))
                     )
                     .show(ui, |ui| {
                         ui.horizontal_centered(|ui| {
+                            ui.spacing_mut().interact_size.y = BUTTON_SIZE.y;
+                            ui.spacing_mut().button_padding.x = crate::theme::tokens::SPACE_XS;
                             ui.spacing_mut().item_spacing.x = crate::theme::tokens::SPACE_S;
-                            if ui.add_sized(COPY_SIZE, egui::Button::new("复制")).clicked() {
+                            let copy = egui::Button::new(tr!("复制", "Copy", "コピー"));
+                            let cancel = egui::Button::new(tr!("取消", "Cancel", "キャンセル"));
+                            if ui.add_sized(BUTTON_SIZE, copy).clicked() {
                                 shared.clicked.store(true, Ordering::Relaxed);
                             }
-                            if ui.add_sized(CANCEL_SIZE, egui::Button::new("取消")).clicked() {
+                            if ui.add_sized(BUTTON_SIZE, cancel).clicked() {
                                 shared.dismissed.store(true, Ordering::Relaxed);
                             }
                         });
@@ -244,7 +248,7 @@ mod tests {
         assert!(point.x >= work.min_x());
         assert!(point.x + f64::from(BUBBLE_SIZE.x) * 2.0 <= work.max_x());
         assert_eq!(point.y, 41.0);
-        assert!(COPY_SIZE.y >= 48.0 && CANCEL_SIZE.y >= 48.0 && CANCEL_SIZE.x >= 48.0);
-        assert_eq!(COPY_SIZE.x + 8.0 + CANCEL_SIZE.x + 32.0, BUBBLE_SIZE.x);
+        assert!(BUTTON_SIZE.y >= 48.0 && BUTTON_SIZE.x >= 48.0);
+        assert_eq!(2.0 * BUTTON_SIZE.x + 8.0 + 32.0, BUBBLE_SIZE.x);
     }
 }

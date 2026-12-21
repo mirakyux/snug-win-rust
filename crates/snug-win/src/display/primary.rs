@@ -4,6 +4,7 @@
 
 use super::*;
 use serde::{Deserialize, Serialize};
+use snug_core::{tr, trf};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, QDC_VIRTUAL_MODE_AWARE, QDC_VIRTUAL_REFRESH_RATE_AWARE,
     SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SDC_VIRTUAL_MODE_AWARE,
@@ -12,6 +13,10 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Graphics::Gdi::{
     DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
 };
+
+mod arrangement;
+mod repair;
+pub(super) use repair::LayoutChange;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrimaryPlan {
@@ -48,7 +53,11 @@ struct Output {
 fn shifted(position: [i32; 2], origin: [i32; 2]) -> Result<[i32; 2], String> {
     let offset = |a: i32, b: i32| {
         a.checked_sub(b)
-            .ok_or_else(|| "显示坐标超出系统范围".to_owned())
+            .ok_or_else(|| tr!(
+                "显示坐标超出系统范围",
+                "Display coordinates are outside the system limits",
+                "画面の座標がシステムの上限を超えています"
+            ).to_owned())
     };
     Ok([
         offset(position[0], origin[0])?,
@@ -63,7 +72,11 @@ impl PrimaryPlan {
             || self.owner.len() != 32
             || !self.owner.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
-            return Err("主屏记录中的驱动归属信息无效".into());
+            return Err(tr!(
+                "主屏记录中的驱动归属信息无效",
+                "The main display record contains invalid driver ownership data",
+                "メイン画面の記録にあるドライバーの所有権情報が無効です"
+            ).into());
         }
         let mut paths = HashSet::new();
         let mut targets = HashSet::new();
@@ -78,11 +91,19 @@ impl PrimaryPlan {
                     .as_ref()
                     .is_some_and(|id| id.trim().is_empty())
             {
-                return Err("主屏记录中的活动显示路径无效".into());
+                return Err(tr!(
+                    "主屏记录中的活动显示路径无效",
+                    "An active display path in the main display record is invalid",
+                    "メイン画面の記録にあるアクティブな表示パスが無効です"
+                ).into());
             }
         }
         if self.applied()? == self.original {
-            return Err("主屏记录未包含主屏切换".into());
+            return Err(tr!(
+                "主屏记录未包含主屏切换",
+                "The recovery file contains no change of main display",
+                "復元記録にメイン画面の切り替えが含まれていません"
+            ).into());
         }
         Ok(())
     }
@@ -92,13 +113,21 @@ impl PrimaryPlan {
             .original
             .iter()
             .filter(|out| out.connector == Some(self.display_id));
-        let monitor = target.next().ok_or("活动桌面中没有目标虚拟屏")?;
+        let monitor = target.next().ok_or(tr!(
+            "活动桌面中没有目标虚拟屏",
+            "The target virtual display is not on the active desktop",
+            "対象の仮想画面が現在のデスクトップにありません"
+        ))?;
         if target.next().is_some()
             || monitor.container.is_none()
             || self.original.iter().filter(|out| out.source == monitor.source).count() != 1
             || !verified_desktop_sources(&self.original)
         {
-            return Err("无法唯一确定活动主屏和目标虚拟屏".into());
+            return Err(tr!(
+                "无法唯一确定活动主屏和目标虚拟屏",
+                "Cannot uniquely identify the main and target displays",
+                "メイン画面と対象の仮想画面を一意に特定できません"
+            ).into());
         }
         Self::translated(&self.original, monitor.position)
     }
@@ -260,7 +289,11 @@ fn clone_paths(
             || !path.targetInfo.targetAvailable.as_bool()
             || !targets.insert(target)
         {
-            return Err("Windows 的活动显示路径尚未稳定".into());
+            return Err(tr!(
+                "Windows 的活动显示路径尚未稳定",
+                "Windows is still configuring active displays",
+                "Windows が使用中の画面を構成しています"
+            ).into());
         }
         sources.insert(source);
         connections.push((source, target));
@@ -309,7 +342,11 @@ impl NativeDesktop {
     fn read() -> Result<Self, String> {
         match Self::inspect()? {
             ActiveDesktop::Resolved(desktop) => Ok(desktop),
-            ActiveDesktop::Cloned(_) => Err("Windows 未提供复制显示组的完整源模式".into()),
+            ActiveDesktop::Cloned(_) => Err(tr!(
+                "Windows 未提供复制显示组的完整源模式",
+                "Windows did not provide the full source mode for mirrored displays",
+                "Windows から複製画面の完全なソースモードを取得できません"
+            ).into()),
         }
     }
 
@@ -324,7 +361,11 @@ impl NativeDesktop {
             }
             result => result,
         };
-        let (paths, modes) = result.map_err(|e| format!("无法读取活动显示路径（Windows {e}）"))?;
+        let (paths, modes) = result.map_err(|e| trf!(
+            "无法读取活动显示路径（Windows {e}）",
+            "Cannot read active display paths (Windows {e})",
+            "使用中の表示パスを読み取れません（Windows {e}）"
+        ))?;
         let clone = clone_paths(&paths)?;
         match (Self::from_paths(paths, modes, modifiers), clone) {
             (Ok(desktop), _) => Ok(ActiveDesktop::Resolved(desktop)),
@@ -350,14 +391,22 @@ impl NativeDesktop {
                     m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
                         && endpoint(m.adapterId, m.id) == source
                 })
-                .ok_or("无法核实活动显示源模式")?;
+                .ok_or(tr!(
+                    "无法核实活动显示源模式",
+                    "Cannot verify the active display source mode",
+                    "使用中の画面のソースモードを確認できません"
+                ))?;
             modes
                 .get(ti)
                 .filter(|m| {
                     m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
                         && endpoint(m.adapterId, m.id) == target
                 })
-                .ok_or("无法核实活动显示目标模式")?;
+                .ok_or(tr!(
+                    "无法核实活动显示目标模式",
+                    "Cannot verify the active display target mode",
+                    "使用中の画面のターゲットモードを確認できません"
+                ))?;
             let mode = unsafe { source_mode.Anonymous.sourceMode };
             let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
             info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -367,21 +416,37 @@ impl NativeDesktop {
                 id: path.targetInfo.id,
             };
             if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != 0 {
-                return Err("Windows 未能提供活动显示器身份".into());
+                return Err(tr!(
+                    "Windows 未能提供活动显示器身份",
+                    "Windows could not identify an active monitor",
+                    "Windows が使用中のモニターを識別できません"
+                ).into());
             }
             let interface = from_wide(&info.monitorDevicePath).to_lowercase();
             if interface.is_empty() || !interfaces.insert(interface.clone()) {
-                return Err("活动显示路径为空或不唯一".into());
+                return Err(tr!(
+                    "活动显示路径为空或不唯一",
+                    "An active display path is missing or duplicated",
+                    "使用中の表示パスが空または重複しています"
+                ).into());
             }
             let connector = virtual_display_id_from_device_path(&interface);
             let container = if connector.is_some() {
                 Some(
                     super::primary_identity::monitor_container_id(&interface)
-                        .ok_or("无法确认虚拟屏的本次设备实例")?,
+                        .ok_or(tr!(
+                            "无法确认虚拟屏的本次设备实例",
+                            "Cannot identify the current virtual display device instance",
+                            "現在の仮想画面のデバイスインスタンスを確認できません"
+                        ))?,
                 )
             } else {
                 if cherry_monitor_registry_instance(&interface).is_some() {
-                    return Err("无法确认活动虚拟屏的归属编号".into());
+                    return Err(tr!(
+                        "无法确认活动虚拟屏的归属编号",
+                        "Cannot verify the active virtual display’s connector ID",
+                        "使用中の仮想画面のコネクター ID を確認できません"
+                    ).into());
                 }
                 None
             };
@@ -403,7 +468,11 @@ impl NativeDesktop {
             });
         }
         if !verified_desktop_sources(&outputs) {
-            return Err("Windows 当前没有唯一的主屏".into());
+            return Err(tr!(
+                "Windows 当前没有唯一的主屏",
+                "Windows has no unique main display",
+                "Windows のメイン画面が一つに定まりません"
+            ).into());
         }
         outputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Ok(Self {
@@ -426,7 +495,7 @@ impl NativeDesktop {
             let dest = desired
                 .iter()
                 .find(|out| out.source == source)
-                .ok_or("活动显示源已变化")?;
+                .ok_or(tr!("活动显示源已变化", "The active display source changed", "使用中の表示ソースが変わりました"))?;
             let (si, _) = mode_indices(path);
             let mode = unsafe { &mut self.modes[si].Anonymous.sourceMode };
             mode.position = POINTL {
@@ -437,7 +506,11 @@ impl NativeDesktop {
         let flags = self.modifiers | SDC_USE_SUPPLIED_DISPLAY_CONFIG | action;
         let status = unsafe { SetDisplayConfig(Some(&self.paths), Some(&self.modes), flags) };
         if status != 0 {
-            return Err(format!("Windows 显示配置请求失败（{status}）"));
+            return Err(trf!(
+                "Windows 显示配置请求失败（{status}）",
+                "Windows rejected the display configuration ({status})",
+                "Windows のディスプレイ構成に失敗しました（{status}）"
+            ));
         }
         Ok(())
     }
@@ -460,14 +533,26 @@ impl PhoneScreen<WinDisplay, VddClient> {
             None => self
                 .owned
                 .as_ref()
-                .ok_or("找不到虚拟屏归属记录")?
+                .ok_or(tr!(
+                    "找不到虚拟屏归属记录",
+                    "The virtual display ownership record is missing",
+                    "仮想画面の所有権の記録が見つかりません"
+                ))?
                 .try_owner(id)
-                .map_err(|e| format!("读取虚拟屏归属失败：{e}"))?,
+                .map_err(|e| trf!(
+                    "读取虚拟屏归属失败：{e}",
+                    "Could not read virtual display ownership: {e}",
+                    "仮想画面の所有権を読み取れません：{e}"
+                ))?,
         };
         let Some(owner) = owner else { return Ok(None) };
         self.ipc
             .verify_owner(id, Some(&owner))
-            .map_err(|e| format!("驱动无法确认虚拟屏归属：{e}"))?;
+            .map_err(|e| trf!(
+                "驱动无法确认虚拟屏归属：{e}",
+                "The driver could not verify virtual display ownership: {e}",
+                "ドライバーが仮想画面の所有権を確認できません：{e}"
+            ))?;
         Ok(Some(owner))
     }
 }
@@ -498,22 +583,34 @@ impl WinPhoneDisplays {
     pub fn plan_primary(&self, display_id: u32) -> Result<Option<PrimaryPlan>, String> {
         self.with_ops(|screen| {
             if !screen.owners.contains_key(&display_id) {
-                return Err("选定的虚拟屏尚未在本次运行中就绪".into());
+                return Err(tr!(
+                    "选定的虚拟屏尚未在本次运行中就绪",
+                    "The selected virtual display is not ready in this session",
+                    "選択した仮想画面はこのセッションでまだ使用できません"
+                ).into());
             }
             let original = NativeDesktop::read()?.outputs;
             let pinned = screen
                 .primary_containers
                 .get(&display_id)
-                .ok_or("建屏时未能核实该虚拟屏的设备实例")?;
+                .ok_or(tr!(
+                    "建屏时未能核实该虚拟屏的设备实例",
+                    "Could not identify the device instance when creating the virtual display",
+                    "仮想画面の作成時にデバイスインスタンスを確認できませんでした"
+                ))?;
             let target = original
                 .iter()
                 .find(|out| {
                     out.connector == Some(display_id) && out.container.as_ref() == Some(pinned)
                 })
-                .ok_or("虚拟屏与建屏时的设备实例不一致")?;
+                .ok_or(tr!(
+                    "虚拟屏与建屏时的设备实例不一致",
+                    "The virtual display device instance has changed since creation",
+                    "仮想画面のデバイスインスタンスが作成時と異なります"
+                ))?;
             let owner = screen
                 .verified_primary_owner(target)?
-                .ok_or("无法核实虚拟屏归属")?;
+                .ok_or(tr!("无法核实虚拟屏归属", "Cannot verify virtual display ownership", "仮想画面の所有権を確認できません"))?;
             let mut auxiliary_paths = Vec::new();
             for out in &original {
                 if out.connector.is_some()
@@ -546,12 +643,20 @@ impl WinPhoneDisplays {
                     let mut previous: Vec<_> = plan.original.iter().map(|out| (out.source, out.target)).collect();
                     previous.sort_unstable();
                     if previous == second {
-                        Err("等待 Windows 提供复制显示组的源模式".into())
+                        Err(tr!(
+                            "等待 Windows 提供复制显示组的源模式",
+                            "Waiting for Windows to report the source mode for mirrored displays",
+                            "Windows が複製画面のソースモードを返すのを待っています"
+                        ).into())
                     } else {
                         Ok(PrimaryLayoutState::Changed)
                     }
                 }
-                _ => Err("Windows 正在更改复制显示布局".into()),
+                _ => Err(tr!(
+                    "Windows 正在更改复制显示布局",
+                    "Windows is changing the mirrored display layout",
+                    "Windows が複製画面の配置を変更しています"
+                ).into()),
             },
         })
     }
@@ -584,17 +689,25 @@ fn apply_checked(
     let desired = if restore {
         match plan.classify(&expected, &mut owner)? {
             PrimaryLayoutState::Original => return Ok(()),
-            PrimaryLayoutState::Changed => return Err("活动显示布局已改变，已保留当前设置".into()),
+            PrimaryLayoutState::Changed => return Err(tr!(
+                "活动显示布局已改变，已保留当前设置",
+                "The layout changed. Your current display settings were kept",
+                "画面配置が変わったため、現在の設定を維持しました"
+            ).into()),
             PrimaryLayoutState::Applied => {
                 let old_primary = plan
                     .original
                     .iter()
                     .find(|out| out.position == [0, 0])
-                    .ok_or("未记录原系统主屏")?;
+                    .ok_or(tr!(
+                        "未记录原系统主屏",
+                        "The original main display was not recorded",
+                        "元のメイン画面が記録されていません"
+                    ))?;
                 let live_origin = expected
                     .iter()
                     .find(|out| out.path == old_primary.path)
-                    .ok_or("找不到原系统主屏")?
+                    .ok_or(tr!("找不到原系统主屏", "Cannot find the original main display", "元のメイン画面が見つかりません"))?
                     .position;
                 PrimaryPlan::translated(&expected, live_origin)?
             }
@@ -605,30 +718,50 @@ fn apply_checked(
             return Ok(());
         }
         if expected != plan.original {
-            return Err("活动显示布局已改变，已保留当前设置".into());
+            return Err(tr!(
+                "活动显示布局已改变，已保留当前设置",
+                "The layout changed. Your current display settings were kept",
+                "画面配置が変わったため、現在の設定を維持しました"
+            ).into());
         }
         desired
     };
     let pinned = expected
         .iter()
         .find(|out| out.connector == Some(plan.display_id))
-        .ok_or("找不到指定的系统主屏")?;
+        .ok_or(tr!("找不到指定的系统主屏", "Cannot find the selected main display", "指定したメイン画面が見つかりません"))?;
     if owner(pinned)?.as_ref() != Some(&plan.owner) {
-        return Err("原虚拟屏的驱动归属已变化".into());
+        return Err(tr!(
+            "原虚拟屏的驱动归属已变化",
+            "The original virtual display changed owners",
+            "元の仮想画面の所有者が変わりました"
+        ).into());
     }
     submit(desktop, &desired, SDC_VALIDATE)?;
     if owner(pinned)?.as_ref() != Some(&plan.owner) {
-        return Err("原虚拟屏的驱动归属已变化".into());
+        return Err(tr!(
+            "原虚拟屏的驱动归属已变化",
+            "The original virtual display changed owners",
+            "元の仮想画面の所有者が変わりました"
+        ).into());
     }
     let fresh = read()?;
     if fresh.outputs != expected
         || restore && plan.classify(&fresh.outputs, &mut owner)? != PrimaryLayoutState::Applied
     {
-        return Err("验证期间活动显示布局已变化".into());
+        return Err(tr!(
+            "验证期间活动显示布局已变化",
+            "The display layout changed during verification",
+            "確認中に画面配置が変わりました"
+        ).into());
     }
     submit(fresh, &desired, SDC_APPLY)?;
     if read()?.outputs != desired {
-        return Err("Windows 应用后的显示布局尚未确认".into());
+        return Err(tr!(
+            "Windows 应用后的显示布局尚未确认",
+            "Windows has not confirmed the new display layout",
+            "Windows で変更後の画面配置をまだ確認できません"
+        ).into());
     }
     Ok(())
 }
@@ -638,7 +771,7 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    fn output(index: u32, position: [i32; 2], connector: Option<u32>) -> Output {
+    pub(super) fn output(index: u32, position: [i32; 2], connector: Option<u32>) -> Output {
         Output {
             path: format!("monitor-{index}"),
             target: (2, 0, index),

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use snug_core::desk::{PhoneDisplays, PhoneScreenErrorKind, PhoneScreenException};
+use snug_core::desk::services::LayoutRepair;
 use snug_core::store::OwnedDisplayStore;
 use snug_core::{DisplayModeInfo, OtherDisplay, Paths, Point, Rect, ScreenFit};
 use windows::Win32::Devices::Display::{
@@ -740,7 +741,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 crate::warn(&format!("启动清理无法取得手机屏 #{id} 的归属凭据，已保留记录"));
                 continue;
             };
-            if self.retire_owned(id, &owner) && !self.removals.contains_key(&id) {
+            if self.retire_owned(id, &owner).is_some() && !self.removals.contains_key(&id) {
                 removed.push(id);
             } else if !self.startup_retries.iter().any(|entry| entry.0 == id) {
                 self.startup_retries.push((id, owner));
@@ -758,7 +759,7 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             if self.owners.contains_key(&id) { continue; }
             match self.owner_of(id) {
                 Ok(Some(current)) if current == owner => {
-                    if !self.retire_owned(id, &owner) {
+                    if self.retire_owned(id, &owner).is_none() {
                         self.startup_retries.push((id, owner));
                     }
                 }
@@ -783,6 +784,15 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         &mut self,
         fit: ScreenFit,
         name: Option<&str>,
+    ) -> Result<u32, PhoneScreenException> {
+        self.create_observing(fit, name, |_| {})
+    }
+
+    fn create_observing(
+        &mut self,
+        fit: ScreenFit,
+        name: Option<&str>,
+        before_create: impl FnOnce(&Self),
     ) -> Result<u32, PhoneScreenException> {
         if lock_maps(&self.maps).borrow_uu {
             let Some((target, monitor)) = self.api.uu_super_screen() else {
@@ -919,6 +929,9 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
                 }],
             };
             self.api.record_creation_stage(candidate, "before_create");
+            // Cooldown, device restart and reservation can take seconds. Do
+            // not mistake a layout change during that wait for creation drift.
+            before_create(self);
             let submitted = self.ipc.create_owned(&[monitor], &owner);
             self.last_modeset = Some(Instant::now());
             let failure = match submitted {
@@ -1198,23 +1211,28 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
             maps.fits.remove(&display_id);
             return true;
         }
+        self.retire_virtual(display_id).is_some()
+    }
+
+    /// NotOwned ends the old session, but cannot justify a layout change.
+    fn retire_virtual(&mut self, display_id: u32) -> Option<RemoveDisposition> {
         let owner = match self.owner_of(display_id) {
             Ok(owner) => owner,
             Err(error) => {
                 crate::warn(&format!("无法读取手机屏 #{display_id} 的归属标记，未发送移除请求：{error}"));
-                return false;
+                return None;
             }
         };
         let Some(owner_token) = owner else {
             crate::warn(&format!(
                 "手机屏 #{display_id} 缺少归属凭据，未发送撤屏请求并保留归属记录"
             ));
-            return false;
+            return None;
         };
         self.retire_owned(display_id, &owner_token)
     }
 
-    fn retire_owned(&mut self, display_id: u32, owner_token: &str) -> bool {
+    fn retire_owned(&mut self, display_id: u32, owner_token: &str) -> Option<RemoveDisposition> {
         let device_name = {
             let maps = lock_maps(&self.maps);
             maps.device_names.get(&display_id).cloned()
@@ -1224,50 +1242,39 @@ impl<A: DisplayApi, V: VirtualDisplays> PhoneScreen<A, V> {
         );
         // An inactive output may still occupy a driver entry. A confirmed removal
         // requires desktop retirement; NotOwned proves any surviving screen is foreign.
-        if self.removals.get(&display_id) == Some(&RemoveDisposition::NotOwned)
-            || (!online && self.removals.get(&display_id) == Some(&RemoveDisposition::Confirmed))
-        {
-            if !self.finish_retirement(display_id, owner_token) {
-                return false;
-            }
-            self.restore_cursor_if_stranded();
-            return true;
-        }
-        if !self.api.can_retire_connector(display_id) {
-            return false;
-        }
-        let removed = self.ipc.remove_owned(&[display_id], owner_token);
-        match removed {
-            Ok(disposition) => {
+        let disposition = match self.removals.get(&display_id).copied() {
+            Some(RemoveDisposition::NotOwned) => RemoveDisposition::NotOwned,
+            Some(RemoveDisposition::Confirmed) if !online => RemoveDisposition::Confirmed,
+            _ => {
+                if !self.api.can_retire_connector(display_id) {
+                    return None;
+                }
+                let disposition = self.ipc.remove_owned(&[display_id], owner_token).inspect_err(|error| {
+                    crate::warn(&format!("移除手机屏 #{display_id} 失败：{error}（保留归属与映射）"));
+                }).ok()?;
                 self.removals.insert(display_id, disposition);
                 if disposition == RemoveDisposition::SubmittedOnly {
                     crate::warn(&format!(
                         "旧版驱动已接收移除手机屏 #{display_id} 的请求，等待桌面下线（保留归属待驱动确认）"
                     ));
                 }
-            }
-            Err(error) => {
-                crate::warn(&format!("移除手机屏 #{display_id} 失败：{error}（保留归属与映射）"));
-                return false;
-            }
-        }
-        let start = Instant::now();
-        loop {
-            if self.removals.get(&display_id) == Some(&RemoveDisposition::NotOwned)
-                || !retirement_is_online(
-                &self.api.active_monitors(), display_id, device_name.as_deref(),
-            ) {
-                if !self.finish_retirement(display_id, owner_token) {
-                    return false;
+                let start = Instant::now();
+                while disposition != RemoveDisposition::NotOwned
+                    && retirement_is_online(&self.api.active_monitors(), display_id, device_name.as_deref())
+                {
+                    if start.elapsed() >= self.timings.offline {
+                        return None;
+                    }
+                    sleep_for(self.timings.offline_poll);
                 }
-                self.restore_cursor_if_stranded();
-                return true;
+                disposition
             }
-            if start.elapsed() >= self.timings.offline {
-                return false;
-            }
-            sleep_for(self.timings.offline_poll);
+        };
+        if !self.finish_retirement(display_id, owner_token) {
+            return None;
         }
+        self.restore_cursor_if_stranded();
+        Some(disposition)
     }
 
     fn finish_retirement(&mut self, display_id: u32, owner_token: &str) -> bool {
@@ -2225,8 +2232,8 @@ impl WinDisplay {
         let mut map = HashMap::new();
         // 对 C# 的有意偏离：C# 只查一次；如果 GetDisplayConfigBufferSizes 与
         // QueryDisplayConfig 之间正好热插拔，整次采样会失败——所有屏的
-        // adapter/source 归零、DPI 掉回 100。这里遇 183/87 重取尺寸重试两次，
-        // 每次重试记一条 warn，仍失败才返回空表（见 docs/display-parity.md）。
+        // adapter/source 归零、DPI 掉回 100。这里遇 122 重取尺寸重试两次，
+        // 每次重试记一条 warn，仍失败才返回空表（见 docs/architecture/display-parity.md）。
         let Some(paths) = query_active_paths() else {
             return map;
         };
@@ -2641,7 +2648,7 @@ impl DisplayApi for WinDisplay {
 
             // C2：第一次调用成功、apply 失败时会在注册表里留下 CDS_NORESET 的
             // 挂起模式；若随后的 SetDisplayConfig 也失败，挂起变更会留到下次
-            // （C# 同样，见 docs/display-parity.md）。
+            // （C# 同样，见 docs/architecture/display-parity.md）。
             let r1 = unsafe {
                 ChangeDisplaySettingsExW(
                     PCWSTR(wide_name.as_ptr()),
@@ -3060,6 +3067,19 @@ impl PhoneDisplays for WinPhoneDisplays {
         self.with_ops(|screen| screen.create_with_name(fit, Some(name)))
     }
 
+    fn create_with_layout(
+        &self,
+        fit: ScreenFit,
+        name: &str,
+    ) -> Result<(u32, Option<LayoutRepair<'_>>), PhoneScreenException> {
+        self.with_ops(|screen| {
+            let mut before = None;
+            let id = screen.create_observing(fit, Some(name), |s| before = s.session_layout())?;
+            let repair = before.and_then(|old| old.after(self, screen, primary::LayoutChange::Added(id)));
+            Ok((id, repair))
+        })
+    }
+
     fn reshape(&self, display_id: u32, fit: ScreenFit) -> bool {
         self.with_ops(|screen| screen.reshape(display_id, fit))
     }
@@ -3072,8 +3092,21 @@ impl PhoneDisplays for WinPhoneDisplays {
         self.with_ops(|screen| screen.retire(display_id))
     }
 
+    fn retire_with_layout(&self, display_id: u32) -> (bool, Option<LayoutRepair<'_>>) {
+        self.with_ops(|screen| {
+            if display_id == uu_super::DESK_ID {
+                return (screen.retire(display_id), None);
+            }
+            let before = screen.session_layout();
+            let result = screen.retire_virtual(display_id);
+            let repair = before.filter(|_| result == Some(RemoveDisposition::Confirmed))
+                .and_then(|old| old.after(self, screen, primary::LayoutChange::Removed(display_id)));
+            (result.is_some(), repair)
+        })
+    }
+
     // TODO(取消)：C# 每个等待循环都带 CancellationToken，这里没有 token，
-    // 建屏/换比例/撤屏的轮询最长 8s/4s/10s 不可中断（见 docs/display-parity.md）。
+    // 建屏/换比例/撤屏的轮询最长 8s/4s/10s 不可中断（见 docs/architecture/display-parity.md）。
     fn check_ready_display(&self, display_id: u32, observed: &[(u32, String)]) {
         if display_id == uu_super::DESK_ID { return; }
         self.with_ops(|screen| screen.check_ready_display(display_id, observed, Instant::now()));
@@ -4523,7 +4556,7 @@ mod tests {
             device_path: "UU monitor instance".into(), device_info_status: Some(0),
             virtual_display_id: None, kind: CcdTargetKind::Unknown };
         shared.lock().unwrap().external = Some((target.clone(), monitor.clone()));
-        let id = screen.create(fit.clone()).unwrap();
+        let id = screen.create_observing(fit.clone(), None, |_| panic!("复用 UU 屏不参与排布")).unwrap();
         assert!(screen.create(fit.clone()).is_err());
         assert_eq!(bound_monitor_of(&screen.api, &screen.maps, id), Some(monitor.clone()));
         assert!(screen.reshape(id, fit.clone()));
@@ -4584,6 +4617,20 @@ mod tests {
 
         let id = screen.create(ScreenFit::standard()).expect("重启后建屏");
         assert_eq!(id, 0);
+    }
+
+    #[test]
+    fn layout_snapshot_is_taken_after_reservation_and_before_creation() {
+        let (mut screen, shared) = screen(world_with_phone(&[0]));
+        let mut captured = false;
+        screen.create_observing(ScreenFit::standard(), None, |s| {
+            let world = shared.lock().unwrap();
+            assert!(s.owners.contains_key(&0));
+            assert_eq!(world.reservations.get(&0), s.owners.get(&0));
+            assert!(world.notified.is_empty());
+            captured = true;
+        }).unwrap();
+        assert!(captured);
     }
 
     #[test]
@@ -5397,7 +5444,7 @@ mod tests {
             world.cursor = Some(Point::new(2000.0, 100.0));
         }
 
-        assert!(screen.retire(id), "撤屏后应报告已下线");
+        assert_eq!(screen.retire_virtual(id), Some(RemoveDisposition::Confirmed));
         {
             let world = shared.lock().unwrap();
             assert!(world.removed.contains(&id));
@@ -7047,7 +7094,8 @@ mod tests {
                 world.driver_online(id);
             }
             screen.timings.offline = Duration::ZERO;
-            assert!(screen.retire(id), "a foreign screen must not keep the old session alive");
+            assert_eq!(screen.retire_virtual(id), Some(RemoveDisposition::NotOwned),
+                "a foreign screen ends the old session but cannot trigger layout repair");
             let world = shared.lock().unwrap();
             assert!(world.removed.is_empty(), "guarded release must preserve the replacement screen");
             assert_eq!(world.guarded_removals.len(), 1);

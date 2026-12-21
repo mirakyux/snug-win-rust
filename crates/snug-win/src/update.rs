@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 mod blocks;
 
 use crate::system_paths::{powershell, system_directory};
+use snug_core::{tr, trf};
 use snug_core::update::{
     is_newer, normalize, parse_latest_release, try_find_sha256, ReleasePackageKind,
     UpdateReleaseInfo,
@@ -155,7 +156,11 @@ impl HttpResponse {
 pub trait HttpClient: Send + Sync {
     fn get(&self, url: &str) -> Result<HttpResponse, String>;
     fn range(&self, _url: &str, _start: usize, _length: usize) -> Result<Vec<u8>, String> {
-        Err("当前传输不支持分段下载".into())
+        Err(tr!(
+            "当前传输不支持分段下载",
+            "The current connection does not support partial downloads",
+            "この接続では分割ダウンロードを利用できません"
+        ).into())
     }
     /// 下载到本地，按已收字节/总字节回报进度（0.0..=1.0）。
     fn download(
@@ -199,7 +204,11 @@ impl CurlHttpClient {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|error| format!("无法启动 curl.exe：{error}"))?;
+            .map_err(|error| trf!(
+                "无法启动 curl.exe：{error}",
+                "Could not start curl.exe: {error}",
+                "curl.exe を起動できません：{error}"
+            ))?;
         Ok((
             output.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&output.stdout).to_string(),
@@ -232,12 +241,20 @@ impl HttpClient for CurlHttpClient {
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         let curl = system_directory().map_err(|e| e.to_string())?.join("curl.exe");
-        let end = start.checked_add(length).and_then(|n| n.checked_sub(1)).ok_or("无效的下载范围")?;
+        let end = start.checked_add(length).and_then(|n| n.checked_sub(1)).ok_or(tr!(
+            "无效的下载范围",
+            "Invalid download range",
+            "ダウンロード範囲が無効です"
+        ))?;
         let output = Command::new(curl).args(Self::base_args(self.download_timeout_seconds))
             .args(["--fail", "--range", &format!("{start}-{end}"), "--max-filesize", &length.to_string(), "--", url])
             .stdin(Stdio::null()).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
         if !output.status.success() || output.stdout.len() != length {
-            return Err("分段下载未返回指定字节".into());
+            return Err(tr!(
+                "分段下载未返回指定字节",
+                "The downloaded segment did not match the requested byte range",
+                "ダウンロードしたデータが指定したバイト範囲と一致しません"
+            ).into());
         }
         Ok(output.stdout)
     }
@@ -250,17 +267,31 @@ impl HttpClient for CurlHttpClient {
 
         let (code, stdout, stderr) = Self::run(&args)?;
         if code != 0 {
-            return Err(format!("curl 退出码 {code}：{}", stderr.trim()));
+            return Err(trf!(
+                "curl 退出码 {code}：{}",
+                "curl exit code {code}: {}",
+                "curl の終了コード {code}：{}",
+                stderr.trim()
+            ));
         }
         let Some(index) = stdout.rfind('\n') else {
-            return Err("curl 输出里没有状态行".to_string());
+            return Err(tr!(
+                "curl 输出里没有状态行",
+                "curl returned no status line",
+                "curl がステータス行を返しませんでした"
+            ).to_string());
         };
         let (body, trailer) = stdout.split_at(index);
         let mut parts = trailer.trim().splitn(2, '\t');
         let status = parts
             .next()
             .and_then(|value| value.trim().parse::<u16>().ok())
-            .ok_or_else(|| format!("读不出 HTTP 状态码：{}", trailer.trim()))?;
+            .ok_or_else(|| trf!(
+                "读不出 HTTP 状态码：{}",
+                "Cannot read the HTTP status code: {}",
+                "HTTP ステータスコードを読み取れません：{}",
+                trailer.trim()
+            ))?;
         let final_url = parts.next().unwrap_or(url).trim().to_string();
 
         Ok(HttpResponse { status, body: body.as_bytes().to_vec(), final_url })
@@ -284,14 +315,28 @@ impl HttpClient for CurlHttpClient {
         progress(0.0);
         let (code, stdout, stderr) = Self::run(&args)?;
         if code != 0 {
-            return Err(format!("下载失败（curl 退出码 {code}）：{}", stderr.trim()));
+            return Err(trf!(
+                "下载失败（curl 退出码 {code}）：{}",
+                "Download failed (curl exit code {code}): {}",
+                "ダウンロードに失敗しました（curl の終了コード {code}）：{}",
+                stderr.trim()
+            ));
         }
         let status = stdout
             .trim()
             .parse::<u16>()
-            .map_err(|_| format!("读不出下载的 HTTP 状态码：{}", stdout.trim()))?;
+            .map_err(|_| trf!(
+                "读不出下载的 HTTP 状态码：{}",
+                "Cannot read the download’s HTTP status code: {}",
+                "ダウンロード時の HTTP ステータスコードを読み取れません：{}",
+                stdout.trim()
+            ))?;
         if !(200..300).contains(&status) {
-            return Err(format!("下载返回 HTTP {status}"));
+            return Err(trf!(
+                "下载返回 HTTP {status}",
+                "Download returned HTTP {status}",
+                "ダウンロード時に HTTP {status} が返されました"
+            ));
         }
         progress(1.0);
         Ok(())
@@ -329,10 +374,16 @@ impl PackageExtractor for TarExtractor {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map_err(|error| format!("无法启动 tar.exe：{error}"))?;
+            .map_err(|error| trf!(
+                "无法启动 tar.exe：{error}",
+                "Could not start tar.exe: {error}",
+                "tar.exe を起動できません：{error}"
+            ))?;
         if !output.status.success() {
-            return Err(format!(
+            return Err(trf!(
                 "解压失败（tar 退出码 {:?}）：{}",
+                "Extraction failed (tar exit code {:?}): {}",
+                "展開に失敗しました（tar の終了コード {:?}）：{}",
                 output.status.code(),
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
@@ -410,22 +461,63 @@ pub enum UpdateError {
 impl std::fmt::Display for UpdateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotConfigured => f.write_str("没有配置有效的发布仓库，无法检查更新。"),
-            Self::ElevatedProcess => f.write_str("自动更新仅支持普通权限进程，请以普通权限启动 Snug 或手动替换 EXE。"),
-            Self::Network(message) => write!(f, "网络请求失败：{message}"),
-            Self::NoRelease => f.write_str("无法获取最新版本信息，请检查网络连接或稍后再试。"),
+            Self::NotConfigured => f.write_str(tr!(
+                "没有配置有效的发布仓库，无法检查更新。",
+                "Cannot check for updates without a valid release repository.",
+                "有効なリリース元が設定されていないため、更新を確認できません。"
+            )),
+            Self::ElevatedProcess => f.write_str(tr!(
+                "自动更新仅支持普通权限进程，请以普通权限启动 Snug 或手动替换 EXE。",
+                "Automatic updates require standard user permissions. Run Snug without administrator rights or replace the EXE manually.",
+                "自動更新は標準権限でのみ利用できます。Snug を管理者権限なしで起動するか、手動で EXE を置き換えてください。"
+            )),
+            Self::Network(message) => f.write_str(&trf!(
+                "网络请求失败：{message}",
+                "Network request failed: {message}",
+                "ネットワークリクエストに失敗しました：{message}"
+            )),
+            Self::NoRelease => f.write_str(tr!(
+                "无法获取最新版本信息，请检查网络连接或稍后再试。",
+                "Could not get the latest version. Check your connection or try again later.",
+                "最新バージョンを取得できません。ネットワーク接続を確認するか、しばらくしてから再試行してください。"
+            )),
             Self::MissingPackage { asset } => {
-                write!(f, "当前版本资产 {asset} 尚未提供直接下载地址。")
+                f.write_str(&trf!(
+                    "当前版本资产 {asset} 尚未提供直接下载地址。",
+                    "No direct download link is available for {asset} yet.",
+                    "{asset} の直接ダウンロードリンクはまだありません。"
+                ))
             }
-            Self::MissingChecksum { asset } => write!(f, "更新缺少 {asset} 的 SHA-256，已中止更新。"),
-            Self::ChecksumUnavailable(message) => write!(f, "无法读取更新校验和：{message}，已中止更新。"),
-            Self::ChecksumMismatch { expected, actual } => write!(
-                f,
-                "安装包 SHA-256 校验失败（期望 {expected}，实际 {actual}），已中止更新。"
-            ),
-            Self::MissingPayload { exe } => write!(f, "更新包内未找到 {exe}。"),
-            Self::ExtractFailed(message) => write!(f, "解压更新包失败：{message}"),
-            Self::Io(message) => write!(f, "更新过程中读写文件失败：{message}"),
+            Self::MissingChecksum { asset } => f.write_str(&trf!(
+                "更新缺少 {asset} 的 SHA-256，已中止更新。",
+                "Update canceled. The SHA-256 checksum for {asset} is missing.",
+                "{asset} の SHA-256 チェックサムがないため、更新を中止しました。"
+            )),
+            Self::ChecksumUnavailable(message) => f.write_str(&trf!(
+                "无法读取更新校验和：{message}，已中止更新。",
+                "Update canceled. Could not read the checksum: {message}",
+                "チェックサムを読み取れないため、更新を中止しました：{message}"
+            )),
+            Self::ChecksumMismatch { expected, actual } => f.write_str(&trf!(
+                "安装包 SHA-256 校验失败（期望 {expected}，实际 {actual}），已中止更新。",
+                "Update canceled. Package SHA-256 mismatch (expected {expected}, got {actual}).",
+                "更新を中止しました。パッケージの SHA-256 が一致しません（期待値 {expected}、実際の値 {actual}）。"
+            )),
+            Self::MissingPayload { exe } => f.write_str(&trf!(
+                "更新包内未找到 {exe}。",
+                "The update package does not contain {exe}.",
+                "更新パッケージに {exe} が見つかりません。"
+            )),
+            Self::ExtractFailed(message) => f.write_str(&trf!(
+                "解压更新包失败：{message}",
+                "Could not extract the update: {message}",
+                "更新パッケージの展開に失敗しました：{message}"
+            )),
+            Self::Io(message) => f.write_str(&trf!(
+                "更新过程中读写文件失败：{message}",
+                "Could not read or write an update file: {message}",
+                "更新ファイルの読み書きに失敗しました：{message}"
+            )),
         }
     }
 }
@@ -710,7 +802,11 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
             return Ok(());
         }
         let elevated = crate::elevation::try_is_elevated()
-            .map_err(|error| UpdateError::Io(format!("无法确认更新进程权限，已中止：{error}")))?;
+            .map_err(|error| UpdateError::Io(trf!(
+                "无法确认更新进程权限，已中止：{error}",
+                "Update canceled. Could not verify updater permissions: {error}",
+                "更新プロセスの権限を確認できないため、更新を中止しました：{error}"
+            )))?;
         require_standard_update_context(elevated)
     }
 
@@ -721,7 +817,11 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
             return Ok(parent.join(name));
         }
         let exe = std::env::current_exe()?;
-        let parent = exe.parent().ok_or_else(|| std::io::Error::other("找不到当前程序目录"))?;
+        let parent = exe.parent().ok_or_else(|| std::io::Error::other(tr!(
+            "找不到当前程序目录",
+            "Cannot find the application folder",
+            "アプリのフォルダーが見つかりません"
+        )))?;
         Ok(parent.join(name))
     }
 
@@ -852,7 +952,11 @@ impl<H: HttpClient, E: PackageExtractor> AppUpdateService<H, E> {
         let staging_root = self.staging_path(&check.latest_version, unique)
             .map_err(|error| UpdateError::Io(error.to_string()))?;
         std::fs::create_dir(&staging_root)
-            .map_err(|error| UpdateError::Io(format!("无法在程序目录创建更新目录，请手动替换 EXE：{error}")))?;
+            .map_err(|error| UpdateError::Io(trf!(
+                "无法在程序目录创建更新目录，请手动替换 EXE：{error}",
+                "Cannot create an update folder beside the app. Replace the EXE manually: {error}",
+                "アプリのフォルダーに更新用フォルダーを作成できません。手動で EXE を置き換えてください：{error}"
+            )))?;
 
         let prepare = || -> Result<PreparedUpdate, UpdateError> {
             let zip_path = staging_root.join(asset);
@@ -947,14 +1051,22 @@ pub fn launch_apply_script(
     // Reject before any script, cleanup or other file operation. Even error cleanup
     // must not perform elevated filesystem operations on a portable mutable path.
     let elevated = crate::elevation::try_is_elevated()
-        .map_err(|error| UpdateError::Io(format!("无法确认更新进程权限，已中止：{error}")))?;
+        .map_err(|error| UpdateError::Io(trf!(
+            "无法确认更新进程权限，已中止：{error}",
+            "Update canceled. Could not verify updater permissions: {error}",
+            "更新プロセスの権限を確認できないため、更新を中止しました：{error}"
+        )))?;
     require_standard_update_context(elevated)?;
     let result = (|| {
         let target = std::env::current_exe().map_err(|error| UpdateError::Io(error.to_string()))?;
         // File.Replace requires both files and the backup to be on one volume. Check
         // before exiting; never fall back to copying into the live EXE.
         if volume_path(&target)? != volume_path(&update.staging_root)? {
-            return Err(UpdateError::Io("待替换程序与更新目录必须位于同一卷，请手动替换 EXE".into()));
+            return Err(UpdateError::Io(tr!(
+                "待替换程序与更新目录必须位于同一卷，请手动替换 EXE",
+                "The app and update must be on the same volume. Replace the EXE manually.",
+                "アプリと更新用フォルダーが同じボリュームにありません。手動で EXE を置き換えてください。"
+            ).into()));
         }
         let executable = powershell().map_err(|error| UpdateError::Io(error.to_string()))?;
         let script_path = update.staging_root.join("apply-update.ps1");
@@ -992,6 +1104,23 @@ mod tests {
     }
 
     // ----- 纯逻辑 -----
+
+    #[test]
+    fn update_error_keeps_both_values_when_changing_languages() {
+        use snug_core::i18n::{Language, with_language};
+        let error = UpdateError::ChecksumMismatch {
+            expected: "release-value".into(),
+            actual: "download-value".into(),
+        };
+        for (language, expected, actual) in [
+            (Language::English, "expected release-value", "got download-value"),
+            (Language::Japanese, "期待値 release-value", "実際の値 download-value"),
+            (Language::Chinese, "期望 release-value", "实际 download-value"),
+        ] {
+            let message = with_language(language, || error.to_string());
+            assert!(message.contains(expected) && message.contains(actual));
+        }
+    }
 
     #[test]
     fn release_repo_parses_and_builds_every_url() {

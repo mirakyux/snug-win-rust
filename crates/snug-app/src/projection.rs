@@ -322,9 +322,9 @@ impl Projection {
         self.refresh(&ctx, display_id);
         let mut back = false;
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                back = ui.button("返回屏幕设置").clicked();
-                ui.heading("虚拟屏投影");
+            ui.horizontal_wrapped(|ui| {
+                back = ui.button(tr!("返回屏幕设置", "Back to displays", "画面設定に戻る")).clicked();
+                ui.heading(tr!("虚拟屏投影", "Virtual display preview", "仮想画面のプレビュー"));
             });
             ui.separator();
             if back {
@@ -336,18 +336,34 @@ impl Projection {
                 .filter(|frame| frame.captured_at.elapsed() <= MAX_FRAME_AGE);
             let (Some(id), Some(texture), Some(frame)) = (display_id, &self.texture, frame) else {
                 ui.weak(if self.worker.is_none() {
-                    "无法启动画面采集。返回后可重试。"
+                    tr!(
+                        "无法启动画面采集。返回后可重试。",
+                        "Could not start capture. Go back and try again.",
+                        "画面のキャプチャを開始できません。前の画面に戻って再試行してください。"
+                    )
                 } else if display_id.is_none() {
-                    "虚拟屏尚未在线。可在屏幕设置中选择「始终显示」，或连入远控。"
+                    tr!(
+                        "虚拟屏尚未在线。可在屏幕设置中选择「始终显示」，或连入远控。",
+                        "The virtual display is offline. Select “Always” in display settings or start a remote session.",
+                        "仮想画面がオフラインです。画面設定で「常時」を選択するか、リモート接続してください。"
+                    )
                 } else {
-                    "正在等待虚拟屏画面…"
+                    tr!("正在等待虚拟屏画面…", "Waiting for the virtual display…", "仮想画面の映像を待っています…")
                 });
                 return;
             };
             if self.click_failed {
-                ui.weak("点击未送达。虚拟屏或输入状态可能已变化。");
+                ui.weak(tr!(
+                    "点击未送达。虚拟屏或输入状态可能已变化。",
+                    "Click not sent. The display or input state may have changed.",
+                    "クリックを送信できませんでした。仮想画面または入力の状態が変わった可能性があります。"
+                ));
             } else {
-                ui.weak("单击画面即可在虚拟屏对应位置点击。");
+                ui.weak(tr!(
+                    "单击画面即可在虚拟屏对应位置点击。",
+                    "Click the preview to interact with the virtual display.",
+                    "プレビューをクリックすると、仮想画面の同じ位置をクリックできます。"
+                ));
             }
             let room = ui.available_rect_before_wrap();
             let monitor = &frame.monitor;

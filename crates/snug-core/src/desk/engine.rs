@@ -35,7 +35,7 @@ use super::model::{
     DeskGone, DeskNotice, DeskState, DeskWork, DeskWorkKind, PhoneScreenPhase, PlacedWindow,
 };
 use super::services::{
-    AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
+    AppControl, CancelToken, LayoutRepair, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
     SavedWindowPlacement, WindowControl, WindowLook, ZoomOutcome,
 };
 
@@ -507,7 +507,9 @@ impl DeskHub {
     pub(crate) fn change_desktop_origin(&mut self, books: &SharedDeskBooks,
         change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         if !self.settle_window_origins(books) {
-            return Err("仍有窗口位置需要归还，已保留当前桌面原点".into());
+            return Err(tr!("仍有窗口位置需要归还，已保留当前桌面原点",
+                "Some windows still need to be restored. The desktop origin hasn't changed.",
+                "元に戻す必要のあるウィンドウが残っているため、デスクトップの原点を変更しませんでした。").into());
         }
         let mut held = Vec::new();
         for (id, desk) in &self.desks {
@@ -542,7 +544,11 @@ impl DeskHub {
                 desk.set_placement(Some(placement));
             }
         }
-        if complete { Ok(()) } else { Err("主屏布局已应用，部分窗口尚未确认原屏位置".into()) }
+        if complete { Ok(()) } else {
+            Err(tr!("主屏布局已应用，部分窗口尚未确认原屏位置",
+                "Primary display changed. Some window positions couldn't be verified.",
+                "メイン画面を変更しましたが、一部のウィンドウの位置を確認できませんでした。").into())
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -724,7 +730,7 @@ impl DeskSlot {
         })
     }
 
-    /// 只给 `idle()`（测试）用：生产路径不等队列，见 `docs/desk-threading.md`。
+    /// 只给 `idle()`（测试）用：生产路径不等队列，见 `docs/architecture/desk-threading.md`。
     #[cfg(test)]
     fn drain(&self) {
         self.lane.drain();
@@ -1673,11 +1679,17 @@ impl DeskCore {
         let fit = self.fit();
         let display_name = self.shared.display_name.lock().expect("display name").clone();
         let name = display_name.unwrap_or_else(|| self.shared.screen_name.lock().expect("screen name").clone());
-        match self.shared.displays.create_named(fit, &name) {
-            Ok(id) => {
+        let displays = self.shared.displays.clone();
+        let created = if before.is_some() {
+            displays.create_with_layout(fit, &name)
+        } else {
+            displays.create_named(fit, &name).map(|id| (id, None))
+        };
+        match created {
+            Ok((id, repair)) => {
                 self.display = Some(PendingDisplay { id, born_at: self.now() });
                 self.failures = 0;
-                if let Some(before) = before { self.settle(before, "加屏", false); }
+                if let Some(before) = before { self.settle(before, "加屏", false, repair); }
                 let width = self
                     .shared
                     .displays
@@ -1758,7 +1770,7 @@ impl DeskCore {
         let mut before = self.capture_surroundings("撤屏");
         self.topology_changing();
         let was_online = self.shared.displays.is_online(display.id);
-        let offline = self.shared.displays.retire(display.id);
+        let (offline, repair) = self.shared.displays.retire_with_layout(display.id);
         self.display = None;
 
         if let Some(screen) = gone_bounds {
@@ -1777,7 +1789,7 @@ impl DeskCore {
             retry_on_offline: was_online,
         };
         if offline {
-            self.settle(pending.before.clone(), "撤屏", pending.permanently);
+            self.settle(pending.before, "撤屏", pending.permanently, repair);
             self.log(format!("已撤掉手机屏 #{}", display.id));
         } else {
             self.retiring = Some(pending);
@@ -1801,8 +1813,14 @@ impl DeskCore {
         Surroundings { windows: self.shared.windows.snapshot(), others }
     }
 
-    /// 对应 C# `SettleAsync`：等系统稳定，恢复被动改掉的其他屏模式，再把窗口挪回去。
-    fn settle(&self, before: Surroundings, after_what: &str, permanently: bool) {
+    /// 等模式稳定后，用实际屏幕尺寸核对布局，最后再把窗口挪回去。
+    fn settle(
+        &self,
+        before: Surroundings,
+        after_what: &str,
+        permanently: bool,
+        repair: Option<LayoutRepair<'_>>,
+    ) {
         self.log(format!("{after_what}：等拓扑沉降 {TOPOLOGY_SETTLE}s"));
         self.sleep(TOPOLOGY_SETTLE);
 
@@ -1824,9 +1842,14 @@ impl DeskCore {
             self.sleep(TOPOLOGY_SETTLE);
         }
 
+        if repair.is_some_and(|repair| repair(&|| self.topology_changing())) {
+            self.sleep(TOPOLOGY_SETTLE);
+        }
+
         // 正在摆放的那个窗口不参与"挪回去"，否则会把它从手机屏上拽回来。
         let except = self.placement.as_ref().map(|placement| placement.window.key);
-        self.shared.windows.restore(&before.windows, except);    }
+        self.shared.windows.restore(&before.windows, except);
+    }
 
     /// 记录失败，并在仍需要虚拟屏时按现有间隔重试。
     fn fail_screen(&mut self, failure: Option<PhoneScreenErrorKind>) {
@@ -1930,7 +1953,7 @@ impl DeskCore {
             }
             self.retiring = None;
             self.log(format!("撤掉的手机屏 #{} 已下线", retiring.id));
-            self.settle(retiring.before, "撤屏", retiring.permanently);
+            self.settle(retiring.before, "撤屏", retiring.permanently, None);
         }
 
         if !self.persist_owed || self.remote() || self.display.is_some() {

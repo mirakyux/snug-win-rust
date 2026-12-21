@@ -8,7 +8,9 @@ use snug_win::display::{PhysicalMonitors, WinPhoneDisplays};
 use crate::projection::Projection;
 use crate::settings::{SettingsAction, SettingsOutcome, SettingsTab, SettingsWindow};
 
-const TITLE: &str = "Snug 桌面设置";
+fn title() -> &'static str {
+    tr!("Snug 桌面设置", "Snug Desktop Settings", "Snug デスクトップ設定")
+}
 const STATUS_REPAINT: Duration = Duration::from_millis(150);
 const STALLED_REPAINT: Duration = Duration::from_secs(1);
 
@@ -195,7 +197,7 @@ impl DesktopSettings {
             std::mem::take(&mut state.repaint)
         };
         let builder = ViewportBuilder::default()
-            .with_title(TITLE)
+            .with_title(title())
             .with_visible(false)
             .with_inner_size([720.0, 620.0])
             .with_min_inner_size([380.0, 300.0]);
@@ -240,7 +242,7 @@ impl DesktopSettings {
             }
         };
         if let Some(window) = probe {
-            match snug_win::screenshot::own_client_uniformity(window, TITLE) {
+            match snug_win::screenshot::own_client_uniformity(window, title()) {
                 Some((width, height, uniform)) => log_readback("Windows 客户区", width, height, uniform),
                 None => crate::warn!("桌面设置预览：Windows 客户区无法读取"),
             }
@@ -382,8 +384,8 @@ impl DesktopState {
     fn own_window(&mut self) -> Option<u64> {
         self.window = self
             .window
-            .filter(|&window| snug_win::window::own_window_has_title(window, TITLE))
-            .or_else(|| snug_win::find_own_window(TITLE));
+            .filter(|&window| snug_win::window::own_window_has_title(window, title()))
+            .or_else(|| snug_win::find_own_window(title()));
         self.window
     }
 

@@ -154,6 +154,10 @@ impl std::fmt::Display for PhoneScreenException {
 
 impl std::error::Error for PhoneScreenException {}
 
+/// 仅用于本次加撤屏，等其它屏的模式恢复后再核对布局。提交前调用传入的
+/// 拓扑变更通知；提交后即使未能确认结果，也返回 true 让桌面先稳定再还原窗口。
+pub type LayoutRepair<'a> = Box<dyn FnOnce(&dyn Fn()) -> bool + 'a>;
+
 /// 虚拟手机屏（对应 C# `IPhoneDisplays`）。
 pub trait PhoneDisplays: Send + Sync {
     /// An existing external display may host Snug without a desktop topology change.
@@ -172,12 +176,23 @@ pub trait PhoneDisplays: Send + Sync {
         self.create(fit)
     }
 
+    fn create_with_layout(
+        &self,
+        fit: ScreenFit,
+        name: &str,
+    ) -> Result<(u32, Option<LayoutRepair<'_>>), PhoneScreenException> {
+        self.create_named(fit, name).map(|id| (id, None))
+    }
+
     /// 把已有手机屏改成新的比例。
     fn reshape(&self, display_id: u32, fit: ScreenFit) -> bool;
     fn fit_of(&self, display_id: u32) -> Option<ScreenFit>;
     /// 撤掉手机屏，返回桌面输出是否已经下线、可以开始新的会话。
     /// 平台可以继续保留未获驱动确认的归属记录，并避免复用这些编号。
     fn retire(&self, display_id: u32) -> bool;
+    fn retire_with_layout(&self, display_id: u32) -> (bool, Option<LayoutRepair<'_>>) {
+        (self.retire(display_id), None)
+    }
     fn is_online(&self, display_id: u32) -> bool;
     /// Periodic maintenance only for a previously ready, still wanted display.
     fn check_ready_display(&self, _display_id: u32, _observed: &[(u32, String)]) {}

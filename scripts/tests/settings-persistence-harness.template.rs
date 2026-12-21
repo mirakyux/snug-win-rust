@@ -20,6 +20,7 @@ struct AppConfig {
     gestures: bool,
     screenshot: bool,
     theme: u8,
+    language: u8,
     auto_check_updates: bool,
     windows_primary_screen: Option<String>,
     screens: Vec<ScreenConfig>,
@@ -94,7 +95,7 @@ impl DesktopSettings {
 #[derive(PartialEq)]
 enum SettingsOutcome {
     Idle,
-    Changed,
+    Changed(Box<AppConfig>),
     CloseRequested,
 }
 #[derive(Clone, Copy)]
@@ -108,6 +109,9 @@ enum ChangeImpact {
 }
 mod settings {
     use super::*;
+    pub(super) fn gestures_changed(before: &AppConfig, after: &AppConfig) -> bool {
+        before.gestures != after.gestures
+    }
     pub(super) fn classify_change(_: &AppConfig, _: &AppConfig) -> ChangeImpact {
         ChangeImpact::None
     }
@@ -128,6 +132,7 @@ mod egui {
 struct PhoneHomeApp {
     config: AppConfig,
     paths: Paths,
+    displayed_language: u8,
     controller: Controller,
     settings: SettingsWindow,
     secondary: std::collections::HashMap<String, Mutex<SecondaryPane>>,
@@ -152,6 +157,9 @@ struct SecondaryPane {
 }
 /* PRODUCTION_HELPERS */
 impl PhoneHomeApp {
+    fn refresh_language(&mut self, _: &egui::Context) {
+        self.displayed_language = self.config.language;
+    }
     fn selected_computer_screen(&self) -> bool {
         false // The fixture uses touch screens.
     }
@@ -170,6 +178,7 @@ impl Fixture {
         let app = PhoneHomeApp {
             config: AppConfig::default(),
             paths: Paths(dir),
+            displayed_language: 0,
             controller: Controller::default(),
             settings: SettingsWindow::default(),
             secondary: Default::default(),
@@ -201,7 +210,7 @@ impl Drop for Fixture {
 #[test]
 fn every_applied_config_change_is_saved_before_exit() {
     let mut edits = Vec::new();
-    for field in 0..8 {
+    for field in 0..9 {
         let mut config = AppConfig::default();
         match field {
             0 => config.screen = 1,
@@ -211,6 +220,7 @@ fn every_applied_config_change_is_saved_before_exit() {
             4 => config.screenshot = true,
             5 => config.theme = 1,
             6 => config.auto_check_updates = true,
+            7 => config.language = 1,
             _ => config.mode = 1,
         }
         edits.push(config);
@@ -221,7 +231,8 @@ fn every_applied_config_change_is_saved_before_exit() {
         fixture.0.config = config;
         fixture
             .0
-            .apply_settings_change(&egui::Context, &before, SettingsOutcome::Changed);
+            .apply_settings_outcome(&egui::Context, SettingsOutcome::Changed(Box::new(before)));
+        assert_eq!(fixture.0.displayed_language, fixture.0.config.language);
         fixture.assert_saved();
     }
 }
@@ -233,7 +244,7 @@ fn mode_change_still_reaches_the_controller_and_disk() {
     fixture.0.config.mode = 2;
     fixture
         .0
-        .apply_settings_change(&egui::Context, &before, SettingsOutcome::Changed);
+        .apply_settings_outcome(&egui::Context, SettingsOutcome::Changed(Box::new(before)));
     assert_eq!(fixture.0.controller.mode.get(), 2);
     fixture.assert_saved();
 }
@@ -246,7 +257,7 @@ fn idle_or_close_does_not_persist_drafts() {
         fixture.0.config.screen = 2;
         fixture
             .0
-            .apply_settings_change(&egui::Context, &before, outcome);
+            .apply_settings_outcome(&egui::Context, outcome);
         assert_eq!(
             std::fs::read_to_string(fixture.0.paths.config_file()).unwrap(),
             format!("{before:?}")
@@ -268,7 +279,7 @@ fn failed_save_is_reported_and_successful_retry_clears_it() {
     std::fs::create_dir(&path).unwrap();
     fixture
         .0
-        .apply_settings_change(&egui::Context, &before, SettingsOutcome::Changed);
+        .apply_settings_outcome(&egui::Context, SettingsOutcome::Changed(Box::new(before)));
     assert!(
         fixture.0.settings.config_save_error.is_some(),
         "save failure must reach settings UI"
@@ -303,7 +314,7 @@ fn deletion_repairs_the_real_selection_and_controller_independently_of_preview()
     fixture.0.config.screens.remove(0);
     fixture
         .0
-        .apply_settings_change(&egui::Context, &before, SettingsOutcome::Changed);
+        .apply_settings_outcome(&egui::Context, SettingsOutcome::Changed(Box::new(before)));
     assert_eq!(fixture.0.active_screen.as_deref(), Some("second"));
     assert_eq!(
         fixture.0.controller.active_screen.borrow().as_deref(),

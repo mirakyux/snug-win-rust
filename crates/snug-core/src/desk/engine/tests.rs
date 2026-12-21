@@ -281,12 +281,56 @@ fn other_display_modes_are_restored_after_topology_change() {
 }
 
 #[test]
+fn layout_repair_runs_after_modes_and_before_windows_on_add_and_remove() {
+    let harness = Harness::new();
+    let original = harness.displays.push_other_display(3003, "主屏");
+    harness.displays.drift_others_on_create(3003, 1280, 720, 60.0);
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let observe_next = || {
+        let observations = observations.clone();
+        let windows = harness.windows.clone();
+        let timeline = harness.timeline.clone();
+        harness.displays.on_next_layout(move |displays, notify| {
+            observations.lock().unwrap().push((
+                displays.other_displays()[0].mode,
+                windows.restore_calls().len(),
+                timeline.now(),
+            ));
+            notify();
+            true
+        });
+    };
+
+    observe_next();
+    ready_screen(&harness);
+    let ready_at = harness.timeline.now();
+    assert_eq!(ready_at, 3.0 * TOPOLOGY_SETTLE);
+
+    observe_next();
+    harness.desk.set_wanted(false);
+    harness.desk.idle();
+    let removed_at = ready_at.max(MINIMUM_LIFETIME);
+    assert_eq!(
+        *observations.lock().unwrap(),
+        [(original, 0, 2.0 * TOPOLOGY_SETTLE), (original, 1, removed_at + TOPOLOGY_SETTLE)]
+    );
+    assert_eq!(harness.timeline.now(), removed_at + 2.0 * TOPOLOGY_SETTLE);
+    assert_eq!(harness.windows.restore_calls().len(), 2);
+}
+
+#[test]
 fn offline_retire_is_settled_later_when_system_reports_online() {
     let harness = Harness::new();
     harness.displays.keep_online_after_retire();
 
     harness.desk.set_wanted(true);
     harness.desk.idle();
+    let repaired = Arc::new(AtomicBool::new(false));
+    let called = repaired.clone();
+    harness.displays.on_next_layout(move |_, _| {
+        called.store(true, Ordering::SeqCst);
+        true
+    });
     harness.desk.set_wanted(false);
     harness.desk.idle();
 
@@ -300,6 +344,7 @@ fn offline_retire_is_settled_later_when_system_reports_online() {
     harness.desk.settle_displays();
     harness.desk.idle();
     assert!(!harness.desk.retiring(), "下线后善后完成");
+    assert!(!repaired.load(Ordering::SeqCst), "延迟下线不能重放旧布局");
 }
 
 #[test]
