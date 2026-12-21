@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use snug_win::crossdesk::{CrossDeskActivity, CrossDeskSensor};
-use snug_win::uu::{UuProbe, WinProbe};
+use snug_win::uu::{ControllerDiagnosis, UuProbe, WinProbe};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Remote {
@@ -32,7 +32,8 @@ impl Remote {
         }
     }
 
-    fn name(self) -> &'static str {
+    // Log prefixes must keep matching existing files regardless of the report language.
+    fn log_name(self) -> &'static str {
         match self {
             Self::Uu => "UU远程",
             Self::CrossDesk => "CrossDesk",
@@ -41,6 +42,16 @@ impl Remote {
             Self::RustDesk => "RustDesk",
             Self::ToDesk => "ToDesk",
         }
+    }
+
+    fn display_name(self) -> &'static str {
+        let name = match self {
+            Self::Uu => "UU Remote",
+            Self::Sunlogin => "Sunlogin",
+            Self::AskLink => "AskLink",
+            _ => self.log_name(),
+        };
+        snug_core::i18n::current().select(self.log_name(), name, name)
     }
 }
 
@@ -96,7 +107,11 @@ if($versions.Count -eq 1){ "process=$($versions[0])" }
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
-        return Err(io::Error::other("Windows 安装记录读取失败"));
+        return Err(io::Error::other(tr!(
+            "Windows 安装记录读取失败",
+            "Could not read the Windows installation records",
+            "Windows のインストール記録を読み取れません"
+        )));
     }
     let details = String::from_utf8_lossy(&out.stdout);
     let entry = details.lines().find_map(|line| line.strip_prefix("entry=")).map(str::to_owned);
@@ -104,94 +119,186 @@ if($versions.Count -eq 1){ "process=$($versions[0])" }
     Ok((entry, running))
 }
 
+fn diagnosis_text(diagnosis: ControllerDiagnosis) -> &'static str {
+    let (en, ja) = match diagnosis {
+        ControllerDiagnosis::NoVisibleWindow => (
+            "GameViewer has no visible top-level window (normal when minimized to the tray)",
+            "GameViewer のトップレベルウィンドウが表示されていません（トレイに格納中は正常です）",
+        ),
+        ControllerDiagnosis::ComFailed => (
+            "UI Automation COM initialization failed",
+            "UI Automation の COM 初期化に失敗しました",
+        ),
+        ControllerDiagnosis::UiaUnreadable => (
+            "UI Automation could not read the controller list (unexpected layout, inaccessible window, or read limit reached)",
+            "UI Automation で接続元一覧を取得できません（画面構成の違い、ウィンドウの読み取り不可、または読み取り上限の超過）",
+        ),
+    };
+    snug_core::i18n::current().select(diagnosis.describe(), en, ja)
+}
+
 fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bool> {
-    writeln!(out, "{} · Windows 远控自检", remote.name())?;
+    writeln!(out, "{} · {}", remote.display_name(), tr!(
+        "Windows 远控自检", "Windows remote access diagnostics", "Windows リモート接続の診断"
+    ))?;
     let installation = installation(remote);
+    let installed_label = tr!("安装记录：", "Installation: ", "インストール記録：");
     match &installation {
-        Ok((Some(v),_)) => writeln!(out, "安装记录：{v}")?,
-        Ok((None,_)) => writeln!(out, "安装记录：未找到（便携版可能没有登记）")?,
-        Err(e) => writeln!(out, "安装记录：读取失败（{e}）")?,
+        Ok((Some(v), _)) => {
+            if let Some(name) = v.strip_suffix(" · 版本未知") {
+                writeln!(out, "{installed_label}{name} · {}", tr!("版本未知", "version unknown", "バージョン不明"))?;
+            } else {
+                writeln!(out, "{installed_label}{v}")?;
+            }
+        }
+        Ok((None, _)) => writeln!(out, "{installed_label}{}", tr!(
+            "未找到（便携版可能没有登记）",
+            "Not found (portable versions may not be registered)",
+            "見つかりません（ポータブル版は登録されない場合があります）"
+        ))?,
+        Err(e) => writeln!(out, "{installed_label}{}", trf!(
+            "读取失败（{e}）", "Read failed ({e})", "読み取りに失敗しました（{e}）"
+        ))?,
     }
     let actual = installation.as_ref().ok().and_then(|(_, running)| running.as_deref());
-    writeln!(out, "运行文件版本：{}", actual.unwrap_or("无法确认"))?;
+    writeln!(out, "{}{}",
+        tr!("运行文件版本：", "Running executable version: ", "実行中のファイルのバージョン："),
+        actual.unwrap_or(tr!("无法确认", "Unknown", "不明"))
+    )?;
     let reference = match remote {
-        Remote::Uu => Some(("4.48.4.6020", "本机进程和日志文件读取")),
-        Remote::CrossDesk => Some(("1.7.8", "上游源码及日志格式回归，尚未完成远端设备实测")),
-        Remote::RustDesk => Some((
-            "1.5.3",
+        Remote::Uu => Some(("4.48.4.6020", tr!(
+            "本机进程和日志文件读取", "local processes and log files", "この PC のプロセスとログを確認"
+        ))),
+        Remote::CrossDesk => Some(("1.7.8", tr!(
+            "上游源码及日志格式回归，尚未完成远端设备实测",
+            "upstream source and log format tests; not yet tested with a remote device",
+            "上流のソースコードとログ形式で確認。リモート端末での実機検証は未実施"
+        ))),
+        Remote::RustDesk => Some(("1.5.3", tr!(
             "普通版只读会话协议及 TangSY 画布扩展，尚未完成远端设备实测",
-        )),
-        Remote::ToDesk => Some(("5.2.3.0", "上游 Windows 进程标记源码，真实连接尚待验证")),
+            "standard read-only session protocol and TangSY canvas extension; not yet tested with a remote device",
+            "通常版の読み取り専用セッションプロトコルと TangSY のキャンバス拡張で確認。リモート端末での実機検証は未実施"
+        ))),
+        Remote::ToDesk => Some(("5.2.3.0", tr!(
+            "上游 Windows 进程标记源码，真实连接尚待验证",
+            "Windows process flags in upstream source; not yet tested with a live connection",
+            "上流のソースコードで Windows のプロセスフラグを確認。実際の接続は未検証"
+        ))),
         _ => None,
     };
     if let Some((version, evidence)) = reference {
         let registered = installation.as_ref().ok().and_then(|(entry,_)| entry.as_deref()).and_then(|v| v.rsplit_once(" · ")).map(|(_, v)| v);
         let comparison = match actual.or(registered) {
-            Some(installed) if installed == version => "与参考一致",
-            Some(v) if v.chars().any(|c| c.is_ascii_digit()) => "与参考不同，此版本需复核",
-            _ => "本机版本无法确认",
+            Some(installed) if installed == version => tr!(
+                "与参考一致", "local version matches", "参照バージョンと一致"
+            ),
+            Some(v) if v.chars().any(|c| c.is_ascii_digit()) => tr!(
+                "与参考不同，此版本需复核", "local version differs and needs verification", "バージョンが異なるため要確認"
+            ),
+            _ => tr!("本机版本无法确认", "local version unknown", "この PC のバージョンは不明"),
         };
-        writeln!(out, "参考版本 {version}（{evidence}），{comparison}")?;
+        writeln!(out, "{}", trf!(
+            "参考版本 {version}（{evidence}），{comparison}",
+            "Reference version {version} ({evidence}): {comparison}",
+            "参照バージョン {version}（{evidence}）：{comparison}"
+        ))?;
     } else {
-        writeln!(out, "参考版本尚无 Windows 实测记录。")?;
+        writeln!(out, "{}", tr!(
+            "参考版本尚无 Windows 实测记录。",
+            "No reference version has been tested on Windows yet.",
+            "Windows で実機検証済みの参照バージョンはありません。"
+        ))?;
     }
+    let session = tr!("会话：", "Session: ", "セッション：");
+    let client = tr!("客户端进程：", "Client process: ", "クライアントプロセス：");
     let seen = match remote {
         Remote::Uu => {
             // A second diagnostic process must not take the live capture service's single pipe.
             let reading = snug_win::UuSensor::with_probe(Box::new(WinProbe)).sample(0.0);
-            writeln!(out, "客户端进程：{}", running(reading.client_running))?;
+            writeln!(out, "{client}{}", running(reading.client_running))?;
             let pid = WinProbe.process_pid("GameViewerServer");
             let server = pid.is_some();
             let target = pid.and_then(|pid| snug_win::uu::recent_capture_target(&snug_core::Paths::default(), pid));
-            writeln!(out, "当前捕获的 Windows 显示器：{}", target.map(|id| id.to_string()).unwrap_or_else(|| "未确认".into()))?;
-            writeln!(out, "服务端进程：{}", running(server))?;
+            writeln!(out, "{}{}",
+                tr!("当前捕获的 Windows 显示器：", "Windows display being captured: ", "キャプチャ中の Windows ディスプレイ："),
+                target.map(|id| id.to_string()).unwrap_or_else(|| tr!("未确认", "Unconfirmed", "未確認").into())
+            )?;
+            writeln!(out, "{}{}", tr!("服务端进程：", "Server process: ", "サーバープロセス："), running(server))?;
             let super_screen = snug_win::WinPhoneDisplays::new().uu_super_available();
-            writeln!(out, "独立 UU 超级屏：{}", if super_screen { "已确认" } else { "未发现唯一可用的扩展屏" })?;
+            let availability = if super_screen {
+                tr!("已确认", "Confirmed", "確認済み")
+            } else {
+                tr!("未发现唯一可用的扩展屏", "No unique extended display available", "利用可能な拡張画面を一つに特定できません")
+            };
+            writeln!(out, "{}{availability}", tr!(
+                "独立 UU 超级屏：", "Separate UU Super Screen: ", "独立した UU スーパー画面："
+            ))?;
+            let controllers = tr!("被控列表：", "Controller list: ", "接続元一覧：");
             if reading.controllers.readable {
-                writeln!(
-                    out,
-                    "被控列表：可读，{} 个控制端",
-                    reading.controllers.names.len()
-                )?;
+                let count = reading.controllers.names.len();
+                writeln!(out, "{controllers}{}", trf!(
+                    "可读，{count} 个控制端", "Readable, connected devices: {count}", "取得可能、接続元 {count} 台"
+                ))?;
             } else {
                 writeln!(
                     out,
-                    "被控列表：{}",
+                    "{controllers}{}",
                     reading
                         .controller_diagnosis
-                        .map(|v| v.describe())
-                        .unwrap_or("当前不可读")
+                        .map(diagnosis_text)
+                        .unwrap_or(tr!("当前不可读", "Currently unreadable", "現在読み取れません"))
                 )?;
             }
             reading.client_running || server
         }
         Remote::CrossDesk => {
             let present = WinProbe.process_pid("CrossDesk").is_some();
-            writeln!(out, "客户端进程：{}", running(present))?;
+            writeln!(out, "{client}{}", running(present))?;
             let sharing = match CrossDeskSensor::new().sample() {
-                CrossDeskActivity::Active => "观察到正在共享屏幕",
-                CrossDeskActivity::Inactive => "当前未观察到活动共享",
-                CrossDeskActivity::Unknown => "当前日志或进程不足以判断",
+                CrossDeskActivity::Active => tr!("观察到正在共享屏幕", "Screen sharing detected", "画面共有を検出しました"),
+                CrossDeskActivity::Inactive => tr!("当前未观察到活动共享", "No active sharing detected", "画面共有は検出されませんでした"),
+                CrossDeskActivity::Unknown => tr!(
+                    "当前日志或进程不足以判断", "Insufficient log or process data", "ログまたはプロセスの情報が不足しているため判定できません"
+                ),
             };
-            writeln!(out, "会话：{sharing}")?;
+            writeln!(out, "{session}{sharing}")?;
             present
         }
         Remote::Sunlogin => {
             use snug_win::sunlogin::SunloginActivity;
             let activity = snug_win::sunlogin::sample();
             let message = match activity {
-                SunloginActivity::Active => "本 Windows 会话正在被控桌面",
-                SunloginActivity::Idle => "客户端已运行，未观察到被控桌面",
-                SunloginActivity::Absent => "当前 Windows 会话未发现客户端进程",
-                SunloginActivity::Unknown => "当前进程信息不足以判断",
+                SunloginActivity::Active => tr!(
+                    "本 Windows 会话正在被控桌面",
+                    "This Windows desktop is under remote control",
+                    "この Windows デスクトップはリモート操作中です"
+                ),
+                SunloginActivity::Idle => tr!(
+                    "客户端已运行，未观察到被控桌面",
+                    "Client running, no remote control detected",
+                    "クライアントは起動中ですが、リモート操作は検出されませんでした"
+                ),
+                SunloginActivity::Absent => tr!(
+                    "当前 Windows 会话未发现客户端进程",
+                    "No client process detected in this Windows session",
+                    "この Windows セッションでクライアントプロセスが見つかりません"
+                ),
+                SunloginActivity::Unknown => tr!(
+                    "当前进程信息不足以判断", "Insufficient process data", "プロセスの情報が不足しているため判定できません"
+                ),
             };
-            writeln!(out, "会话：{message}")?;
+            writeln!(out, "{session}{message}")?;
             matches!(activity, SunloginActivity::Active | SunloginActivity::Idle)
         }
         Remote::AskLink => {
             let present = snug_win::asklink::host_present();
-            writeln!(out, "AskLink 进程：{}", running(present))?;
-            writeln!(out, "被控悬浮窗：{:?}", snug_win::asklink::sample())?;
+            writeln!(out, "{}{}", tr!("AskLink 进程：", "AskLink process: ", "AskLink プロセス："), running(present))?;
+            let overlay = match snug_win::asklink::sample() {
+                CrossDeskActivity::Active => running(true),
+                CrossDeskActivity::Inactive => running(false),
+                CrossDeskActivity::Unknown => tr!("未确认", "Unknown", "不明"),
+            };
+            writeln!(out, "{}{overlay}", tr!("被控悬浮窗：", "Host overlay: ", "ホストのフローティングウィンドウ："))?;
             present
         }
         Remote::RustDesk => {
@@ -199,16 +306,34 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
             let sample = snug_win::rustdesk::sample();
             match sample {
                 SessionSample::Active { viewport, .. } => {
-                    writeln!(out, "会话：已确认本 Windows 会话正在被控桌面")?;
+                    writeln!(out, "{session}{}", tr!(
+                        "已确认本 Windows 会话正在被控桌面",
+                        "Confirmed remote control of this Windows desktop",
+                        "この Windows デスクトップがリモート操作中であることを確認しました"
+                    ))?;
                     if let Some((width, height)) = viewport.and_then(|v| v.display_mode()) {
-                        writeln!(out, "控制端画布建议：{width} × {height}（仅供手动应用）")?;
+                        writeln!(out, "{}", trf!(
+                            "控制端画布建议：{width} × {height}（仅供手动应用）",
+                            "Suggested controller canvas: {width} × {height} (apply manually)",
+                            "接続元のキャンバスの推奨サイズ：{width} × {height}（手動で適用）"
+                        ))?;
                     } else {
-                        writeln!(out, "控制端画布：不可用（普通版不提供此协议）")?;
+                        writeln!(out, "{}", tr!(
+                            "控制端画布：不可用（普通版不提供此协议）",
+                            "Controller canvas: Unavailable (the standard edition does not support this protocol)",
+                            "接続元のキャンバス：取得できません（通常版ではこのプロトコルは非対応です）"
+                        ))?;
                     }
                 }
-                SessionSample::Idle => writeln!(out, "会话：已确认当前未被控桌面")?,
+                SessionSample::Idle => writeln!(out, "{session}{}", tr!(
+                    "已确认当前未被控桌面", "Confirmed no remote control", "リモート操作中でないことを確認しました"
+                ))?,
                 SessionSample::Unavailable => {
-                    writeln!(out, "会话：身份、协议或日志信息不足，当前无法确认")?
+                    writeln!(out, "{session}{}", tr!(
+                        "身份、协议或日志信息不足，当前无法确认",
+                        "Insufficient identity, protocol, or log data to confirm session status",
+                        "識別情報、プロトコル、またはログの情報が不足しているため、状態を確認できません"
+                    ))?
                 }
             }
             !matches!(sample, SessionSample::Unavailable)
@@ -217,12 +342,28 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
             use snug_win::todesk::ToDeskActivity;
             let activity = snug_win::todesk::sample();
             let message = match activity {
-                ToDeskActivity::Active => "当前 Windows 会话观察到 ToDesk 视频会话进程",
-                ToDeskActivity::Idle => "当前 Windows 会话发现 ToDesk，但无视频会话",
-                ToDeskActivity::Absent => "当前 Windows 会话未发现 ToDesk 进程",
-                ToDeskActivity::Unknown => "当前进程信息不足以判断 ToDesk 会话",
+                ToDeskActivity::Active => tr!(
+                    "当前 Windows 会话观察到 ToDesk 视频会话进程",
+                    "ToDesk video session process detected in this Windows session",
+                    "この Windows セッションで ToDesk のビデオセッションプロセスを検出しました"
+                ),
+                ToDeskActivity::Idle => tr!(
+                    "当前 Windows 会话发现 ToDesk，但无视频会话",
+                    "ToDesk detected in this Windows session, no video session",
+                    "この Windows セッションで ToDesk を検出しましたが、ビデオセッションはありません"
+                ),
+                ToDeskActivity::Absent => tr!(
+                    "当前 Windows 会话未发现 ToDesk 进程",
+                    "No ToDesk process detected in this Windows session",
+                    "この Windows セッションで ToDesk のプロセスが見つかりません"
+                ),
+                ToDeskActivity::Unknown => tr!(
+                    "当前进程信息不足以判断 ToDesk 会话",
+                    "Insufficient process data to determine ToDesk session status",
+                    "プロセスの情報が不足しているため ToDesk のセッション状態を判定できません"
+                ),
             };
-            writeln!(out, "会话：{message}")?;
+            writeln!(out, "{session}{message}")?;
             matches!(activity, ToDeskActivity::Active | ToDeskActivity::Idle)
         }
     };
@@ -231,18 +372,23 @@ fn report(remote: Remote, detailed: bool, out: &mut impl Write) -> io::Result<bo
 }
 
 fn running(present: bool) -> &'static str {
-    if present { "已发现" } else { "未发现" }
+    if present { tr!("已发现", "Detected", "検出") } else { tr!("未发现", "Not detected", "未検出") }
 }
 
 pub fn run(args: &[String]) -> i32 {
     let [mode, name] = args else {
         eprintln!(
-            "用法：snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin|rustdesk|todesk"
+            "{}snug.exe --check-remote|--dump-remote uu|crossdesk|asklink|sunlogin|rustdesk|todesk",
+            tr!("用法：", "Usage: ", "使い方：")
         );
         return 2;
     };
     let Some(remote) = Remote::parse(name) else {
-        eprintln!("支持的远控：uu、crossdesk、asklink、sunlogin、rustdesk、todesk");
+        eprintln!("{}", tr!(
+            "支持的远控：uu、crossdesk、asklink、sunlogin、rustdesk、todesk",
+            "Supported clients: uu, crossdesk, asklink, sunlogin, rustdesk, todesk",
+            "対応クライアント：uu、crossdesk、asklink、sunlogin、rustdesk、todesk"
+        ));
         return 2;
     };
     let detailed = mode == "--dump-remote";
@@ -258,11 +404,15 @@ pub fn run(args: &[String]) -> i32 {
         }
         Ok(Ok(_)) => 1,
         Ok(Err(err)) => {
-            eprintln!("远控自检失败：{err}");
+            eprintln!("{}", trf!("远控自检失败：{err}", "Remote diagnostics failed: {err}", "リモート接続の診断に失敗しました：{err}"));
             1
         }
         Err(_) => {
-            eprintln!("远控自检未能在 12 秒内完成");
+            eprintln!("{}", tr!(
+                "远控自检未能在 12 秒内完成",
+                "Remote diagnostics did not finish within 12 seconds",
+                "リモート接続の診断が 12 秒以内に完了しませんでした"
+            ));
             1
         }
     }

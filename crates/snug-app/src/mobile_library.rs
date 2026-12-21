@@ -2,10 +2,14 @@
 
 use eframe::egui;
 use snug_core::apps::AppAction;
-use snug_core::desk::{DeskNotice, DeskState, DeskWorkKind};
+use snug_core::desk::{DeskNotice, DeskState};
 use snug_core::windows::{AppInfo, RunningApp, WindowInfo, WindowKey};
 
-use crate::library::{Library, LibraryView, paint_pin_badge};
+use crate::embedded_fonts::icons;
+use crate::library::{
+    Library, LibraryView, not_open_label, other_apps_heading, paint_pin_badge, pinned_heading,
+    running_label, tab_labels, work_status,
+};
 use crate::theme::{self, Palette};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,7 +75,6 @@ pub(crate) fn paint_glyph(
     glyph: Glyph,
     color: egui::Color32,
 ) {
-    use egui_phosphor::regular as icons;
     let symbol = match glyph {
         Glyph::Phone => icons::DEVICE_MOBILE,
         Glyph::Window => icons::APP_WINDOW,
@@ -196,7 +199,7 @@ fn paint_magnifier(ui: &egui::Ui, center: egui::Pos2, color: egui::Color32) {
     ui.painter().text(
         center,
         egui::Align2::CENTER_CENTER,
-        egui_phosphor::regular::MAGNIFYING_GLASS,
+        icons::MAGNIFYING_GLASS,
         egui::FontId::proportional(16.0),
         color,
     );
@@ -288,11 +291,11 @@ fn running_group(
     has_pins: bool,
 ) -> Option<&'static str> {
     if app.windows.iter().any(|w| Some(w.key) == current) {
-        Some("当前 App")
+        Some(tr!("当前 App", "Current app", "現在のアプリ"))
     } else if library.is_pinned(&app.app.app_id) {
-        Some("置顶")
+        Some(pinned_heading())
     } else if has_pins || current.is_some() {
-        Some("其他 App")
+        Some(other_apps_heading())
     } else {
         None
     }
@@ -303,6 +306,14 @@ fn title(window: &WindowInfo) -> &str {
         &window.app_name
     } else {
         &window.title
+    }
+}
+
+fn window_count(count: usize) -> String {
+    if count == 1 {
+        tr!("1 个窗口", "1 window", "ウィンドウ 1 件").to_owned()
+    } else {
+        trf!("{count} 个窗口", "{count} windows", "ウィンドウ {count} 件")
     }
 }
 
@@ -320,16 +331,23 @@ fn app_card_stacks_actions(content_width: f32, actions_width: f32) -> bool {
     content_width < actions_width + APP_HEADER_MIN_WIDTH + APP_ACTION_GAP
 }
 
-fn app_action_widths(available: f32) -> [f32; 3] {
-    // Compress padding before wrapping. Keep the pin icon and all three labels at full size.
+fn app_action_widths(available: f32, new_label_width: f32) -> [f32; 3] {
+    // Compress padding first, then share spare room with longer translations of “New window”.
     let excess = (app_actions_width(false, false) - available.floor()).max(0.0);
     let quit_trim = (excess / 3.0).min(QUIT_ACTION_WIDTH - TARGET);
-    let trim = ((excess - quit_trim) / 2.0).min(2.0 * (APP_ACTION_PADDING - 3.0));
-    [
-        PIN_ACTION_WIDTH - trim,
-        NEW_WINDOW_ACTION_WIDTH - trim,
-        QUIT_ACTION_WIDTH - quit_trim,
-    ]
+    let max_trim = 2.0 * (APP_ACTION_PADDING - 3.0);
+    let trim = ((excess - quit_trim) / 2.0).min(max_trim);
+    let pin = PIN_ACTION_WIDTH - trim;
+    let new = NEW_WINDOW_ACTION_WIDTH - trim;
+    let quit = QUIT_ACTION_WIDTH - quit_trim;
+    let extra = (new_label_width - new).max(0.0);
+    let from_pin = (max_trim - trim).min(extra);
+    let from_quit = extra - from_pin;
+    if quit - from_quit >= TARGET {
+        [pin - from_pin, new + extra, quit - from_quit]
+    } else {
+        [pin, new, quit]
+    }
 }
 
 fn action_pill(
@@ -586,7 +604,7 @@ impl MobileLibraryUi {
         let (rect, clicked) = theme::segmented_control(
             ui,
             control_id("tab", "library"),
-            &["运行中", "全部"],
+            &tab_labels(),
             selected,
             None,
             palette,
@@ -603,7 +621,7 @@ impl MobileLibraryUi {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(theme::tokens::SPACE_S);
             ui.label(
-                egui::RichText::new("App")
+                egui::RichText::new(tr!("App", "Apps", "アプリ"))
                     .size(if compact {
                         theme::tokens::FONT_TITLE_COMPACT
                     } else {
@@ -641,15 +659,16 @@ impl MobileLibraryUi {
                 egui::pos2(field.left() + 16.0, field.center().y - 1.5),
                 palette.text_weak,
             );
+            let search = tr!("搜索 App", "Search apps", "アプリを検索");
             ui.painter().text(
                 egui::pos2(field.left() + 32.0, field.center().y),
                 egui::Align2::LEFT_CENTER,
-                "搜索 App",
+                search,
                 egui::FontId::proportional(theme::tokens::FONT_TOUCH_LABEL),
                 palette.text_weak,
             );
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "搜索 App")
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), search)
             });
             if response.clicked() {
                 self.searching = true;
@@ -678,12 +697,12 @@ impl MobileLibraryUi {
         }
         if state.quitting.contains(&app.pid) {
             ui.spinner();
-            ui.label(egui::RichText::new("正在退出").size(theme::tokens::FONT_CAPTION));
+            ui.label(egui::RichText::new(tr!("正在退出", "Quitting", "終了中")).size(theme::tokens::FONT_CAPTION));
         } else if self.confirming == Some(Confirm::Quit(app.pid)) {
             if action_pill(
                 ui,
                 control_id("cancel-quit", app.pid),
-                "取消",
+                tr!("取消", "Cancel", "戻る"),
                 None,
                 CANCEL_ACTION_WIDTH,
                 false,
@@ -697,7 +716,7 @@ impl MobileLibraryUi {
             if action_pill(
                 ui,
                 control_id("confirm-quit", app.pid),
-                "退出",
+                tr!("退出", "Quit", "終了"),
                 None,
                 CONFIRM_QUIT_ACTION_WIDTH,
                 false,
@@ -710,9 +729,20 @@ impl MobileLibraryUi {
             }
         } else {
             let pinned = library.is_pinned(&app.app.app_id);
-            let pin_label = if pinned { "已置顶" } else { "置顶" };
-            let available_width = ui.available_width();
-            let [pin_width, new_width, quit_width] = app_action_widths(available_width);
+            let pin_label = if pinned {
+                tr!("已置顶", "Unpin", "解除")
+            } else {
+                tr!("置顶", "Pin", "ピン")
+            };
+            let new_label = tr!("新窗口", "New window", "新規ウィンドウ");
+            let font = egui::FontId::proportional(theme::tokens::FONT_BODY);
+            let new_label_width = ui
+                .painter()
+                .layout_no_wrap(new_label.to_owned(), font, palette.text)
+                .size()
+                .x + 2.0 * theme::tokens::SPACE_XS;
+            let [pin_width, new_width, quit_width] =
+                app_action_widths(ui.available_width(), new_label_width);
             if action_pill(
                 ui,
                 control_id("pin-app", app.pid),
@@ -730,13 +760,18 @@ impl MobileLibraryUi {
             if action_pill(
                 ui,
                 control_id("new-window", app.pid),
-                "新窗口",
+                if new_width < new_label_width {
+                    tr!("新窗口", "New", "新規")
+                } else {
+                    new_label
+                },
                 None,
                 new_width,
                 false,
                 false,
                 palette,
             )
+            .on_hover_text(new_label)
             .clicked()
             {
                 *action = Some(LibraryAction::NewWindow(app.clone()));
@@ -744,7 +779,7 @@ impl MobileLibraryUi {
             if action_pill(
                 ui,
                 control_id("quit", app.pid),
-                "退出",
+                tr!("退出", "Quit", "終了"),
                 None,
                 quit_width,
                 false,
@@ -776,15 +811,15 @@ impl MobileLibraryUi {
                 let mixed_processes = app.windows.iter().any(|w| w.key.pid != app.pid);
                 let summary = if confirming {
                     if mixed_processes {
-                        "退出此进程？"
+                        tr!("退出此进程？", "Quit this process?", "プロセスを終了？")
                     } else {
-                        "退出这个 App？"
+                        tr!("退出这个 App？", "Quit this app?", "アプリを終了？")
                     }
                     .to_owned()
                 } else if app.windows.is_empty() {
-                    "没有窗口".to_string()
+                    tr!("没有窗口", "No windows", "ウィンドウなし").to_string()
                 } else {
-                    format!("{} 个窗口", app.windows.len())
+                    window_count(app.windows.len())
                 };
                 let content_width = ui.available_width();
                 let actions_width =
@@ -823,12 +858,19 @@ impl MobileLibraryUi {
                     if confirming && mixed_processes {
                         let target = app.windows.iter().find(|w| w.key.pid == app.pid);
                         let explanation = match target {
-                            Some(window) => format!(
+                            Some(window) => trf!(
                                 "仅向「{}」所在进程（PID {}）发送退出请求。",
+                                "Only the process for “{}” (PID {}) will be asked to quit.",
+                                "「{}」のプロセス（PID {}）にだけ終了を要求します。",
                                 title(window),
                                 app.pid
                             ),
-                            None => format!("仅向进程 {} 发送退出请求。", app.pid),
+                            None => trf!(
+                                "仅向进程 {} 发送退出请求。",
+                                "Only process {} will be asked to quit.",
+                                "プロセス {} にだけ終了を要求します。",
+                                app.pid
+                            ),
                         };
                         ui.add(egui::Label::new(explanation).wrap());
                     }
@@ -913,12 +955,19 @@ impl MobileLibraryUi {
             .as_ref()
             .is_some_and(|placed| placed.window.key == window.key);
         let confirming = self.confirming == Some(Confirm::Close(window.key));
-        let trailing = if confirming { 116.0 } else { TARGET };
-        let badge = if current || window.minimized {
-            74.0
+        let trailing = if confirming { TARGET + 72.0 } else { TARGET };
+        let badge_label = if current {
+            Some(tr!("在此屏幕", "Here", "表示中"))
+        } else if window.minimized {
+            Some(tr!("已最小化", "Minimized", "最小化"))
         } else {
-            0.0
+            None
         };
+        let badge = badge_label.map_or(0.0, |label| {
+            let font = egui::FontId::proportional(theme::tokens::FONT_TOUCH_LABEL);
+            let text = ui.painter().layout_no_wrap(label.into(), font, palette.text_weak);
+            (text.size().x + 14.0).max(74.0)
+        });
         let available = ui.available_width();
         let stacked = confirming && available < trailing + 38.0 + badge + APP_HEADER_MIN_WIDTH;
         let width = if stacked {
@@ -996,12 +1045,7 @@ impl MobileLibraryUi {
                             theme::tokens::FONT_TOUCH_WINDOW,
                             palette.text,
                         );
-                        if badge > 0.0 {
-                            let label = if current {
-                                "在此屏幕"
-                            } else {
-                                "已最小化"
-                            };
+                        if let Some(label) = badge_label {
                             let color = if current {
                                 palette.accent
                             } else {
@@ -1049,9 +1093,9 @@ impl MobileLibraryUi {
                             }
                             if ui
                                 .add_sized(
-                                    [44.0, TARGET],
+                                    [TARGET, TARGET],
                                     egui::Button::new(
-                                        egui::RichText::new("取消")
+                                        egui::RichText::new(tr!("取消", "Cancel", "戻る"))
                                             .size(theme::tokens::FONT_CAPTION),
                                     )
                                     .frame(false),
@@ -1064,7 +1108,7 @@ impl MobileLibraryUi {
                                 .add_sized(
                                     [72.0, TARGET],
                                     egui::Button::new(
-                                        egui::RichText::new("确认关闭")
+                                        egui::RichText::new(tr!("确认关闭", "Close", "閉じる"))
                                             .size(theme::tokens::FONT_CAPTION)
                                             .color(ui.visuals().error_fg_color),
                                     )
@@ -1077,7 +1121,7 @@ impl MobileLibraryUi {
                         } else if icon_button(
                             ui,
                             control_id("close-window", window.key),
-                            "关闭窗口",
+                            tr!("关闭窗口", "Close window", "ウィンドウを閉じる"),
                             Glyph::Close,
                             palette,
                         )
@@ -1106,7 +1150,7 @@ impl MobileLibraryUi {
                         icon_button(
                             ui,
                             control_id("zoom-out", ()),
-                            "缩小字号",
+                            tr!("缩小字号", "Decrease text size", "文字を小さく"),
                             Glyph::Minus,
                             palette,
                         )
@@ -1116,7 +1160,7 @@ impl MobileLibraryUi {
                 }
                 ui.label(
                     egui::RichText::new(if placed.zoom == 0 {
-                        "默认".to_string()
+                        tr!("默认", "Default", "標準").to_string()
                     } else {
                         format!("+{}", placed.zoom)
                     })
@@ -1128,7 +1172,7 @@ impl MobileLibraryUi {
                         icon_button(
                             ui,
                             control_id("zoom-in", ()),
-                            "增大字号",
+                            tr!("增大字号", "Increase text size", "文字を大きく"),
                             Glyph::Plus,
                             palette,
                         )
@@ -1141,7 +1185,7 @@ impl MobileLibraryUi {
                 let response = icon_button(
                     ui,
                     control_id("restore-placed", ()),
-                    "还原窗口",
+                    tr!("还原窗口", "Restore window", "元の位置に戻す"),
                     Glyph::Restore,
                     palette,
                 );
@@ -1151,9 +1195,13 @@ impl MobileLibraryUi {
             });
         });
         if !placed.zoomable() {
-            ui.label("此应用使用自己的字号设置。");
-            ui.collapsing("为什么不能在这里调字号？", |ui| {
-                ui.label("Snug 为已适配的终端和编辑器调整字号。浏览器可用 Ctrl + 加号或减号缩放网页；其他应用请在“视图”或“设置”中调整。");
+            ui.label(tr!("此应用使用自己的字号设置。", "This app has its own text size settings.", "文字サイズはアプリ内で変更できます。"));
+            ui.collapsing(tr!("为什么不能在这里调字号？", "Why can’t I change it here?", "ここで変更できないのはなぜ？"), |ui| {
+                ui.label(tr!(
+                    "Snug 为已适配的终端和编辑器调整字号。浏览器可用 Ctrl + 加号或减号缩放网页；其他应用请在“视图”或“设置”中调整。",
+                    "Snug adjusts text size in supported terminals and editors. In browsers, use Ctrl + or Ctrl − to zoom. In other apps, check View or Settings.",
+                    "Snug から文字サイズを変更できるのは対応するターミナルとエディターです。ブラウザーでは Ctrl と ＋ または − で拡大・縮小できます。他のアプリでは「表示」や「設定」を確認してください。",
+                ));
             });
         }
     }
@@ -1169,9 +1217,9 @@ impl MobileLibraryUi {
     ) {
         if apps.is_empty() {
             ui.label(if library.scanned_once {
-                "没有正在运行的 App"
+                tr!("没有正在运行的 App", "No apps running", "起動中のアプリはありません")
             } else {
-                "正在读取应用…"
+                tr!("正在读取应用…", "Loading apps…", "アプリを読み込み中…")
             });
         }
         let current = state.placed.as_ref().map(|placed| placed.window.key);
@@ -1205,16 +1253,16 @@ impl MobileLibraryUi {
         let apps = self.view.installed.clone();
         if apps.is_empty() {
             ui.label(if library.scanned_once {
-                "没有找到已安装的应用"
+                tr!("没有找到已安装的应用", "No installed apps found", "インストール済みのアプリが見つかりません")
             } else {
-                "正在读取应用…"
+                tr!("正在读取应用…", "Loading apps…", "アプリを読み込み中…")
             });
             return;
         }
         let (pinned, other): (Vec<_>, Vec<_>) = apps
             .into_iter()
             .partition(|app| library.is_pinned(&app.app_id));
-        for (heading, scope, group) in [("置顶", "pinned", pinned), ("其他 App", "other", other)]
+        for (heading, scope, group) in [(pinned_heading(), "pinned", pinned), (other_apps_heading(), "other", other)]
         {
             if group.is_empty() {
                 continue;
@@ -1265,9 +1313,9 @@ impl MobileLibraryUi {
                                 format!(
                                     "{}{}{}",
                                     app.name,
-                                    if pinned { "，已置顶" } else { "" },
+                                    if pinned { tr!("，已置顶", ", pinned", "、ピン留め中") } else { "" },
                                     if running.is_some() {
-                                        "，运行中"
+                                        tr!("，运行中", ", running", "、起動中")
                                     } else {
                                         ""
                                     }
@@ -1365,8 +1413,8 @@ impl MobileLibraryUi {
             .iter()
             .find(|running| running.app.app_id.eq_ignore_ascii_case(&app.app_id));
         let subtitle = running
-            .map(|running| format!("运行中 · {} 个窗口", running.windows.len()))
-            .unwrap_or_else(|| "未打开".into());
+            .map(|running| format!("{} · {}", running_label(), window_count(running.windows.len())))
+            .unwrap_or_else(|| not_open_label().into());
         let icon = library.icon(ui.ctx(), &app);
         theme::card_frame(palette, theme::tokens::CARD_PADDING).show(ui, |ui| {
             let width = ui.available_width();
@@ -1400,11 +1448,11 @@ impl MobileLibraryUi {
                 ui.vertical_centered(|ui| {
                     ui.add_space(theme::tokens::SPACE_XL);
                     if library.scanned_once {
-                        ui.label("没有可浏览的应用");
+                        ui.label(tr!("没有可浏览的应用", "No apps available", "表示できるアプリはありません"));
                     } else {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("正在读取应用…");
+                            ui.label(tr!("正在读取应用…", "Loading apps…", "アプリを読み込み中…"));
                         });
                     }
                 });
@@ -1423,12 +1471,16 @@ impl MobileLibraryUi {
 
         let results = snug_core::apps::search(query, &self.view.installed, apps);
         if results.is_empty() {
-            ui.label(format!("没有找到与“{query}”匹配的 App 或窗口"));
+            ui.label(trf!(
+                "没有找到与“{query}”匹配的 App 或窗口",
+                "No apps or windows match “{query}”.",
+                "「{query}」に一致するアプリやウィンドウはありません。"
+            ));
             return;
         }
         if !results.apps.is_empty() {
             ui.label(
-                egui::RichText::new("App")
+                egui::RichText::new(tr!("App", "Apps", "アプリ"))
                     .size(theme::tokens::FONT_CAPTION)
                     .color(palette.text_weak),
             );
@@ -1439,7 +1491,7 @@ impl MobileLibraryUi {
         if !results.windows.is_empty() {
             ui.add_space(16.0);
             ui.label(
-                egui::RichText::new("窗口")
+                egui::RichText::new(tr!("窗口", "Windows", "ウィンドウ"))
                     .size(theme::tokens::FONT_CAPTION)
                     .color(palette.text_weak),
             );
@@ -1483,7 +1535,7 @@ impl MobileLibraryUi {
                         .show(ui, |ui| {
                             if self.tab == Tab::Running {
                                 if apps.is_empty() {
-                                    ui.label("没有正在运行的 App");
+                                    ui.label(tr!("没有正在运行的 App", "No apps running", "起動中のアプリはありません"));
                                 }
                                 let has_pins =
                                     apps.iter().any(|app| library.is_pinned(&app.app.app_id));
@@ -1504,7 +1556,7 @@ impl MobileLibraryUi {
                                         let response = app_button(
                                             ui,
                                             &app.app,
-                                            &format!("{} 个窗口", app.windows.len()),
+                                            &window_count(app.windows.len()),
                                             icon.as_ref(),
                                             width,
                                             selected,
@@ -1527,7 +1579,7 @@ impl MobileLibraryUi {
                                 let (pinned, other): (Vec<_>, Vec<_>) = all
                                     .into_iter()
                                     .partition(|app| library.is_pinned(&app.app_id));
-                                for (heading, group) in [("置顶", pinned), ("其他 App", other)]
+                                for (heading, group) in [(pinned_heading(), pinned), (other_apps_heading(), other)]
                                 {
                                     if group.is_empty() {
                                         continue;
@@ -1549,9 +1601,9 @@ impl MobileLibraryUi {
                                                 ui,
                                                 &app,
                                                 if running.is_some() {
-                                                    "运行中"
+                                                    running_label()
                                                 } else {
-                                                    "未打开"
+                                                    not_open_label()
                                                 },
                                                 icon.as_ref(),
                                                 width,
@@ -1595,10 +1647,14 @@ impl MobileLibraryUi {
                             }
                             self.app_card(ui, library, app, state, palette, action);
                             if !preview && !app.windows.is_empty() {
-                                ui.label(egui::RichText::new("点窗口放到这块屏上").small().weak());
+                                ui.label(egui::RichText::new(tr!(
+                                    "点窗口放到这块屏上",
+                                    "Tap a window to move it here.",
+                                    "ウィンドウをタップすると、この画面に移動します。",
+                                )).small().weak());
                             }
                         } else {
-                            ui.label("从左侧选择 App");
+                            ui.label(tr!("从左侧选择 App", "Choose an app on the left.", "左側でアプリを選んでください。"));
                         }
                     });
             });
@@ -1660,7 +1716,7 @@ impl MobileLibraryUi {
                                     if icon_button(
                                         ui,
                                         control_id("return-placed", ()),
-                                        "返回当前应用",
+                                        tr!("返回当前应用", "Back to app", "アプリに戻る"),
                                         Glyph::ArrowLeft,
                                         palette,
                                     )
@@ -1685,9 +1741,17 @@ impl MobileLibraryUi {
                                         egui::Role::Button,
                                         ui.is_enabled(),
                                         if preview {
-                                            format!("只读预览，点击切换屏幕 {screen_label}，拖动移动预览")
+                                            trf!(
+                                                "只读预览，点击切换屏幕 {screen_label}，拖动移动预览",
+                                                "Read-only preview of {screen_label}. Click to switch displays or drag to move the preview.",
+                                                "{screen_label} のプレビュー（閲覧のみ）。クリックで画面切り替え、ドラッグでプレビューを移動"
+                                            )
                                         } else {
-                                            format!("切换屏幕：{screen_label}")
+                                            trf!(
+                                                "切换屏幕：{screen_label}",
+                                                "Switch display: {screen_label}",
+                                                "画面切り替え：{screen_label}"
+                                            )
                                         },
                                     )
                                 });
@@ -1722,7 +1786,11 @@ impl MobileLibraryUi {
                                     let mut note = name_rect;
                                     note.min.y = rect.center().y;
                                     note.max.y = rect.bottom() - 4.0;
-                                    text(ui, "只读预览", note, theme::tokens::FONT_CAPTION, palette.accent);
+                                    text(ui, tr!(
+                                        "只读预览",
+                                        "Read-only preview",
+                                        "プレビュー（閲覧のみ）",
+                                    ), note, theme::tokens::FONT_CAPTION, palette.accent);
                                 }
                                 text(
                                     ui,
@@ -1740,10 +1808,14 @@ impl MobileLibraryUi {
                                 }
                                 let response = if preview {
                                     response
-                                        .on_hover_text("点击切换屏幕；拖动此处移动预览")
+                                        .on_hover_text(tr!(
+                                            "点击切换屏幕；拖动此处移动预览",
+                                            "Click to switch displays or drag to move the preview.",
+                                            "クリックで画面切り替え、ドラッグでプレビューを移動",
+                                        ))
                                         .on_hover_cursor(egui::CursorIcon::Grab)
                                 } else {
-                                    response.on_hover_text("切换屏幕")
+                                    response.on_hover_text(tr!("切换屏幕", "Switch display", "画面切り替え"))
                                 };
                                 if response.clicked() {
                                     action = Some(LibraryAction::Screens);
@@ -1752,7 +1824,7 @@ impl MobileLibraryUi {
                                     if icon_button(
                                         ui,
                                         control_id("close-preview", ()),
-                                        "关闭预览",
+                                        tr!("关闭预览", "Close preview", "プレビューを閉じる"),
                                         Glyph::Clear,
                                         palette,
                                     )
@@ -1764,7 +1836,7 @@ impl MobileLibraryUi {
                                 if icon_button(
                                     ui,
                                     control_id("settings", ()),
-                                    "屏幕设置",
+                                    tr!("屏幕设置", "Display settings", "画面設定"),
                                     Glyph::Settings,
                                     palette,
                                 )
@@ -1776,23 +1848,9 @@ impl MobileLibraryUi {
                         });
                     }
                     if busy && let Some(work) = &state.work {
-                        let kind = match work.kind {
-                            DeskWorkKind::Opening => "正在打开",
-                            DeskWorkKind::Placing => "正在铺窗",
-                            DeskWorkKind::PuttingBack => "正在还原窗口",
-                            DeskWorkKind::Zooming => "正在调整字号",
-                            DeskWorkKind::Reshaping => "正在应用分辨率",
-                            DeskWorkKind::Dismissing => "正在退出屏幕",
-                        };
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(format!(
-                                "{kind}{}",
-                                work.label
-                                    .as_ref()
-                                    .map(|label| format!(" · {label}"))
-                                    .unwrap_or_default()
-                            ));
+                            ui.add(egui::Label::new(work_status(work, false)).wrap());
                         });
                     }
                 });
@@ -1818,7 +1876,7 @@ impl MobileLibraryUi {
                     if self.searching {
                         if preview {
                             ui.label(
-                                egui::RichText::new("只读预览")
+                                egui::RichText::new(tr!("只读预览", "Read-only preview", "プレビュー（閲覧のみ）"))
                                     .small()
                                     .color(palette.accent),
                             );
@@ -1856,7 +1914,11 @@ impl MobileLibraryUi {
                                     .font(egui::FontId::proportional(
                                         theme::tokens::FONT_TOUCH_LABEL,
                                     ))
-                                    .hint_text("搜索 App 或窗口")
+                                    .hint_text(if edit.width() < 190.0 {
+                                        tr!("搜索", "Search", "検索")
+                                    } else {
+                                        tr!("搜索 App 或窗口", "Search apps or windows", "アプリやウィンドウを検索")
+                                    })
                                     .frame(egui::Frame::NONE)
                                     .min_size(egui::vec2(0.0, 24.0)),
                             );
@@ -1874,7 +1936,7 @@ impl MobileLibraryUi {
                                     egui::WidgetInfo::labeled(
                                         egui::Role::Button,
                                         ui.is_enabled(),
-                                        "清除搜索",
+                                        tr!("清除搜索", "Clear search", "検索をクリア"),
                                     )
                                 });
                                 if response.hovered() || response.has_focus() {
@@ -1916,7 +1978,7 @@ impl MobileLibraryUi {
                             if action_pill(
                                 ui,
                                 control_id("cancel-search", ()),
-                                "取消",
+                                tr!("取消", "Done", "戻る"),
                                 None,
                                 TARGET,
                                 false,
@@ -2039,32 +2101,76 @@ pub(crate) fn notice_row(
     action: &mut Option<LibraryAction>,
 ) {
     let message = match notice {
-        DeskNotice::WindowGone { app } => format!("{app} 的窗口已关闭"),
-        DeskNotice::WindowUnresponsive { app } => format!("{app} 暂无响应，请稍后再试"),
+        DeskNotice::WindowGone { app } => trf!(
+            "{app} 的窗口已关闭",
+            "The {app} window closed.",
+            "{app} のウィンドウは閉じられました。"
+        ),
+        DeskNotice::WindowUnresponsive { app } => trf!(
+            "{app} 暂无响应，请稍后再试",
+            "{app} isn’t responding. Try again in a moment.",
+            "{app} が応答していません。少し待ってからやり直してください。"
+        ),
         DeskNotice::WindowTooLarge { app } => {
-            format!("{app} 的最小宽度超出屏幕。分辨率保持固定，可在应用内调整布局或字号。")
-        }
-        DeskNotice::RecordUnwritable => "无法保存窗口还原记录，请检查数据目录权限".into(),
-        DeskNotice::ScreenNotReady => "屏幕尚未就绪，请稍后再试".into(),
-        DeskNotice::OpenFailed { app } => format!("无法打开 {app}"),
-        DeskNotice::NoNewWindow { app } => format!("{app} 没有打开新窗口"),
-        DeskNotice::NoWindow { app } => format!("未找到 {app} 的窗口"),
-        DeskNotice::QuitRestoreFailed { app } => {
-            format!("未能还原 {app} 的窗口，已取消退出。请稍后重试。")
-        }
-        DeskNotice::QuitStalled { app, pid } => {
-            format!(
-                "{app}（PID {pid}）尚未退出。请先处理保存对话框。强制退出会结束该进程及其子进程。"
+            trf!(
+                "{app} 的最小宽度超出屏幕。分辨率保持固定，可在应用内调整布局或字号。",
+                "{app} is too wide for this display. The resolution hasn’t changed. Try adjusting the app’s layout or text size.",
+                "{app} の最小幅が画面を超えています。解像度は変更していません。アプリ内でレイアウトや文字サイズを調整してください。"
             )
         }
-        DeskNotice::Reshaped => "屏幕分辨率已应用".into(),
-        DeskNotice::ReshapeFailed => "未能应用分辨率，请检查驱动状态".into(),
+        DeskNotice::RecordUnwritable => tr!(
+            "无法保存窗口还原记录，请检查数据目录权限",
+            "Can’t save window positions. Check write access to the data folder.",
+            "ウィンドウの位置を保存できません。データフォルダーの書き込み権限を確認してください。",
+        ).into(),
+        DeskNotice::ScreenNotReady => tr!(
+            "屏幕尚未就绪，请稍后再试",
+            "Display not ready. Try again in a moment.",
+            "画面を準備中です。少し待ってからやり直してください。",
+        ).into(),
+        DeskNotice::OpenFailed { app } => trf!("无法打开 {app}", "Couldn’t open {app}.", "{app} を開けませんでした。"),
+        DeskNotice::NoNewWindow { app } => trf!(
+            "{app} 没有打开新窗口",
+            "{app} didn’t open a new window.",
+            "{app} で新しいウィンドウが開きませんでした。"
+        ),
+        DeskNotice::NoWindow { app } => trf!(
+            "未找到 {app} 的窗口",
+            "No window found for {app}.",
+            "{app} のウィンドウが見つかりません。"
+        ),
+        DeskNotice::QuitRestoreFailed { app } => {
+            trf!(
+                "未能还原 {app} 的窗口，已取消退出。请稍后重试。",
+                "Couldn’t restore the {app} window. Quit canceled. Try again in a moment.",
+                "{app} のウィンドウを元に戻せなかったため、終了を取り消しました。少し待ってからやり直してください。"
+            )
+        }
+        DeskNotice::QuitStalled { app, pid } => {
+            trf!(
+                "{app}（PID {pid}）尚未退出。请先处理保存对话框。强制退出会结束该进程及其子进程。",
+                "{app} (PID {pid}) hasn’t quit. Check for a save dialog first. Force quit ends this process and all its child processes.",
+                "{app}（PID {pid}）はまだ終了していません。まず保存ダイアログを確認してください。強制終了すると子プロセスも終了します。"
+            )
+        }
+        DeskNotice::Reshaped => tr!("屏幕分辨率已应用", "Resolution applied", "解像度を適用しました").into(),
+        DeskNotice::ReshapeFailed => tr!(
+            "未能应用分辨率，请检查驱动状态",
+            "Couldn’t apply the resolution. Check the display driver.",
+            "解像度を適用できませんでした。ドライバーの状態を確認してください。",
+        ).into(),
         DeskNotice::ZoomLeftBehind { app, steps } => {
-            format!("{app} 的字号保留了 {steps:+} 级，可在应用中手动还原")
+            trf!(
+                "{app} 的字号保留了 {steps:+} 级，可在应用中手动还原",
+                "Text size in {app} is still at {steps:+}. Reset it in the app.",
+                "{app} の文字サイズは {steps:+} のままです。アプリ内で元に戻せます。"
+            )
         }
         DeskNotice::ZoomUncertain { app } => {
-            format!(
-                "{app} 的字号操作已中断，结果不确定。请先在该应用中手动还原字号，再点击“已手动还原字号”以继续。"
+            trf!(
+                "{app} 的字号操作已中断，结果不确定。请先在该应用中手动还原字号，再点击“已手动还原字号”以继续。",
+                "The text size change in {app} was interrupted. Reset the text size in the app, then tap “I reset the text size” to continue.",
+                "{app} の文字サイズ変更が中断され、結果を確認できません。アプリで文字サイズを元に戻し、「文字サイズを戻しました」をタップしてください。"
             )
         }
     };
@@ -2072,16 +2178,20 @@ pub(crate) fn notice_row(
     ui.horizontal_wrapped(|ui| {
         if matches!(notice, DeskNotice::ZoomUncertain { .. }) {
             if ui
-                .add(egui::Button::new("已手动还原字号").min_size(egui::vec2(TARGET, TARGET)))
+                .add(egui::Button::new(tr!(
+                    "已手动还原字号",
+                    "I reset the text size",
+                    "文字サイズを戻しました",
+                )).min_size(egui::vec2(TARGET, TARGET)))
                 .clicked()
             {
                 *action = Some(LibraryAction::ConfirmManualZoomReset);
             }
-        } else if ui.button("稍后").clicked() {
+        } else if ui.button(tr!("稍后", "Later", "後で")).clicked() {
             *action = Some(LibraryAction::DismissNotice);
         }
         if let DeskNotice::QuitStalled { app, pid } = notice
-            && ui.button("强制退出").clicked()
+            && ui.button(tr!("强制退出", "Force quit", "強制終了")).clicked()
         {
             *action = Some(LibraryAction::ForceQuit {
                 pid: *pid,
@@ -2095,6 +2205,7 @@ pub(crate) fn notice_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use snug_core::desk::DeskWorkKind;
     use snug_core::windows::{AppInfo, WindowKey};
 
     fn tab_id(index: usize) -> egui::Id {
@@ -2461,6 +2572,50 @@ mod tests {
                     .unwrap()
                     .enabled()
             );
+        }
+    }
+
+    #[test]
+    fn localized_app_actions_fit_and_open_the_same_window_target() {
+        use snug_core::i18n::{Language, with_language};
+
+        for (language, labels, compact) in [
+            (Language::English, ["Unpin", "New window", "Quit"], "New"),
+            (Language::Japanese, ["解除", "新規ウィンドウ", "終了"], "新規"),
+        ] {
+            with_language(language, || {
+                let ctx = egui::Context::default();
+                crate::embedded_fonts::install(&ctx).unwrap();
+                crate::theme::apply(&ctx, false);
+                let mut view = MobileLibraryUi::default();
+                let mut library = fixture();
+                library.toggle_pin("snug-fixture.exe");
+                let state = DeskState::default();
+                for width in [280.0, 375.0] {
+                    let size = egui::vec2(width, 812.0);
+                    frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+                    let (output, _) = frame(&ctx, &mut view, &mut library, &state, size, vec![]);
+                    let mut visible = labels;
+                    if width == 280.0 {
+                        visible[1] = compact;
+                    }
+                    for (name, label) in ["pin-app", "new-window", "quit"].into_iter().zip(visible) {
+                        let rect = ctx.read_response(control_id(name, 991234)).unwrap().rect;
+                        let text = output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| text_rect(&shape.shape, label))
+                            .unwrap_or_else(|| panic!("missing {label} at {width}"));
+                        assert!(rect.width() >= TARGET && rect.right() <= width);
+                        assert!(rect.contains_rect(text), "{label} at {width}: {text:?} exceeds {rect:?}");
+                    }
+                    let expected = library.running()[0].clone();
+                    assert_eq!(
+                        click(visible[1], &ctx, &mut view, &mut library, &state, size),
+                        Some(LibraryAction::NewWindow(expected)),
+                    );
+                }
+            });
         }
     }
 

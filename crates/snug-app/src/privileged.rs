@@ -18,7 +18,11 @@ enum Operation {
 }
 
 fn parse(args: &[String]) -> io::Result<Option<Operation>> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "管理员任务参数无效");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, tr!(
+        "管理员任务参数无效",
+        "Invalid administrator task arguments",
+        "管理者タスクの引数が正しくありません"
+    ));
     match args.first().map(String::as_str) {
         Some(INSTALL_DRIVER) if args.len() == 1 => Ok(Some(Operation::InstallDriver { login_parent: None })),
         Some(INSTALL_DRIVER_FOR_LOGIN) if args.len() == 2 => {
@@ -64,7 +68,11 @@ pub fn dispatch(args: &[String]) -> io::Result<bool> {
     if !snug_win::is_elevated() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "此一次性任务必须通过 UAC 提升权限",
+            tr!(
+                "此一次性任务必须通过 UAC 提升权限",
+                "Approve the Windows UAC prompt to run this task.",
+                "この操作には Windows のユーザー アカウント制御（UAC）での承認が必要です。"
+            ),
         ));
     }
     match operation {

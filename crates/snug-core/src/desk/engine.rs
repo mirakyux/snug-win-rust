@@ -26,7 +26,7 @@ use crate::screen_fit::ScreenFit;
 use crate::screen_plan::ScreenBehavior;
 use crate::store::{JsonFileStore, RestoreRecordStore};
 use crate::touch::CloseButton;
-use crate::windows::{AppInfo, DisplayModeInfo, OtherDisplay, RunningApp, WindowInfo, WindowKey};
+use crate::windows::{AppInfo, OtherDisplay, RunningApp, WindowInfo, WindowKey};
 use crate::zoom::{self, ZoomBook, ZoomGroup, ZoomScope};
 
 use super::lane::SerialLane;
@@ -35,7 +35,7 @@ use super::model::{
     DeskGone, DeskNotice, DeskState, DeskWork, DeskWorkKind, PhoneScreenPhase, PlacedWindow,
 };
 use super::services::{
-    AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
+    AppControl, CancelToken, LayoutRepair, PhoneDisplays, PhoneScreenErrorKind, SystemTimeline, Timeline,
     SavedWindowPlacement, WindowControl, WindowLook, ZoomOutcome,
 };
 
@@ -168,6 +168,7 @@ struct Placement {
     settled: Option<Rect>,
     known: HashSet<WindowKey>,
     asking: bool,
+    followed_from: Option<(WindowInfo, u64)>,
 }
 
 /// UIA 查询开始时的窗口、几何和视图代次；返回时必须仍是同一次摆放。
@@ -506,7 +507,9 @@ impl DeskHub {
     pub(crate) fn change_desktop_origin(&mut self, books: &SharedDeskBooks,
         change: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         if !self.settle_window_origins(books) {
-            return Err("仍有窗口位置需要归还，已保留当前桌面原点".into());
+            return Err(tr!("仍有窗口位置需要归还，已保留当前桌面原点",
+                "Some windows still need to be restored. The desktop origin hasn't changed.",
+                "元に戻す必要のあるウィンドウが残っているため、デスクトップの原点を変更しませんでした。").into());
         }
         let mut held = Vec::new();
         for (id, desk) in &self.desks {
@@ -541,7 +544,11 @@ impl DeskHub {
                 desk.set_placement(Some(placement));
             }
         }
-        if complete { Ok(()) } else { Err("主屏布局已应用，部分窗口尚未确认原屏位置".into()) }
+        if complete { Ok(()) } else {
+            Err(tr!("主屏布局已应用，部分窗口尚未确认原屏位置",
+                "Primary display changed. Some window positions couldn't be verified.",
+                "メイン画面を変更しましたが、一部のウィンドウの位置を確認できませんでした。").into())
+        }
     }
 
     pub(crate) fn clear(&mut self) {
@@ -723,7 +730,7 @@ impl DeskSlot {
         })
     }
 
-    /// 只给 `idle()`（测试）用：生产路径不等队列，见 `docs/desk-threading.md`。
+    /// 只给 `idle()`（测试）用：生产路径不等队列，见 `docs/architecture/desk-threading.md`。
     #[cfg(test)]
     fn drain(&self) {
         self.lane.drain();
@@ -777,6 +784,7 @@ pub(crate) struct DeskCore {
     failures: usize,
     placement: Option<Placement>,
     recent_windows: Vec<(WindowInfo, u64)>,
+    foreground_baseline: Option<Vec<WindowKey>>,
     keyboard_window: Option<WindowKey>,
     /// A failed zoom must restore its debt even when the compensating write is locked.
     record_rewrite: Option<PhoneRecord>,
@@ -897,6 +905,7 @@ impl Desk {
                 failures: 0,
                 placement: None,
                 recent_windows: Vec::new(),
+                foreground_baseline: None,
                 keyboard_window: None,
                 record_rewrite: None,
                 recheck_generation: 0,
@@ -1066,6 +1075,7 @@ impl Desk {
             }
             core.cancel_watches();
             core.recent_windows.clear();
+            core.clear_follow();
             core.replaced = None;
             core.set_state(core.state().with_notice(None).with_quitting_cleared().with_closing_cleared());
             if !keep_windows {
@@ -1192,10 +1202,15 @@ impl Desk {
     fn retry_creation(&self, require_exhausted: bool) {
         self.inner.slot.run(move |core: &mut DeskCore| {
             let state = core.state();
+            let can_retry = if require_exhausted {
+                state.screen_retry_exhausted
+            } else {
+                !state.screen_failure.is_some_and(PhoneScreenErrorKind::requires_manual_retry)
+            };
             if core.wanted()
                 && !state.dismissed
                 && state.screen_phase == PhoneScreenPhase::Failed
-                && (!require_exhausted || state.screen_retry_exhausted)
+                && can_retry
                 && core.display.is_none()
             {
                 core.cancel_retry();
@@ -1352,6 +1367,7 @@ impl Desk {
     /// 对应 C# `ShowList`：回到 App 资源库。
     pub fn show_list(&self) {
         self.inner.slot.run(|core: &mut DeskCore| {
+            core.clear_follow();
             core.set_state(core.state().with_list_visible(true));
             // 资源库按短边缩放，不需要换显示模式；切回基础宽会让整个桌面重配。
         });
@@ -1663,11 +1679,17 @@ impl DeskCore {
         let fit = self.fit();
         let display_name = self.shared.display_name.lock().expect("display name").clone();
         let name = display_name.unwrap_or_else(|| self.shared.screen_name.lock().expect("screen name").clone());
-        match self.shared.displays.create_named(fit, &name) {
-            Ok(id) => {
+        let displays = self.shared.displays.clone();
+        let created = if before.is_some() {
+            displays.create_with_layout(fit, &name)
+        } else {
+            displays.create_named(fit, &name).map(|id| (id, None))
+        };
+        match created {
+            Ok((id, repair)) => {
                 self.display = Some(PendingDisplay { id, born_at: self.now() });
                 self.failures = 0;
-                if let Some(before) = before { self.settle(before, "加屏", false); }
+                if let Some(before) = before { self.settle(before, "加屏", false, repair); }
                 let width = self
                     .shared
                     .displays
@@ -1748,7 +1770,7 @@ impl DeskCore {
         let mut before = self.capture_surroundings("撤屏");
         self.topology_changing();
         let was_online = self.shared.displays.is_online(display.id);
-        let offline = self.shared.displays.retire(display.id);
+        let (offline, repair) = self.shared.displays.retire_with_layout(display.id);
         self.display = None;
 
         if let Some(screen) = gone_bounds {
@@ -1767,7 +1789,7 @@ impl DeskCore {
             retry_on_offline: was_online,
         };
         if offline {
-            self.settle(pending.before.clone(), "撤屏", pending.permanently);
+            self.settle(pending.before, "撤屏", pending.permanently, repair);
             self.log(format!("已撤掉手机屏 #{}", display.id));
         } else {
             self.retiring = Some(pending);
@@ -1791,46 +1813,50 @@ impl DeskCore {
         Surroundings { windows: self.shared.windows.snapshot(), others }
     }
 
-    /// 对应 C# `SettleAsync`：等系统稳定，恢复被动改掉的其他屏模式，再把窗口挪回去。
-    fn settle(&self, before: Surroundings, after_what: &str, permanently: bool) {
+    /// 等模式稳定后，用实际屏幕尺寸核对布局，最后再把窗口挪回去。
+    fn settle(
+        &self,
+        before: Surroundings,
+        after_what: &str,
+        permanently: bool,
+        repair: Option<LayoutRepair<'_>>,
+    ) {
         self.log(format!("{after_what}：等拓扑沉降 {TOPOLOGY_SETTLE}s"));
         self.sleep(TOPOLOGY_SETTLE);
 
-        let now_modes: HashMap<u32, DisplayModeInfo> = self
-            .shared
-            .displays
-            .other_displays()
-            .into_iter()
-            .map(|other| (other.display_id, other.mode))
-            .collect();
-        let mut drifted: Vec<OtherDisplay> = Vec::new();
-        for was in &before.others {
-            if let Some(current) = now_modes.get(&was.display_id)
-                && !current.is_same_as(&was.mode)
-            {
-                drifted.push(was.clone());
-            }
-        }
+        let current = self.shared.displays.other_displays();
+        let drifted: Vec<_> = before.others.iter().filter(|was| {
+            current.iter().any(|now| {
+                was.display_id == now.display_id
+                    && was.physical_path.eq_ignore_ascii_case(&now.physical_path)
+                    && !now.mode.is_same_as(&was.mode)
+            })
+        }).collect();
 
         if !drifted.is_empty() {
             self.log(format!("{after_what}时系统改变了其它屏幕模式，恢复中"));
             self.topology_changing();
-            for was in &drifted {
-                self.shared.displays.set_mode(was.display_id, was.mode, permanently);
+            for was in drifted {
+                self.shared.displays.set_mode(was, permanently);
             }
+            self.sleep(TOPOLOGY_SETTLE);
+        }
+
+        if repair.is_some_and(|repair| repair(&|| self.topology_changing())) {
             self.sleep(TOPOLOGY_SETTLE);
         }
 
         // 正在摆放的那个窗口不参与"挪回去"，否则会把它从手机屏上拽回来。
         let except = self.placement.as_ref().map(|placement| placement.window.key);
-        self.shared.windows.restore(&before.windows, except);    }
+        self.shared.windows.restore(&before.windows, except);
+    }
 
     /// 记录失败，并在仍需要虚拟屏时按现有间隔重试。
     fn fail_screen(&mut self, failure: Option<PhoneScreenErrorKind>) {
         self.cancel_retry_keeping_failures();
         self.failures += 1;
         let delay = RETRY_DELAYS.get(self.failures - 1).copied()
-            .filter(|_| failure != Some(PhoneScreenErrorKind::PhysicalDisplayLost));
+            .filter(|_| !failure.is_some_and(PhoneScreenErrorKind::requires_manual_retry));
         let mut state = self
             .state()
             .with_screen_phase(PhoneScreenPhase::Failed)
@@ -1927,7 +1953,7 @@ impl DeskCore {
             }
             self.retiring = None;
             self.log(format!("撤掉的手机屏 #{} 已下线", retiring.id));
-            self.settle(retiring.before, "撤屏", retiring.permanently);
+            self.settle(retiring.before, "撤屏", retiring.permanently, None);
         }
 
         if !self.persist_owed || self.remote() || self.display.is_some() {
@@ -1939,7 +1965,7 @@ impl DeskCore {
         }
         self.persist_owed = false;
         for other in others {
-            self.shared.displays.set_mode(other.display_id, other.mode, true);
+            self.shared.displays.set_mode(&other, true);
         }
     }
 
@@ -2382,6 +2408,7 @@ impl DeskCore {
     fn apply_requested_fit(&mut self) {
         let state = self.state();
         if state.screen_phase == PhoneScreenPhase::Failed
+            && !state.screen_failure.is_some_and(PhoneScreenErrorKind::requires_manual_retry)
             && self.display.is_none()
             && self.wanted()
             && !state.dismissed
@@ -2715,14 +2742,12 @@ impl DeskCore {
             (id, look)
         };
 
-        let known: HashSet<WindowKey> = self
-            .shared
-            .windows
-            .shown_windows(window.key.pid)
-            .into_iter()
-            .map(|shown| shown.key)
-            .filter(|key| *key != window.key)
-            .collect();
+        // Keep hidden handles out of the replacement path as well. Platforms
+        // without a complete snapshot retain their original visible-window list.
+        let windows = &self.shared.windows;
+        let known = windows.top_level_windows(window.key.pid)
+            .unwrap_or_else(|| windows.shown_windows(window.key.pid).into_iter().map(|w| w.key).collect())
+            .into_iter().filter(|key| *key != window.key).collect();
 
         // Returning the previous source may have settled its handoff in this action.
         let guards = self.restore_guards();
@@ -2778,6 +2803,7 @@ impl DeskCore {
             settled: None,
             known,
             asking: !zoom,
+            followed_from: None,
         };
         if !persisted && !self.write_record(&next.record) {
             self.set_state(self.state().with_notice(Some(DeskNotice::RecordUnwritable)));
@@ -3100,6 +3126,7 @@ impl DeskCore {
         let signature = |placement: &Placement| (placement.window.key, placement.settled, placement.asking);
         let changed = self.placement.as_ref().map(signature) != placement.as_ref().map(signature);
         if self.placement.as_ref().map(|p| p.window.key) != placement.as_ref().map(|p| p.window.key) {
+            self.foreground_baseline = None;
             self.unshown_since = None;
             self.keyboard_window = None;
         }
@@ -3359,6 +3386,92 @@ impl DeskCore {
         }
     }
 
+    fn clear_follow(&mut self) {
+        self.foreground_baseline = None;
+        if let Some(placed) = &mut self.placement {
+            placed.followed_from = None;
+        }
+    }
+
+    fn can_follow(&self, pid: i32) -> bool {
+        let state = self.state();
+        self.remote() && self.wanted() && !state.dismissed
+            && self.behavior() == ScreenBehavior::TouchScreen && self.fit().kind().is_touch()
+            && state.screen_phase == PhoneScreenPhase::Ready && state.work.is_none()
+            && !state.quitting.contains(&pid) && !state.closing.iter().any(|key| key.pid == pid)
+    }
+
+    // Only follow a direct transition from the placed window to a new standard
+    // foreground window. A failed or incomplete baseline must never mean "empty".
+    fn follow_foreground(&mut self, placed: &Placement) {
+        let key = placed.window.key;
+        if placed.asking || self.state().list_visible || !self.can_follow(key.pid) {
+            self.clear_follow();
+            return;
+        }
+        // A viewer has one return target. Do not replace it with another popup.
+        if placed.followed_from.is_some() {
+            return;
+        }
+        let windows = &self.shared.windows;
+        let foreground = windows.foreground_window();
+        if foreground == Some(key) {
+            self.foreground_baseline = windows.top_level_windows(key.pid)
+                .filter(|keys| keys.contains(&key));
+            return;
+        }
+        let Some(baseline) = self.foreground_baseline.take() else { return };
+        let Some(next) = foreground.filter(|k| k.pid == key.pid && !baseline.contains(k)
+            && !placed.known.contains(k)) else { return };
+        let Some(&(_, stamp)) = self.recent_windows.iter().find(|(w, _)| w.key == key) else { return };
+        let guards = self.restore_guards();
+        if guards.blocked() || guards.placed.iter().any(|k| k.pid == key.pid && *k != key)
+            || guards.pending.values().flatten().any(|record| record.window.pid == key.pid && record.window != key)
+            || windows.process_start_stamp(key.pid) != Some(stamp)
+            || windows.asking_window(key.pid).is_some()
+        {
+            return;
+        }
+        let Some(candidate) = windows.shown_windows(key.pid).into_iter().find(|w|
+            w.key == next && !w.minimized && w.app_id == placed.window.app_id
+        ) else { return };
+        if !windows.is_shown(key) || !windows.is_shown(next) || windows.foreground_window() != Some(next)
+            || !self.can_follow(key.pid)
+        {
+            return;
+        }
+        self.place_on_its_own(candidate);
+        if let Some(current) = &mut self.placement
+            && current.window.key == next
+        {
+            current.followed_from = Some((placed.window.clone(), stamp));
+        }
+    }
+
+    fn return_from_viewer(&mut self, viewer: WindowKey, (parent, stamp): (WindowInfo, u64)) {
+        let key = parent.key;
+        let windows = &self.shared.windows;
+        if self.placement.is_some() || !self.can_follow(key.pid)
+            || windows.process_start_stamp(key.pid) != Some(stamp)
+            || !windows.is_shown(key) || windows.asking_window(key.pid).is_some()
+        {
+            return;
+        }
+        let guards = self.restore_guards();
+        if guards.blocked() || guards.placed.contains(&key)
+            || guards.pending.values().flatten().any(|record| record.window == key)
+        {
+            return;
+        }
+        if let Some(current) = windows.shown_windows(key.pid).into_iter()
+            .find(|w| w.key == key && !w.minimized && w.app_id == parent.app_id)
+            && windows.foreground_window().is_none_or(|active|
+                active == key || active == viewer || active.pid == std::process::id() as i32)
+        {
+            self.place_on_its_own(current);
+        }
+    }
+
     /// 对应 C# `VerifyPlacement`。
     fn verify_placement(&mut self) {
         let Some(placement) = self.placement.clone() else { return };
@@ -3369,8 +3482,10 @@ impl DeskCore {
         let exists = self.shared.windows.exists(key);
         if exists && self.shared.windows.is_shown(key) {
             self.unshown_since = None;
+            self.follow_foreground(&placement);
             return;
         }
+        self.foreground_baseline = None;
         if exists {
             let now = self.now();
             let since = self.unshown_since.get_or_insert(now);
@@ -3396,7 +3511,10 @@ impl DeskCore {
         self.log(format!("{} 已关闭或收进托盘，保留归还记录", placement.window.label()));
         self.set_placement(None);
         self.set_state(self.state().with_list_visible(true));
-        if !exists {
+        if let Some(parent) = placement.followed_from {
+            self.return_from_viewer(key, parent);
+            if self.placement.is_some() { return; }
+        } else if !exists {
             let mut known = placement.known;
             known.insert(key);
             self.replaced = Some(Replaced { pid: key.pid, known, until: self.now() + REPLACE_WAIT });
@@ -3582,6 +3700,7 @@ impl DeskCore {
         }
         self.set_state(self.state().with_notice(None).with_closing_added(key));
 
+        let mut followed_from = None;
         if self.placement.as_ref().map(|placement| placement.window.key) == Some(key)
             && let Some(placement) = self.placement.clone()
         {
@@ -3592,6 +3711,7 @@ impl DeskCore {
                 self.set_state(self.state().with_notice(Some(DeskNotice::WindowUnresponsive { app: name })));
                 return;
             }
+            followed_from = placement.followed_from;
             self.match_width();
         }
 
@@ -3610,7 +3730,7 @@ impl DeskCore {
             return;
         }
         self.log(format!("关闭 {}", window.label()));
-        self.watch_close(window, was_shown);
+        self.watch_close(window, was_shown, followed_from);
     }
 
     /// 对应 C# `Watch`：起一个线程跑监视体，登记取消令牌。
@@ -3664,9 +3784,17 @@ impl DeskCore {
     }
 
     /// 对应 C# `WatchClose`。
-    fn watch_close(&self, window: WindowInfo, hides: bool) {
+    fn watch_close(&self, window: WindowInfo, hides: bool, parent: Option<(WindowInfo, u64)>) {
+        let generation = self.close_button_generation.get();
         self.watch(WatchedKey::for_close(window.key), move |context| {
-            watch_close_body(context, window, hides);
+            let closed = watch_close_body(&context, &window, hides);
+            if closed && let Some(parent) = parent {
+                context.apply_if_active(move |core| {
+                    if core.close_button_generation.get() == generation {
+                        core.return_from_viewer(window.key, parent);
+                    }
+                });
+            }
         });
     }
 
@@ -4150,7 +4278,7 @@ fn watch_quit_body(context: WatchContext, app: RunningApp) {
 }
 
 /// 对应 C# `WatchClose` 的监视体。
-fn watch_close_body(context: WatchContext, window: WindowInfo, hides: bool) {
+fn watch_close_body(context: &WatchContext, window: &WindowInfo, hides: bool) -> bool {
     let key = window.key;
     let mut done = || {
         if !context.shared.windows.exists(key) {
@@ -4158,7 +4286,7 @@ fn watch_close_body(context: WatchContext, window: WindowInfo, hides: bool) {
         }
         hides && !context.shared.windows.is_shown(key)
     };
-    let answer = await_answer(&context, key.pid, CLOSE_WAIT, &mut done);
+    let answer = await_answer(context, key.pid, CLOSE_WAIT, &mut done);
     if !context.is_cancelled() {
         match answer {
             AnswerKind::Done => {
@@ -4178,6 +4306,7 @@ fn watch_close_body(context: WatchContext, window: WindowInfo, hides: bool) {
         }
     }
     context.remove_closing(key);
+    matches!(answer, AnswerKind::Done)
 }
 
 /// `DateTimeOffset.Now` 的毫秒值，left-behind 记录用。

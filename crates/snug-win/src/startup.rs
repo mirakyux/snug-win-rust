@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use snug_core::update::{MINIMIZED_ARG, STARTUP_DELAY, TASK_NAME, build_task_xml};
+use snug_core::{tr, trf};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HLOCAL, LocalFree, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
@@ -224,7 +225,9 @@ fn current_task(
         verify_task_acl(task, sid)?;
         let definition = unsafe { task.Definition() }.map_err(windows_error)?;
         if !check_definition(&definition, sid, Some(executable))? {
-            return Err(denied("登录启动任务的账户、触发器或启动命令不符"));
+            return Err(denied(tr!("登录启动任务的账户、触发器或启动命令不符",
+                "The startup task's account, trigger or command doesn't match.",
+                "ログオン時の起動タスクのアカウント、トリガー、またはコマンドが一致しません。")));
         }
     }
     Ok(task)
@@ -279,7 +282,9 @@ fn change_managed(enabled: bool, refresh: bool) -> io::Result<bool> {
         .unwrap_or_else(|error| error.into_inner());
     let caller = current_identity()?;
     if !caller.elevated() || caller.session_id() == 0 {
-        return Err(denied("请用当前登录账户的管理员权限修改登录启动设置"));
+        return Err(denied(tr!("请用当前登录账户的管理员权限修改登录启动设置",
+            "To change startup settings, run as administrator using the signed-in account.",
+            "自動起動の設定を変更するには、ログイン中のアカウントで管理者として実行してください。")));
     }
     let sid = caller.sid();
     let _com = Com::enter()?;
@@ -336,7 +341,8 @@ fn change_managed(enabled: bool, refresh: bool) -> io::Result<bool> {
     };
     let result = (|| {
         if created && current_task(&folder, sid, &executable)?.is_none() {
-            return Err(io::Error::other("未能确认登录启动任务已注册"));
+            return Err(io::Error::other(tr!("未能确认登录启动任务已注册",
+                "Couldn't verify startup task registration.", "起動タスクの登録を確認できませんでした。")));
         }
         if !already_enabled {
             unsafe { task.SetEnabled(VARIANT_TRUE) }.map_err(windows_error)?;
@@ -442,17 +448,23 @@ impl fmt::Display for StartupError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ExeMissing(path) => {
-                write!(f, "无法确定当前可执行文件路径（{path}）")
+                f.write_str(&trf!("无法确定当前可执行文件路径（{path}）",
+                    "Couldn't determine the current executable path ({path})", "実行ファイルのパスを確認できません（{path}）"))
             }
             Self::CreateFailed { code, output } => {
-                write!(f, "注册开机自启动任务失败（退出码 {code}）：{output}")
+                f.write_str(&trf!("注册开机自启动任务失败（退出码 {code}）：{output}",
+                    "Couldn't register the startup task (exit code {code}): {output}", "起動タスクの登録に失敗しました（終了コード {code}）：{output}"))
             }
             Self::DeleteFailed { output } => {
-                write!(f, "删除开机自启动任务失败：{output}")
+                f.write_str(&trf!("删除开机自启动任务失败：{output}",
+                    "Couldn't remove the startup task: {output}", "起動タスクの削除に失敗しました：{output}"))
             }
-            Self::Spawn(message) => write!(f, "无法启动 schtasks.exe：{message}"),
-            Self::Io(message) => write!(f, "读写自启动任务文件失败：{message}"),
-            Self::Managed(message) => write!(f, "更新受保护的登录启动任务失败：{message}"),
+            Self::Spawn(message) => f.write_str(&trf!("无法启动 schtasks.exe：{message}",
+                "Couldn't start schtasks.exe: {message}", "schtasks.exe を起動できません：{message}")),
+            Self::Io(message) => f.write_str(&trf!("读写自启动任务文件失败：{message}",
+                "Couldn't read or write the startup task file: {message}", "起動タスクファイルを読み書きできません：{message}")),
+            Self::Managed(message) => f.write_str(&trf!("更新受保护的登录启动任务失败：{message}",
+                "Couldn't update the protected startup task: {message}", "保護された起動タスクを更新できません：{message}")),
         }
     }
 }

@@ -1,6 +1,6 @@
 use super::super::{
-    phone_screen_mode_controls, screen_list_row, screen_resolution_editor, screen_spec_text,
-    AppConfig, RESOLUTION_PRESETS, ResolutionDraft, ScreenConfig, SettingsAction,
+    phone_screen_mode_controls, resolution_presets, screen_list_row, screen_name, screen_spec_text,
+    AppConfig, ResolutionDraft, ScreenConfig, SettingsAction,
     SettingsTab, SettingsWindow, egui,
 };
 use crate::theme::tokens;
@@ -13,7 +13,7 @@ impl SettingsWindow {
             if crate::mobile_library::library_icon_control(
                 ui,
                 egui::Id::unique(("settings", "desktop", "back-to-screens")),
-                "返回已配置屏幕",
+                tr!("返回已配置屏幕", "Back to your screens", "画面一覧に戻る"),
                 crate::mobile_library::Glyph::ArrowLeft,
                 palette,
                 egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
@@ -39,7 +39,7 @@ impl SettingsWindow {
             if crate::mobile_library::library_icon_control(
                 ui,
                 egui::Id::unique(("settings", "desktop", "back-to-screens")),
-                "返回已配置屏幕",
+                tr!("返回已配置屏幕", "Back to your screens", "画面一覧に戻る"),
                 crate::mobile_library::Glyph::ArrowLeft,
                 palette,
                 egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
@@ -52,7 +52,7 @@ impl SettingsWindow {
                 return;
             }
             ui.add_space(tokens::SPACE_S);
-            ui.heading(&screen.name);
+            ui.heading(screen_name(&screen.name));
             ui.label(
                 egui::RichText::new(format!(
                     "{} · {}",
@@ -74,7 +74,7 @@ impl SettingsWindow {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.label(
-                    egui::RichText::new("已配置屏幕")
+                    egui::RichText::new(tr!("已配置屏幕", "Your screens", "設定済みの画面"))
                         .size(tokens::FONT_SECTION)
                         .strong(),
                 );
@@ -85,7 +85,7 @@ impl SettingsWindow {
                     crate::mobile_library::library_icon_control(
                         ui,
                         egui::Id::unique(("settings", "desktop", "add-screen")),
-                        "添加屏幕",
+                        tr!("添加屏幕", "Add screen", "画面を追加"),
                         crate::mobile_library::Glyph::Plus,
                         palette,
                         egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
@@ -101,7 +101,7 @@ impl SettingsWindow {
                 if crate::mobile_library::library_icon_control(
                     ui,
                     egui::Id::unique(("settings", "desktop", "preview-screen")),
-                    "预览界面",
+                    tr!("预览界面", "Preview", "プレビュー"),
                     crate::mobile_library::Glyph::Eye,
                     palette,
                     egui::vec2(tokens::SETTINGS_ROW_TARGET, tokens::SETTINGS_ROW_TARGET),
@@ -115,7 +115,11 @@ impl SettingsWindow {
             },
         );
         if screens.is_empty() {
-            ui.label("还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。");
+            ui.label(tr!(
+                "还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。",
+                "Add a screen to set its orientation, resolution and remote display options.",
+                "画面を追加すると、画面ごとに向きや解像度、リモート表示を設定できます。",
+            ));
         }
         for screen in &screens {
             let screen_id = screen.id.clone();
@@ -161,7 +165,7 @@ impl SettingsWindow {
                                     if ui
                                         .add_sized(
                                             [82.0, tokens::SETTINGS_ROW_TARGET],
-                                            egui::Checkbox::new(&mut enabled, "启用"),
+                                            egui::Checkbox::new(&mut enabled, tr!("启用", "Enable", "有効")),
                                         )
                                         .changed()
                                     {
@@ -173,7 +177,7 @@ impl SettingsWindow {
                                     }
                                     if watching {
                                         ui.label(
-                                            egui::RichText::new("正在看")
+                                            egui::RichText::new(tr!("正在看", "Viewing", "表示中"))
                                                 .small()
                                                 .strong()
                                                 .color(ui.visuals().hyperlink_color),
@@ -189,7 +193,7 @@ impl SettingsWindow {
 
         ui.add_space(tokens::SPACE_S);
         ui.label(
-            egui::RichText::new("显示与运行状态")
+            egui::RichText::new(tr!("显示与运行状态", "Display & status", "表示と動作状況"))
                 .size(tokens::FONT_SECTION)
                 .strong(),
         );
@@ -201,13 +205,17 @@ impl SettingsWindow {
         });
 
         ui.add_space(tokens::SPACE_S);
-        ui.collapsing("Windows 专属显示行为", |ui| {
+        ui.collapsing(tr!("Windows 专属显示行为", "Windows display options", "Windows の表示オプション"), |ui| {
             self.editing_controls(ui);
             ui.label(egui::RichText::new(
-                "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。"
+                tr!(
+                    "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。",
+                    "These settings affect virtual displays, remote sessions and Windows display options. Each screen keeps its own orientation and resolution.",
+                    "仮想ディスプレイ、リモート接続、Windows の表示設定に適用します。画面ごとの向きと解像度は変わりません。",
+                )
             ).small().weak());
             ui.add_space(tokens::SPACE_S);
-            self.desktop_windows_behavior_controls(ui, cfg);
+            self.windows_behavior_controls(ui, cfg);
         });
         self.show_windows_primary_status(ui);
     }
@@ -218,59 +226,47 @@ impl SettingsWindow {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(egui::RichText::new(&self.status.status_summary).strong());
-                    if ui.button("虚拟屏投影").clicked() {
+                    if ui.button(tr!("虚拟屏投影", "Project screen", "仮想画面を投影")).clicked() {
                         self.actions.push(SettingsAction::OpenProjection);
                     }
                     if !cfg.use_uu_super_screen
                         && !self.status.pipe_available
-                        && ui.button("安装 / 修复驱动").clicked()
+                        && ui.button(tr!("安装 / 修复驱动", "Install or repair driver", "ドライバーをインストール・修復")).clicked()
                     {
                         self.actions.push(SettingsAction::InstallDriver);
                     }
                     if self.status.phone_screen_ready {
-                        if ui.button("收起手机屏").clicked() {
+                        if ui.button(tr!("收起手机屏", "Hide phone screen", "スマホ画面を隠す")).clicked() {
                             self.confirm_dismiss = true;
                         }
                     } else {
                         self.confirm_dismiss = false;
-                        if self.status.can_reenter && ui.button("重新进入手机屏").clicked() {
+                        if self.status.can_reenter && ui.button(tr!("重新进入手机屏", "Reopen phone screen", "スマホ画面を再表示")).clicked() {
                             self.actions.push(SettingsAction::ReenterScreen);
                         }
                     }
                 });
                 if !cfg.use_uu_super_screen && !self.status.pipe_available {
-                    ui.weak("虚拟显示器驱动未就绪。");
+                    ui.weak(tr!("虚拟显示器驱动未就绪。", "Virtual display driver not ready.", "仮想ディスプレイドライバーの準備ができていません。"));
                 }
                 if self.confirm_dismiss {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("收起手机屏并还原窗口？");
-                        if ui.button("确认收起").clicked() {
+                        ui.label(tr!(
+                            "收起手机屏并还原窗口？",
+                            "Hide the phone screen and restore its windows?",
+                            "スマホ画面を隠してウィンドウを元に戻しますか？",
+                        ));
+                        if ui.button(tr!("确认收起", "Hide", "隠す")).clicked() {
                             self.actions.push(SettingsAction::DismissScreen);
                             self.confirm_dismiss = false;
                         }
-                        if ui.button("取消").clicked() {
+                        if ui.button(tr!("取消", "Cancel", "キャンセル")).clicked() {
                             self.confirm_dismiss = false;
                         }
                     });
                 }
                 self.show_windows_display_scale(ui, cfg.use_uu_super_screen);
             });
-    }
-
-    fn desktop_windows_behavior_controls(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        if cfg.phone_screen_mode() == snug_core::PhoneScreenMode::Always {
-            ui.checkbox(
-                &mut cfg.keep_windows_between_sessions,
-                "远控断开后，将窗口留在当前虚拟屏",
-            );
-        }
-        ui.checkbox(&mut cfg.simultaneous_screens, "同时显示已启用的屏幕");
-        ui.checkbox(
-            &mut cfg.phone_safe_area,
-            "下次建屏时避让竖屏手机刘海和底部工具栏",
-        )
-        .on_hover_text("下次创建虚拟手机屏时生效，适用于实际远控画面。");
-        self.windows_primary_controls(ui, cfg);
     }
 
     fn desktop_edit_screen(
@@ -282,71 +278,39 @@ impl SettingsWindow {
         let id = screen.id.clone();
         let mut changed = false;
         ui.push_id(("desktop-screen-editor", &id), |ui| {
-            ui.label(egui::RichText::new("屏幕名称与识别").strong());
-            ui.horizontal_wrapped(|ui| {
-                ui.label("名称");
-                let name = ui.add(
-                    egui::TextEdit::singleline(&mut self.screen_name_draft).desired_width(180.0),
-                );
-                let trimmed = self.screen_name_draft.trim();
-                let enter =
-                    name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                let can_save = !trimmed.is_empty() && trimmed != screen.name;
-                if ui
-                    .add_enabled(can_save, egui::Button::new("保存名称"))
-                    .clicked()
-                    || can_save && enter
-                {
-                    screen.name = trimmed.to_string();
-                    changed = true;
-                }
-            });
+            ui.label(egui::RichText::new(tr!("屏幕名称与识别", "Screen identity", "画面の名前と識別")).strong());
+            changed |= ui.horizontal_wrapped(|ui| {
+                self.edit_screen_name(ui, &mut screen, true)
+            }).inner;
             changed |= self.edit_display_name(ui, cfg, &mut screen, true);
-            changed |= ui.checkbox(&mut screen.enabled, "启用这块屏").changed();
+            changed |= ui.checkbox(&mut screen.enabled, tr!("启用这块屏", "Enable this screen", "この画面を有効にする")).changed();
             ui.add_space(tokens::SPACE_M);
-            ui.label(egui::RichText::new("方向与使用模式").strong());
-            changed |= super::super::screen_behavior_controls(ui, &mut screen);
-            ui.add_space(tokens::SPACE_S);
-            ui.label(egui::RichText::new("设备型号").strong());
-            changed |= self.edit_model(ui, &mut screen);
-
-            let draft = self
-                .resolution_drafts
-                .entry(id.clone())
-                .or_insert_with(|| ResolutionDraft::from_screen(&screen));
-            changed |= screen_resolution_editor(
-                ui,
-                draft,
-                &mut screen,
-                self.status.failed_resolution_screens.contains(&id),
-                &mut self.actions,
-                &mut self.resolution_reset_notice,
-                tokens::SETTINGS_ROW_TARGET,
-                self.status.rustdesk_viewport,
-            );
+            self.edit_screen_options(ui, cfg, &mut screen, changed, tokens::SETTINGS_ROW_TARGET);
         });
-        if changed {
-            *cfg = cfg.with_screen_updated(&id, |_| screen.clone());
-        }
         Self::add_other_direction(ui, cfg, &screen);
 
         ui.add_space(tokens::SPACE_XS);
         if self.confirm_delete {
-            ui.label("删除这块屏？屏幕会撤除，应用窗口归位。");
+            ui.label(tr!(
+                "删除这块屏？屏幕会撤除，应用窗口归位。",
+                "Remove this screen? Its windows will return to their original screens.",
+                "この画面を削除しますか？ウィンドウは元の位置に戻ります。",
+            ));
             ui.horizontal_wrapped(|ui| {
-                if ui.button("确认删除").clicked() {
-                    *cfg = cfg.with_screen_removed(&id);
-                    self.resolution_drafts.remove(&id);
-                    self.screen_detail = None;
-                    self.confirm_delete = false;
+                if ui.button(tr!("确认删除", "Remove", "削除する")).clicked() {
+                    self.remove_screen(cfg, &id);
                 }
-                if ui.button("取消").clicked() {
+                if ui.button(tr!("取消", "Cancel", "キャンセル")).clicked() {
                     self.confirm_delete = false;
                 }
             });
         } else if ui
-            .button(egui::RichText::new("删除这块屏").color(ui.visuals().error_fg_color))
-            .on_hover_text("撤除这块虚拟屏并尝试归还屏幕上的窗口")
+            .button(egui::RichText::new(tr!("删除这块屏", "Remove screen", "この画面を削除")).color(ui.visuals().error_fg_color))
+            .on_hover_text(tr!(
+                "撤除这块虚拟屏并尝试归还屏幕上的窗口",
+                "Remove this virtual screen and try to restore its windows",
+                "仮想画面を削除してウィンドウを元に戻す",
+            ))
             .clicked()
         {
             self.confirm_delete = true;
@@ -354,10 +318,10 @@ impl SettingsWindow {
     }
 
     fn desktop_add_screen(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
-        ui.heading("添加屏幕");
+        ui.heading(tr!("添加屏幕", "Add screen", "画面を追加"));
         let previous_kind = self.new_screen_kind;
         ui.horizontal_wrapped(|ui| {
-            ui.label("设备");
+            ui.label(tr!("设备", "Device", "デバイス"));
             egui::ComboBox::from_id_salt("desktop-new-device")
                 .selected_text(self.new_screen_kind.display_name())
                 .show_ui(ui, |ui| {
@@ -368,31 +332,19 @@ impl SettingsWindow {
         });
         self.sync_new_screen_kind(previous_kind);
         ui.horizontal_wrapped(|ui| {
-            ui.label("名称");
+            ui.label(tr!("名称", "Name", "名前"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_screen_name)
                     .desired_width(180.0)
-                    .hint_text("可选"),
+                    .hint_text(tr!("可选", "Optional", "任意")),
             );
         });
         let display_name = self.new_display_name_field(ui, cfg, true);
         desktop_resolution(ui, &mut self.new_screen_resolution);
         self.new_model_controls(ui, tokens::SETTINGS_ROW_TARGET);
-        let resolution = self.new_screen_resolution.resolution();
-        let count = cfg.effective_screens().len();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    count < ScreenConfig::LIMIT && resolution.is_some() && display_name.is_ok(),
-                    egui::Button::new("确认添加"),
-                )
-                .clicked()
-                && let Some(resolution) = resolution
-                && let Ok(display_name) = display_name
-            {
-                self.add_screen_from_draft(cfg, resolution, display_name);
-            }
-            if ui.button("取消").clicked() {
+            self.confirm_add_screen(ui, cfg, display_name, egui::Button::new(tr!("确认添加", "Add", "追加する")));
+            if ui.button(tr!("取消", "Cancel", "キャンセル")).clicked() {
                 self.select_tab(SettingsTab::Screens);
             }
         });
@@ -401,31 +353,35 @@ impl SettingsWindow {
 
 fn desktop_resolution(ui: &mut egui::Ui, draft: &mut ResolutionDraft) {
     ui.horizontal_wrapped(|ui| {
-        ui.label("分辨率");
+        ui.label(tr!("分辨率", "Resolution", "解像度"));
         egui::ComboBox::from_id_salt("desktop-resolution")
             .selected_text(draft.label())
             .show_ui(ui, |ui| {
-                for (index, &(_, _, label)) in RESOLUTION_PRESETS.iter().enumerate() {
+                for (index, &(_, _, label)) in resolution_presets().iter().enumerate() {
                     if ui.selectable_label(draft.label() == label, label).clicked() {
                         draft.select_preset(index);
                     }
                 }
-                if ui.selectable_label(draft.custom, "自定义").clicked() {
+                if ui.selectable_label(draft.custom, tr!("自定义", "Custom", "カスタム")).clicked() {
                     draft.custom = true;
                 }
             });
     });
     if draft.custom {
         ui.horizontal_wrapped(|ui| {
-            ui.label("宽");
+            ui.label(tr!("宽", "Width", "幅"));
             ui.add(egui::TextEdit::singleline(&mut draft.width).desired_width(65.0));
-            ui.label("高");
+            ui.label(tr!("高", "Height", "高さ"));
             ui.add(egui::TextEdit::singleline(&mut draft.height).desired_width(65.0));
         });
         if draft.resolution().is_none() {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                "宽高须为 320–8192 之间的偶数。",
+                tr!(
+                    "宽高须为 320–8192 之间的偶数。",
+                    "Use even numbers from 320 to 8192 for both dimensions.",
+                    "幅と高さには320～8192の偶数を入力してください。",
+                ),
             );
         }
     }

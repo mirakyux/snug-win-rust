@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::desk::engine::{Desk, DeskEvents, DeskOptions};
 use crate::desk::model::{DeskGone, DeskState};
 use crate::desk::services::{
-    AppControl, CancelToken, PhoneDisplays, PhoneScreenErrorKind, PhoneScreenException, Timeline,
+    AppControl, CancelToken, LayoutRepair, PhoneDisplays, PhoneScreenErrorKind, PhoneScreenException, Timeline,
     WindowControl, WindowLook,
 };
 use crate::desk::set::{DeskSet, DeskSetEvents, DeskSetOptions};
@@ -51,6 +51,8 @@ impl Timeline for FakeTimeline {
     }
 }
 
+type LayoutHook = Box<dyn FnOnce(&FakeDisplays, &dyn Fn()) -> bool + Send>;
+
 /// 假显示器服务，对应 C# `FakeDisplays`。
 pub struct FakeDisplays {
     active: Mutex<Option<u32>>,
@@ -70,6 +72,7 @@ pub struct FakeDisplays {
     keep_online_after_retire: AtomicBool,
     mode_sets: Mutex<Vec<(u32, DisplayModeInfo, bool)>>,
     drift_on_create: Mutex<Option<(u32, DisplayModeInfo)>>,
+    layout_hook: Mutex<Option<LayoutHook>>,
 }
 
 impl Default for FakeDisplays {
@@ -92,6 +95,7 @@ impl Default for FakeDisplays {
             keep_online_after_retire: AtomicBool::new(false),
             mode_sets: Mutex::new(Vec::new()),
             drift_on_create: Mutex::new(None),
+            layout_hook: Mutex::new(None),
         }
     }
 }
@@ -151,12 +155,22 @@ impl FakeDisplays {
         self.mode_sets.lock().expect("mode sets").clone()
     }
 
+    pub fn on_next_layout(&self, hook: impl FnOnce(&Self, &dyn Fn()) -> bool + Send + 'static) {
+        *self.layout_hook.lock().expect("layout hook") = Some(Box::new(hook));
+    }
+
+    fn take_layout_repair(&self) -> Option<LayoutRepair<'_>> {
+        let hook = self.layout_hook.lock().expect("layout hook").take()?;
+        Some(Box::new(move |notify| hook(self, notify)))
+    }
+
     /// 登记一块"别的屏"，返回它原来的模式。
     pub fn push_other_display(&self, display_id: u32, friendly_name: &str) -> DisplayModeInfo {
         let mode =
             DisplayModeInfo { width: 1920, height: 1080, refresh_rate: 60.0, dpi_scale_percent: 100 };
         self.others.lock().expect("others").push(OtherDisplay {
             display_id,
+            physical_path: format!("DISPLAY#{display_id}"),
             device_name: format!("\\\\.\\DISPLAY{display_id}"),
             friendly_name: friendly_name.to_string(),
             mode,
@@ -185,6 +199,19 @@ impl FakeDisplays {
 }
 
 impl PhoneDisplays for FakeDisplays {
+    fn create_with_layout(
+        &self,
+        fit: ScreenFit,
+        name: &str,
+    ) -> Result<(u32, Option<LayoutRepair<'_>>), PhoneScreenException> {
+        let repair = self.take_layout_repair();
+        self.create_named(fit, name).map(|id| (id, repair))
+    }
+
+    fn retire_with_layout(&self, display_id: u32) -> (bool, Option<LayoutRepair<'_>>) {
+        (self.retire(display_id), self.take_layout_repair())
+    }
+
     fn create_named(&self, fit: ScreenFit, name: &str) -> Result<u32, PhoneScreenException> {
         self.create_names.lock().expect("create names").push(name.to_string());
         self.create(fit)
@@ -305,7 +332,8 @@ impl PhoneDisplays for FakeDisplays {
         self.others.lock().expect("others").clone()
     }
 
-    fn set_mode(&self, display_id: u32, mode: DisplayModeInfo, permanently: bool) {
+    fn set_mode(&self, saved: &OtherDisplay, permanently: bool) {
+        let (display_id, mode) = (saved.display_id, saved.mode);
         self.mode_sets.lock().expect("mode sets").push((display_id, mode, permanently));
         if let Some(other) = self
             .others
@@ -325,6 +353,7 @@ type LookHook = Arc<dyn Fn(WindowKey) + Send + Sync>;
 
 /// 假窗口服务，对应 C# `FakeWindows`（并补上 C# 测试里没用到的"列出窗口"能力）。
 pub struct FakeWindows {
+    pub foreground: Mutex<Option<WindowKey>>,
     frames: Mutex<HashMap<WindowKey, Rect>>,
     pub withdrawn: Mutex<HashSet<WindowKey>>,
     pub editing: Mutex<Option<WindowKey>>,
@@ -349,6 +378,7 @@ pub struct FakeWindows {
 impl Default for FakeWindows {
     fn default() -> Self {
         Self {
+            foreground: Mutex::new(None),
             frames: Mutex::new(HashMap::new()),
             withdrawn: Mutex::new(HashSet::new()),
             editing: Mutex::new(None),
@@ -461,6 +491,10 @@ impl FakeWindows {
 }
 
 impl WindowControl for FakeWindows {
+    fn foreground_window(&self) -> Option<WindowKey> { *self.foreground.lock().unwrap() }
+    fn top_level_windows(&self, pid: i32) -> Option<Vec<WindowKey>> {
+        Some(self.frames.lock().unwrap().keys().copied().filter(|key| key.pid == pid).collect())
+    }
     fn process_start_stamp(&self, pid: i32) -> Option<u64> { Some(pid as u64) }
     fn focused_text_input(&self, key: WindowKey) -> bool { *self.editing.lock().unwrap() == Some(key) }
 
@@ -975,7 +1009,7 @@ impl PhoneDisplays for FakeMultiDisplays {
         Vec::new()
     }
 
-    fn set_mode(&self, _display_id: u32, _mode: DisplayModeInfo, _permanently: bool) {}
+    fn set_mode(&self, _saved: &OtherDisplay, _permanently: bool) {}
 }
 
 /// 多屏测试脚手架：一套假平台 + 临时目录 + 一个 [`DeskSet`]。

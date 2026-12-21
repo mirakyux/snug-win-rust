@@ -30,18 +30,50 @@ enum Event {
 impl Event {
     fn label(&self) -> String {
         match self {
-            Self::SnugStart => "Snug 已识别连入".into(),
-            Self::SnugStop => "Snug 已识别断开".into(),
-            Self::Restart => "Snug 日志启动".into(),
-            Self::ExternalStart => "被控端记录开始共享".into(),
-            Self::ExternalStop => "被控端记录停止共享或重新初始化".into(),
-            Self::Unknown => "被控端记录中断，状态待确认".into(),
-            Self::UuControllers(n) => format!("UU 自身的被控列表有 {n} 个控制端（Snug 当时采样）"),
-            Self::StreamFile => "UU 推流日志有写入，仅作为心跳".into(),
-            Self::Registered(name, available) => format!("CrossDesk 枚举 {name}，可用={available}"),
-            Self::CrossTarget(slot) => format!("CrossDesk 捕获器选择的屏幕索引 {slot}"),
-            Self::UuTarget(Some(id)) => format!("UU 捕获的 Windows 显示器 ID {id}"),
-            Self::UuTarget(None) => "UU 捕获目标无法确认".into(),
+            Self::SnugStart => tr!("Snug 已识别连入", "Snug detected a connection", "Snug が接続を検出").into(),
+            Self::SnugStop => tr!("Snug 已识别断开", "Snug detected a disconnection", "Snug が切断を検出").into(),
+            Self::Restart => tr!("Snug 日志启动", "Snug started logging", "Snug のログ記録を開始").into(),
+            Self::ExternalStart => tr!(
+                "被控端记录开始共享", "Host logged the start of sharing", "ホストが画面共有の開始を記録"
+            ).into(),
+            Self::ExternalStop => tr!(
+                "被控端记录停止共享或重新初始化",
+                "Host logged the end of sharing or reinitialization",
+                "ホストが画面共有の終了または再初期化を記録"
+            ).into(),
+            Self::Unknown => tr!(
+                "被控端记录中断，状态待确认",
+                "Host log interrupted, status unknown",
+                "ホストの記録が途切れたため、状態は不明"
+            ).into(),
+            Self::UuControllers(n) => trf!(
+                "UU 自身的被控列表有 {n} 个控制端（Snug 当时采样）",
+                "Connected devices in UU’s controller list: {n} (sampled by Snug)",
+                "UU の一覧に接続元が {n} 台（Snug が当時取得した情報）"
+            ),
+            Self::StreamFile => tr!(
+                "UU 推流日志有写入，仅作为心跳",
+                "UU stream log updated (heartbeat only)",
+                "UU の配信ログを更新（動作確認の参考情報のみ）"
+            ).into(),
+            Self::Registered(name, available) => trf!(
+                "CrossDesk 枚举 {name}，可用={available}",
+                "CrossDesk listed {name}, available={available}",
+                "CrossDesk が {name} を列挙、利用可能={available}"
+            ),
+            Self::CrossTarget(slot) => trf!(
+                "CrossDesk 捕获器选择的屏幕索引 {slot}",
+                "CrossDesk capture selected display index {slot}",
+                "CrossDesk のキャプチャで選択した画面のインデックス {slot}"
+            ),
+            Self::UuTarget(Some(id)) => trf!(
+                "UU 捕获的 Windows 显示器 ID {id}",
+                "UU captured Windows display ID {id}",
+                "UU がキャプチャした Windows ディスプレイ ID {id}"
+            ),
+            Self::UuTarget(None) => tr!(
+                "UU 捕获目标无法确认", "UU capture target unconfirmed", "UU のキャプチャ対象は未確認"
+            ).into(),
         }
     }
 }
@@ -113,7 +145,7 @@ fn snug_event(remote: Remote, msg: &str) -> Option<Event> {
         },
         Remote::AskLink | Remote::Sunlogin | Remote::RustDesk | Remote::ToDesk => {
             let (name, action) = msg.split_once('：')?;
-            if name != remote.name() {
+            if name != remote.log_name() {
                 return None;
             }
             match action {
@@ -307,25 +339,35 @@ pub(super) fn write(remote: Remote, detailed: bool, out: &mut impl Write) -> io:
     history.events.sort();
     history.events.dedup();
     history.app_samples.sort_unstable();
-    writeln!(
-        out,
+    write_summary(&history, detailed, out)
+}
+
+fn write_summary(history: &History, detailed: bool, out: &mut impl Write) -> io::Result<bool> {
+    writeln!(out, "{}", trf!(
         "\n历史诊断（最近 72 小时，时间为 UTC），Snug 日志 {} 个，外部文件 {} 个。",
+        "\nHistory (last 72 hours, UTC): Snug logs: {}, external files: {}.",
+        "\n過去 72 時間の診断履歴（UTC）：Snug ログ {} 件、外部ファイル {} 件。",
         history.app_files, history.source_files
-    )?;
+    ))?;
     if history.truncated {
-        writeln!(out, "大文件仅核对末尾 1 MiB，较早记录可能缺失。")?;
+        writeln!(out, "{}", tr!(
+            "大文件仅核对末尾 1 MiB，较早记录可能缺失。",
+            "Only the last 1 MiB of large files was checked. Earlier entries may be missing.",
+            "大きなファイルは末尾の 1 MiB のみを確認したため、古い記録が含まれていない可能性があります。"
+        ))?;
     }
-    let counts = correlate(&history);
-    writeln!(
-        out,
+    let counts = correlate(history);
+    writeln!(out, "{}", trf!(
         "有连入证据的会话：已识别 {}，疑似漏判 {}，缺少同期记录 {}。",
+        "Sessions with connection evidence: detected: {}, possibly missed: {}, insufficient log coverage: {}.",
+        "接続の記録があるセッション：検出 {} 件、見逃しの可能性 {} 件、同時刻の記録不足 {} 件。",
         counts.matched,
         counts.missed.len(),
         counts.unknown.len()
-    )?;
+    ))?;
     for (group, label) in [
-        (&counts.missed, "疑似漏判"),
-        (&counts.unknown, "缺少同期记录"),
+        (&counts.missed, tr!("疑似漏判", "Possibly missed", "見逃しの可能性")),
+        (&counts.unknown, tr!("缺少同期记录", "Insufficient log coverage", "同時刻の記録不足")),
     ] {
         for t in group.iter().rev().take(if detailed { 150 } else { 8 }) {
             writeln!(out, "  {}  {label}", format_iso8601(*t))?;
@@ -336,14 +378,22 @@ pub(super) fn write(remote: Remote, detailed: bool, out: &mut impl Write) -> io:
         .iter()
         .any(|(_, e)| matches!(e, Event::CrossTarget(_) | Event::UuTarget(Some(_))));
     if !targets {
-        writeln!(out, "所选推流目标无法从保留记录确认。")?;
+        writeln!(out, "{}", tr!(
+            "所选推流目标无法从保留记录确认。",
+            "The available records do not confirm which display was streamed.",
+            "保存された記録からは配信対象の画面を確認できません。"
+        ))?;
     }
     if !history
         .events
         .iter()
         .any(|(_, e)| matches!(e, Event::ExternalStart | Event::UuControllers(1..)))
     {
-        writeln!(out, "缺少可确认连入的独立信号，无法判定期间是否漏识别。")?;
+        writeln!(out, "{}", tr!(
+            "缺少可确认连入的独立信号，无法判定期间是否漏识别。",
+            "No independent connection evidence is available to check for missed sessions.",
+            "接続を裏付ける独立した情報がないため、見逃しの有無を判定できません。"
+        ))?;
     }
     let limit = if detailed { 300 } else { 12 };
     let relevant: Vec<_> = history
@@ -351,12 +401,13 @@ pub(super) fn write(remote: Remote, detailed: bool, out: &mut impl Write) -> io:
         .iter()
         .filter(|(_, e)| detailed || !matches!(e, Event::Restart | Event::UuControllers(0)))
         .collect();
-    writeln!(
-        out,
+    writeln!(out, "{}", trf!(
         "最近记录（{} / {}）",
+        "Recent events ({} / {})",
+        "最近の記録（{} / {}）",
         relevant.len().min(limit),
         relevant.len()
-    )?;
+    ))?;
     for (at, event) in relevant.iter().skip(relevant.len().saturating_sub(limit)) {
         writeln!(out, "  {}  {}", format_iso8601(*at), event.label())?;
     }
@@ -372,6 +423,33 @@ pub(super) fn write(remote: Remote, detailed: bool, out: &mut impl Write) -> io:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_language_does_not_change_log_parsing_or_evidence() {
+        use snug_core::i18n::{Language, with_language};
+        for (language, title, event, app) in [
+            (Language::English, "History (last 72 hours, UTC)", "Snug detected a connection", "AskLink"),
+            (Language::Japanese, "過去 72 時間の診断履歴（UTC）", "Snug が接続を検出", "AskLink"),
+            (Language::Chinese, "历史诊断（最近 72 小时，时间为 UTC）", "Snug 已识别连入", "连连控"),
+        ] {
+            with_language(language, || {
+                assert_eq!(Remote::AskLink.display_name(), app);
+                let parsed = snug_event(Remote::AskLink, "连连控：检测到被控桌面会话").unwrap();
+                assert_eq!(parsed, Event::SnugStart);
+                assert_eq!(snug_event(Remote::Sunlogin, "向日葵：本次远程会话结束"), Some(Event::SnugStop));
+                assert!(snug_event(Remote::AskLink, "连连控：检测到被控桌面会话 private").is_none());
+                let history = History {
+                    events: vec![(1, parsed), (2, Event::UuTarget(Some(42)))],
+                    ..Default::default()
+                };
+                let mut out = Vec::new();
+                assert!(write_summary(&history, false, &mut out).unwrap());
+                let output = String::from_utf8(out).unwrap();
+                assert!(output.contains(title) && output.contains(event) && output.contains("ID 42"));
+            });
+        }
+    }
+
     #[test]
     fn positive_evidence_needs_coverage_to_call_a_miss_and_targets_are_private() {
         let mut h = History::default();

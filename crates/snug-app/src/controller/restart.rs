@@ -6,7 +6,7 @@ pub(crate) type Host = (u32, String);
 #[derive(Default)]
 pub(crate) struct Restart {
     pub offered: Option<Host>,
-    pub status: Option<String>,
+    result: Option<Result<(), String>>,
     pub requested: Option<Host>,
     running: bool,
     attempted_layout: Option<Vec<(String, u32)>>,
@@ -39,16 +39,35 @@ impl Restart {
         }
         self.attempted_layout = Some(layout);
         self.running = true;
-        self.status = Some("正在重启 CrossDesk 被控端…".into());
+        self.result = None;
         self.offered.take()
     }
 
     fn finish(&mut self, result: Result<(), String>) {
         self.running = false;
-        self.status = Some(match result {
-            Ok(()) => "CrossDesk 被控端已重启，可重新连接并选屏。".into(),
-            Err(error) => format!("CrossDesk 重启未完成：{error}"),
-        });
+        self.result = Some(result);
+    }
+
+    pub fn status(&self) -> Option<String> {
+        if self.running {
+            return Some(tr!(
+                "正在重启 CrossDesk 被控端…",
+                "Restarting the CrossDesk host…",
+                "CrossDesk ホストを再起動しています…"
+            ).into());
+        }
+        Some(match self.result.as_ref()? {
+            Ok(()) => tr!(
+                "CrossDesk 被控端已重启，可重新连接并选屏。",
+                "CrossDesk restarted. Reconnect and select a display.",
+                "CrossDesk ホストを再起動しました。再接続して画面を選択してください。"
+            ).into(),
+            Err(error) => trf!(
+                "CrossDesk 重启未完成：{error}",
+                "Could not restart CrossDesk: {error}",
+                "CrossDesk の再起動に失敗しました：{error}"
+            ),
+        })
     }
 
     pub fn launch(state: &Arc<Mutex<Self>>, host: Host) {
@@ -59,7 +78,7 @@ impl Restart {
                 let result = snug_win::crossdesk::restart::restart_idle_host(&host);
                 let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
                 state.finish(result);
-                if let Some(message) = &state.status {
+                if let Some(message) = state.status() {
                     crate::info!("{message}");
                 }
             })

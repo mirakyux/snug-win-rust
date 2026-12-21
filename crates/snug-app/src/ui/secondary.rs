@@ -42,7 +42,7 @@ pub(super) fn viewport_id(screen_id: &str) -> egui::ViewportId {
 
 fn viewport_for(screen_id: &str) -> (egui::ViewportId, String, egui::ViewportBuilder) {
     let viewport = viewport_id(screen_id);
-    let title = format!("Snug 屏幕 {:016x}", viewport.0.value());
+    let title = trf!("Snug 屏幕 {:016x}", "Snug Display {:016x}", "Snug 画面 {:016x}", viewport.0.value());
     let builder = egui::ViewportBuilder::default()
         .with_title(&title)
         .with_taskbar(false)

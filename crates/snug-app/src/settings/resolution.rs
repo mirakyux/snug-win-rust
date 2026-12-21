@@ -12,11 +12,11 @@ pub(super) fn remote_controls(
         return;
     }
     ui.push_id(("fit-remote", &screen.id), |ui| {
-        ui.label("适配远控");
+        ui.label(tr!("适配远控", "Fit to remote client", "リモートアプリに合わせる"));
         egui::ComboBox::from_id_salt("profile")
-            .selected_text(draft.fit_remote.map_or("保留当前比例", FitRemote::name))
+            .selected_text(draft.fit_remote.map_or(tr!("保留当前比例", "Keep current ratio", "現在の比率を維持"), FitRemote::name))
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut draft.fit_remote, None, "保留当前比例");
+                ui.selectable_value(&mut draft.fit_remote, None, tr!("保留当前比例", "Keep current ratio", "現在の比率を維持"));
                 for remote in FitRemote::ALL {
                     ui.selectable_value(&mut draft.fit_remote, Some(remote), remote.name());
                 }
@@ -27,14 +27,18 @@ pub(super) fn remote_controls(
         if ui
             .add_enabled(
                 proposed.is_some(),
-                egui::Button::new("按远控比例填入").min_size(egui::vec2(144., 44.)),
+                egui::Button::new(tr!("按远控比例填入", "Use remote aspect ratio", "リモートの比率を入力")).min_size(egui::vec2(144., 44.)),
             )
             .clicked()
             && let Some(size) = proposed
         {
             draft.fill_size(size);
         }
-        ui.weak("按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。");
+        ui.weak(tr!(
+            "按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。",
+            "Leave room for the toolbar while keeping the same short-edge resolution. Select Apply to use this size.",
+            "機種に合わせてツールバーの領域を確保し、短辺の解像度を維持します。「適用」で反映します。",
+        ));
         if draft.fit_remote == Some(FitRemote::RustDesk) {
             let canvas = rustdesk_viewport.and_then(|(width, height)| {
                 let size = ScreenResolution {
@@ -46,7 +50,7 @@ pub(super) fn remote_controls(
             if ui
                 .add_enabled(
                     canvas.is_some(),
-                    egui::Button::new("使用当前 RustDesk 画布").min_size(egui::vec2(192., 44.)),
+                    egui::Button::new(tr!("使用当前 RustDesk 画布", "Use current RustDesk canvas", "現在の RustDesk キャンバスを使う")).min_size(egui::vec2(192., 44.)),
                 )
                 .clicked()
                 && let Some(size) = canvas
@@ -54,7 +58,11 @@ pub(super) fn remote_controls(
                 draft.fill_size(size);
             }
             if canvas.is_none() {
-                ui.weak("尚未读取到控制端画布；需启用 RustDesk 检测并使用支持画布协议的版本。");
+                ui.weak(tr!(
+                    "尚未读取到控制端画布；需启用 RustDesk 检测并使用支持画布协议的版本。",
+                    "No canvas detected. Enable RustDesk detection and use a client that supports the canvas protocol.",
+                    "キャンバスを検出できません。RustDesk の検出を有効にし、キャンバスプロトコル対応版をお使いください。",
+                ));
             }
         }
     });
@@ -122,9 +130,9 @@ pub(super) fn clarity_controls(
         return;
     }
     ui.push_id(("clarity", &screen.id), |ui| {
-        ui.collapsing("调整清晰度", |ui| {
+        ui.collapsing(tr!("调整清晰度", "Adjust clarity", "鮮明さを調整"), |ui| {
             let Some(mut current) = draft.resolution() else {
-                ui.label("请先填写有效的宽高。");
+                ui.label(tr!("请先填写有效的宽高。", "Enter a valid width and height first.", "先に有効な幅と高さを入力してください。"));
                 return;
             };
             if current.width != current.height {
@@ -148,7 +156,7 @@ pub(super) fn clarity_controls(
             let native = panel_pixels(&screen.device).and_then(|panel| sharpest(basis, panel));
             let sizes = steps(basis, current, native);
             let mut index = sizes.iter().position(|size| *size == current).unwrap_or(0);
-            let label = ui.label("固定比例调节");
+            let label = ui.label(tr!("固定比例调节", "Scale at a fixed ratio", "比率を固定して調整"));
             ui.spacing_mut().slider_width = ui.available_width().clamp(40.0, 320.0);
             let slider = egui::Slider::new(&mut index, 0..=sizes.len() - 1)
                 .integer()
@@ -159,7 +167,7 @@ pub(super) fn clarity_controls(
                 draft.scale_basis = Some((basis, current));
             }
             if let Some(native) = native {
-                let button = format!("最清晰 · {} × {}（按机型）", native.width, native.height);
+                let button = trf!("最清晰 · {} × {}（按机型）", "Sharpest · {} × {} (device)", "最高画質 · {} × {}（機種別）", native.width, native.height);
                 let response = ui
                     .add_sized(
                         [ui.available_width(), super::tokens::TOUCH_TARGET],
@@ -171,7 +179,7 @@ pub(super) fn clarity_controls(
                     draft.scale_basis = Some((basis, current));
                 }
             }
-            ui.label(format!("预览 {} × {}", current.width, current.height));
+            ui.label(trf!("预览 {} × {}", "Preview: {} × {}", "プレビュー {} × {}", current.width, current.height));
             preview(ui, current);
         });
     });

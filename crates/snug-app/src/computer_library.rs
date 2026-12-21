@@ -1,11 +1,13 @@
 use eframe::egui;
 use snug_core::Rect;
 use snug_core::apps::AppAction;
-use snug_core::desk::{DeskNotice, DeskState, DeskWorkKind};
+use snug_core::desk::{DeskNotice, DeskState};
 use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
 use std::collections::HashSet;
 
-use crate::library::{Library, LibraryView};
+use crate::library::{
+    Library, LibraryView, not_open_label, other_apps_heading, pinned_heading, tab_labels, work_status,
+};
 use crate::mobile_library::{Glyph, LibraryAction, library_icon_control, notice_row};
 use crate::theme::{self, Palette, tokens};
 
@@ -53,9 +55,9 @@ fn pin_context_menu(
 
 fn pin_label(library: &Library, app: &AppInfo) -> &'static str {
     if library.is_pinned(&app.app_id) {
-        "取消置顶"
+        tr!("取消置顶", "Unpin", "ピン留めを外す")
     } else {
-        "置顶"
+        tr!("置顶", "Pin", "ピン留め")
     }
 }
 
@@ -191,18 +193,25 @@ impl<'a> Row<'a> {
                 detail.push(
                     library
                         .location(window.key)
-                        .map_or("屏幕未知", |(_, name)| name),
+                        .map_or(tr!("屏幕未知", "Unknown display", "画面不明"), |(_, name)| {
+                            snug_core::i18n::screen_name(name)
+                        }),
                 );
             }
             if window.minimized {
-                detail.push("已最小化");
+                detail.push(tr!("已最小化", "Minimized", "最小化"));
             }
-            (label, if self.here { "切换" } else { "移至此屏" })
+            let verb = if self.here {
+                tr!("切换", "Switch", "切り替え")
+            } else {
+                tr!("移至此屏", "Move here", "ここに移動")
+            };
+            (label, verb)
         } else {
-            (self.app.name.as_str(), "打开")
+            (self.app.name.as_str(), tr!("打开", "Open", "開く"))
         };
         if library.is_pinned(&self.app.app_id) {
-            detail.push("已置顶");
+            detail.push(tr!("已置顶", "Pinned", "ピン留め中"));
         }
         (label, detail.join(" · "), verb)
     }
@@ -443,7 +452,7 @@ impl DesktopContent<'_> {
                 && library_icon_control(
                     ui,
                     restore_control_id(key),
-                    "还原窗口",
+                    tr!("还原窗口", "Restore window", "元の位置に戻す"),
                     Glyph::Restore,
                     self.palette,
                     egui::Vec2::splat(tokens::DESKTOP_TARGET),
@@ -480,7 +489,7 @@ impl DesktopContent<'_> {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             ui.is_enabled() && !self.preview,
-                            format!("{}{}", app.name, if running { "，运行中" } else { "" }),
+                            format!("{}{}", app.name, if running { tr!("，运行中", ", running", "、起動中") } else { "" }),
                         )
                     });
                     item_surface(ui, &response, false, palette);
@@ -641,7 +650,7 @@ fn desktop_header_switches_the_displayed_screen_only_outside_preview() {
 #[cfg(test)]
 mod pin_context_menu_tests {
     use super::*;
-    use snug_core::desk::DeskWork;
+    use snug_core::desk::{DeskWork, DeskWorkKind};
     use snug_core::windows::RunningApp;
 
     fn fixture() -> (egui::Context, ComputerLibrary, Library) {
@@ -903,6 +912,33 @@ mod pin_context_menu_tests {
             egui::PointerButton::Secondary,
         );
         frame_output(ctx, dock, library, preview, Vec::new()).1
+    }
+
+    #[test]
+    fn localized_desktop_rows_move_the_original_window() {
+        use snug_core::i18n::{Language, with_language};
+
+        let (ctx, mut dock, mut library) = fixture_with_window();
+        for (language, verb) in [(Language::English, "Move here"), (Language::Japanese, "ここに移動")] {
+            with_language(language, || {
+                dock.expanded = true;
+                let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
+                let pos = text_rect(&output, verb).expect("localized move action").center();
+                let (request, _) = pointer_click(
+                    &ctx,
+                    &mut dock,
+                    &mut library,
+                    false,
+                    pos,
+                    egui::PointerButton::Primary,
+                );
+                assert!(matches!(
+                    request,
+                    Some(ComputerAction::Library(LibraryAction::App(AppAction::Pull(window))))
+                        if window == library.running()[0].windows[0]
+                ));
+            });
+        }
     }
 
     #[test]
@@ -1727,14 +1763,22 @@ impl ComputerLibrary {
         }
         let mut action = None;
         let busy = work.is_some();
-        egui::CentralPanel::default().show(ui, |ui| {
+        let mut panel = egui::CentralPanel::default();
+        if !self.expanded {
+            panel = panel.frame(egui::Frame::central_panel(ui.style()).inner_margin(0.0));
+        }
+        panel.show(ui, |ui| {
             crate::theme::compact_controls(ui);
             let palette = crate::theme::palette(ui.visuals().dark_mode);
             if !self.expanded {
                 self.hide();
+                ui.spacing_mut().button_padding.x = 0.0;
                 if ui
-                    .add_sized(ui.available_size(), egui::Button::new("应用\n资源库"))
-                    .on_hover_text("打开电脑屏 App 资源库")
+                    .add_sized(
+                        ui.available_size(),
+                        egui::Button::new(tr!("应用\n资源库", "Apps", "ア\nプ\nリ")),
+                    )
+                    .on_hover_text(tr!("打开电脑屏 App 资源库", "Open app library", "アプリライブラリを開く"))
                     .clicked()
                 {
                     self.expanded = true;
@@ -1755,8 +1799,12 @@ impl ComputerLibrary {
             }
             let enabled = !busy && !preview;
             let switch = |ui: &mut egui::Ui| {
-                ui.add_enabled(enabled, egui::Button::new("切换到触摸模式"))
-                    .on_hover_text("先归还此屏上的窗口，再切换到触摸模式。")
+                ui.add_enabled(enabled, egui::Button::new(tr!("切换到触摸模式", "Touch mode", "タッチモードへ")))
+                    .on_hover_text(tr!(
+                        "先归还此屏上的窗口，再切换到触摸模式。",
+                        "Restore windows on this display, then switch to touch mode.",
+                        "この画面のウィンドウを元の位置に戻してから、タッチモードに切り替えます。",
+                    ))
                     .clicked()
             };
             let wide = ui.available_width() >= 360.0;
@@ -1770,8 +1818,12 @@ impl ComputerLibrary {
                     }
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("{} · 桌面模式", self.screen_name))
-                                .strong(),
+                            egui::RichText::new(trf!(
+                                "{} · 桌面模式",
+                                "{} · Desktop",
+                                "{} · デスクトップ",
+                                self.screen_name
+                            )).strong(),
                         )
                         .truncate(),
                     );
@@ -1786,14 +1838,19 @@ impl ComputerLibrary {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             ui.is_enabled(),
-                            format!("{} · 拖动移动桌面预览", self.screen_name),
+                            trf!(
+                                "{} · 拖动移动桌面预览",
+                                "{} · Drag to move the desktop preview",
+                                "{} · ドラッグしてデスクトップのプレビューを移動",
+                                self.screen_name
+                            ),
                         )
                     });
                     if response.drag_started() {
                         action = Some(ComputerAction::Library(LibraryAction::MovePreview));
                     }
                     response
-                        .on_hover_text("拖动此处移动预览")
+                        .on_hover_text(tr!("拖动此处移动预览", "Drag to move the preview", "ドラッグしてプレビューを移動"))
                         .on_hover_cursor(egui::CursorIcon::Grab);
                 }
                 if wide && switch(ui) {
@@ -1802,23 +1859,27 @@ impl ComputerLibrary {
             });
             ui.horizontal_wrapped(|ui| {
                 if preview {
-                    ui.colored_label(palette.warn, "只读预览");
+                    ui.colored_label(palette.warn, tr!("只读预览", "Read-only preview", "プレビュー（閲覧のみ）"));
                 }
                 if !wide && switch(ui) {
                     action = Some(ComputerAction::Library(LibraryAction::SwitchToTouch));
                 }
-                if ui.button("切换屏幕").clicked() {
+                if ui.button(tr!("切换屏幕", "Switch display", "画面切り替え")).clicked() {
                     action = Some(ComputerAction::Library(LibraryAction::Screens));
                 }
                 if !borrowed.is_empty()
                     && ui
-                        .add_enabled(enabled, egui::Button::new("全部还原"))
+                        .add_enabled(enabled, egui::Button::new(tr!("全部还原", "Restore all", "すべて戻す")))
                         .clicked()
                 {
                     action = Some(ComputerAction::Library(LibraryAction::RestorePlaced));
                 }
                 close |= ui
-                    .button(if preview { "关闭预览" } else { "关闭" })
+                    .button(if preview {
+                        tr!("关闭预览", "Close preview", "プレビューを閉じる")
+                    } else {
+                        tr!("关闭", "Close", "閉じる")
+                    })
                     .clicked();
             });
             if close {
@@ -1838,23 +1899,12 @@ impl ComputerLibrary {
                 }
             }
             if let Some(work) = work {
-                let (status, label) = match work.kind {
-                    DeskWorkKind::Opening => ("正在打开", work.label.as_deref()),
-                    DeskWorkKind::Placing => ("正在移至此屏", work.label.as_deref()),
-                    DeskWorkKind::PuttingBack => ("正在还原窗口", work.label.as_deref()),
-                    DeskWorkKind::Zooming => ("正在调整字号", work.label.as_deref()),
-                    DeskWorkKind::Reshaping => ("正在调整屏幕", work.label.as_deref()),
-                    DeskWorkKind::Dismissing => ("正在退出屏幕", work.label.as_deref()),
-                };
                 crate::theme::card_frame(palette, crate::theme::tokens::CARD_PADDING).show(
                     ui,
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(format!(
-                                "{status}{}",
-                                label.map(|label| format!(" · {label}")).unwrap_or_default()
-                            ));
+                            ui.add(egui::Label::new(work_status(work, true)).wrap());
                         });
                     },
                 );
@@ -1866,15 +1916,19 @@ impl ComputerLibrary {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let width =
-                            ui.available_width() - if self.query.is_empty() { 0.0 } else { 56.0 };
+                            ui.available_width() - if self.query.is_empty() { 0.0 } else { 72.0 };
                         let response = ui.add(
                             egui::TextEdit::singleline(&mut self.query)
                                 .id_salt("desktop-library-query")
-                                .hint_text("搜索应用或窗口")
+                                .hint_text(if width < 180.0 {
+                                    tr!("搜索", "Search", "検索")
+                                } else {
+                                    tr!("搜索应用或窗口", "Search apps or windows", "アプリやウィンドウを検索")
+                                })
                                 .desired_width(width)
                                 .frame(egui::Frame::NONE),
                         );
-                        if !self.query.is_empty() && ui.button("清除").clicked() {
+                        if !self.query.is_empty() && ui.button(tr!("清除", "Clear", "クリア")).clicked() {
                             self.query.clear();
                             self.focus_search = true;
                         }
@@ -1893,7 +1947,7 @@ impl ComputerLibrary {
             let searching = !self.query.trim().is_empty();
             if searching {
                 ui.label(
-                    egui::RichText::new("搜索结果")
+                    egui::RichText::new(tr!("搜索结果", "Search results", "検索結果"))
                         .color(palette.text_weak)
                         .strong(),
                 );
@@ -1901,7 +1955,7 @@ impl ComputerLibrary {
                 let (_, page) = theme::segmented_control(
                     ui,
                     egui::Id::unique("desktop-library-tabs"),
-                    &["运行中", "全部"],
+                    &tab_labels(),
                     usize::from(self.show_all),
                     None,
                     palette,
@@ -1936,7 +1990,7 @@ impl ComputerLibrary {
                 if !searching && self.show_all {
                     let pinned = content.library.pinned_apps();
                     if !pinned.is_empty() {
-                        ui.strong("置顶");
+                        ui.strong(pinned_heading());
                         content.grid(ui, &pinned);
                     }
                     let others: Vec<_> = self
@@ -1948,20 +2002,20 @@ impl ComputerLibrary {
                         .collect();
                     if !others.is_empty() {
                         if !pinned.is_empty() {
-                            ui.strong("其他 App");
+                            ui.strong(other_apps_heading());
                         }
                         content.grid(ui, &others);
                     } else if pinned.is_empty() {
-                        ui.label("没有可用的应用");
+                        ui.label(tr!("没有可用的应用", "No apps available", "表示できるアプリはありません"));
                     }
                     return;
                 }
                 let groups = rows(content.library, &self.view, screen, &self.query);
                 if groups.iter().all(Vec::is_empty) {
                     ui.label(if searching {
-                        "没有匹配的应用或窗口"
+                        tr!("没有匹配的应用或窗口", "No matching apps or windows", "一致するアプリやウィンドウはありません")
                     } else {
-                        "没有正在运行的应用"
+                        tr!("没有正在运行的应用", "No apps running", "起動中のアプリはありません")
                     });
                     return;
                 }
@@ -1972,7 +2026,12 @@ impl ComputerLibrary {
                 };
                 self.search_target = selection.target;
                 let mut pin_actions = HashSet::new();
-                for (heading, group) in ["此屏幕", "其他位置", "无窗口", "未打开"]
+                for (heading, group) in [
+                    tr!("此屏幕", "On this display", "この画面"),
+                    tr!("其他位置", "Elsewhere", "別の画面"),
+                    tr!("无窗口", "No windows", "ウィンドウなし"),
+                    not_open_label(),
+                ]
                     .into_iter()
                     .zip(groups)
                 {

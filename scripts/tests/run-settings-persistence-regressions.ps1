@@ -7,7 +7,7 @@ $output = [IO.Path]::GetFullPath((Join-Path $repo $OutputDirectory))
 [IO.Directory]::CreateDirectory($output) | Out-Null
 $source = [IO.File]::ReadAllText((Join-Path $repo 'crates/snug-app/src/ui.rs'))
 $template = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'settings-persistence-harness.template.rs'))
-$methods = @('fn save_config', 'fn report_config_save', 'fn apply_settings_change') | ForEach-Object { Get-RustItem $source $_ }
+$methods = @('fn save_config', 'fn report_config_save', 'fn apply_settings_outcome', 'fn apply_settings_change') | ForEach-Object { Get-RustItem $source $_ }
 $generated = $template.Replace('/* PRODUCTION_METHODS */', ($methods -join "`n"))
 $policy = [IO.File]::ReadAllText((Join-Path $repo 'crates/snug-app/src/controller/screen_policy.rs'))
 $generated = $generated.Replace('/* SCREEN_POLICY */', (Get-RustItem $policy 'pub(crate) fn selected_screen_id'))

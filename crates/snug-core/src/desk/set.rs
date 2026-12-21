@@ -350,7 +350,8 @@ impl DeskSet {
             let result = hub.change_desktop_origin(&books, change);
             let _ = send.send(result);
         });
-        receive.recv().map_err(|_| "窗口工作线程已退出".to_owned())?
+        receive.recv().map_err(|_| tr!("窗口工作线程已退出", "The window management thread has stopped.",
+            "ウィンドウ管理スレッドが終了しました。").to_owned())?
     }
 
     pub fn verify_placement(&self) {
@@ -646,7 +647,7 @@ impl DeskSet {
     ///
     /// **只在测试里存在**。生产路径调它会把界面和状态更新一起卡住：它等的
     /// "静止"包含 watch（最长 30s/10s/60s），而这期间 `set_wishes` 进不了队列。
-    /// 详见 `docs/desk-threading.md`。
+    /// 详见 `docs/architecture/desk-threading.md`。
     #[cfg(test)]
     pub fn idle(&self) {
         loop {
@@ -1454,6 +1455,36 @@ mod tests {
         harness.set.idle();
         assert!(harness.set.is_any_ready(), "两块屏都该就绪");
         harness
+    }
+
+    #[test]
+    fn follow_skips_windows_placed_or_borrowed_on_another_screen() {
+        for computer in [false, true] {
+            let mut h = DeskSetHarness::new();
+            let second = if computer { h.computer_wish("b") } else { h.wish("b") };
+            h.set.set_remote(true);
+            h.set.set_wishes(vec![h.wish("a"), second]);
+            h.set.idle();
+            let home = Rect::new(40.0, 55.0, 810.0, 670.0);
+            let main = window(WindowKey::new(40, 1), Some("Chat.exe"), "chat");
+            let viewer = window(WindowKey::new(40, 2), Some("Chat.exe"), "viewer");
+            h.windows.insert_window(main.clone(), home);
+            h.set.pull("a", main.clone());
+            h.set.idle();
+            *h.windows.foreground.lock().unwrap() = Some(main.key);
+            h.set.verify_placement();
+            h.set.idle();
+            h.windows.insert_window(viewer.clone(), home);
+            h.set.pull("b", viewer.clone());
+            h.set.idle();
+            let before = h.windows.frame_of(viewer.key);
+            assert_ne!(before, Some(home));
+            *h.windows.foreground.lock().unwrap() = Some(viewer.key);
+            h.set.verify_placement();
+            h.set.idle();
+            assert_eq!(h.set.state_of("a").unwrap().placed.unwrap().window.key, main.key);
+            assert_eq!(h.windows.frame_of(viewer.key), before);
+        }
     }
 
     #[test]

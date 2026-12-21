@@ -18,6 +18,7 @@ use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
 use snug_core::{AppConfig, Paths, PhoneScreenMode, Rect};
 use snug_win::WinPhoneDisplays;
 use snug_win::crossdesk::CrossDeskActivity;
+use crate::host_session::{self, HostSession};
 use crate::ui::LaunchMode;
 
 /// `snug-win` 的 `WinApps` 已经实现了 core 的 [`AppControl`]
@@ -231,8 +232,8 @@ pub struct Controller {
     uu_panel_target: Arc<std::sync::Mutex<Option<(std::time::Instant, String)>>>,
     observed_uu_device: Arc<std::sync::Mutex<Option<(std::time::Instant, String)>>>,
     other_remote_in_episode: Arc<AtomicBool>,
-    sunlogin: Arc<std::sync::Mutex<crate::sunlogin_session::SunloginSession>>,
-    todesk: Arc<std::sync::Mutex<crate::todesk_session::ToDeskSession>>,
+    sunlogin: Arc<std::sync::Mutex<HostSession>>,
+    todesk: Arc<std::sync::Mutex<HostSession>>,
     rustdesk: Arc<std::sync::Mutex<crate::rustdesk_session::RustDeskSession>>,
     clock: std::time::Instant,
     reconnect: Arc<std::sync::Mutex<ReconnectControl>>,
@@ -240,7 +241,7 @@ pub struct Controller {
     crossdesk_restart: Arc<std::sync::Mutex<restart::Restart>>,
     keep_screen_on_dismiss: Arc<AtomicBool>,
     asklink_new_screen: Arc<AtomicBool>,
-    windows_primary_status: Arc<std::sync::Mutex<Option<String>>>,
+    windows_primary_status: Arc<std::sync::Mutex<Option<crate::primary_session::PrimaryStatus>>>,
     /// 上一次真的装到钩子上的区域；`set_region` 会起线程，不能每帧重复装。
     touch_region: Arc<std::sync::Mutex<Vec<(u32, TouchRegion)>>>,
     /// 钩子抛出的事件队列（关闭窗口 / 选区结束 / 选区取消）。
@@ -391,7 +392,11 @@ impl Controller {
                     }
                 })
                 .map_err(|error| {
-                    std::io::Error::new(error.kind(), format!("无法启动 UU 探测线程：{error}"))
+                    std::io::Error::new(error.kind(), trf!(
+                        "无法启动 UU 探测线程：{error}",
+                        "Could not start UU detection: {error}",
+                        "UU の検出を開始できませんでした：{error}"
+                    ))
                 })?;
         }
         let session_worker = controller.session.clone();
@@ -400,9 +405,13 @@ impl Controller {
         let dismissals_worker = controller.dismissals.clone();
         let screen_policy_worker = controller.screen_policy_changed.clone();
         let other_remote_worker = controller.other_remote_in_episode.clone();
-        controller.sunlogin = crate::sunlogin_session::start(config.sunlogin_enabled, clock, running.clone());
+        controller.sunlogin = host_session::start(
+            host_session::SUNLOGIN, config.sunlogin_enabled, clock, running.clone(),
+        );
         let sunlogin_worker = controller.sunlogin.clone();
-        controller.todesk = crate::todesk_session::start(config.todesk_enabled, clock, running.clone());
+        controller.todesk = host_session::start(
+            host_session::TODESK, config.todesk_enabled, clock, running.clone(),
+        );
         let todesk_worker = controller.todesk.clone();
         controller.rustdesk = crate::rustdesk_session::start(config.rustdesk_enabled, clock, running.clone());
         let rustdesk_worker = controller.rustdesk.clone();
@@ -646,14 +655,13 @@ impl Controller {
                         let rustdesk_ended = rustdesk.take_ended(now);
                         let rustdesk_replaced = rustdesk.take_replaced();
                         let rustdesk_interrupted = rustdesk.take_interrupted();
-                        let (uu_in_episode, entered_grace) = {
+                        let (uu_in_episode, reconnect_ticket) = {
                             let mut uu = session_worker.lock().unwrap_or_else(|e| e.into_inner());
                             let mut reconnect = reconnect_worker.lock().unwrap_or_else(|e| e.into_inner());
-                            let was_waiting = reconnect.offered.is_some();
                             if reconnect.reconcile(&mut uu, &mut crossdesk_session, &mut sunlogin.episode, &mut asklink_session.episode, &mut rustdesk.episode, &mut todesk.episode) {
                                 crate::info!("用户在等待重连时结束了本次远程");
                             }
-                            (uu.in_episode(), !was_waiting && reconnect.offered.is_some())
+                            (uu.in_episode(), reconnect.offered)
                         };
                         let crossdesk_active = crossdesk_session.episode.is_active();
                         let sunlogin_active = sunlogin.episode.is_active();
@@ -680,7 +688,12 @@ impl Controller {
                         drop(rustdesk);
                         drop(todesk);
                         drop(sunlogin);
-                        if manage_system_primary && entered_grace {
+                        // The cursor can drift back onto a hidden screen during the reconnect window.
+                        if should_return_interrupted_cursor(
+                            manage_system_primary && !borrow_uu,
+                            reconnect_ticket,
+                            &config_worker.lock().unwrap_or_else(|e| e.into_inner()),
+                        ) {
                             startup_displays.return_interrupted_cursor();
                         }
                         let asklink_active = asklink_session.episode.is_active();
@@ -917,7 +930,7 @@ impl Controller {
                             && let Some(screen) = state.display_id.and_then(|id| startup_displays.projection_monitor(id))
                         {
                             if panel_handle.is_none() {
-                                panel_handle = snug_win::find_own_window(crate::ui::WINDOW_TITLE);
+                                panel_handle = snug_win::find_own_window(crate::ui::window_title());
                             }
                             if let Some(hwnd) = panel_handle {
                                 match snug_win::frame_of(hwnd) {
@@ -951,7 +964,11 @@ impl Controller {
                 running.store(false, Ordering::Relaxed);
                 return Err(std::io::Error::new(
                     error.kind(),
-                    format!("无法启动手机屏控制线程：{error}"),
+                    trf!(
+                        "无法启动手机屏控制线程：{error}",
+                        "Could not start the phone display controller: {error}",
+                        "スマホ画面の制御を開始できませんでした：{error}"
+                    ),
                 ));
             }
         };
@@ -1158,7 +1175,7 @@ impl Controller {
             .crossdesk_restart
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        (state.offered.clone(), state.status.clone())
+        (state.offered.clone(), state.status())
     }
 
     pub(crate) fn rustdesk_viewport(&self) -> Option<(u32, u32)> {
@@ -1189,7 +1206,7 @@ impl Controller {
     }
 
     pub(crate) fn windows_primary_status(&self) -> Option<String> {
-        self.windows_primary_status.lock().ok()?.clone()
+        self.windows_primary_status.lock().ok()?.as_ref().map(|status| status.text())
     }
 
     pub(crate) fn end_interrupted_remote(&self, ticket: ReconnectTicket) {
@@ -1560,7 +1577,19 @@ fn panel_recovery_bounds(state: &DeskState, frame: Rect, screen: Rect) -> Option
 }
 
 pub(crate) fn screen_label(screen: &snug_core::ScreenConfig) -> String {
-    format!("{} · {}", screen.effective_display_name(), screen.name)
+    format!("{} · {}", screen.effective_display_name(), snug_core::i18n::screen_name(&screen.name))
+}
+
+fn should_return_interrupted_cursor(
+    manages_virtual_displays: bool,
+    ticket: Option<ReconnectTicket>,
+    config: &AppConfig,
+) -> bool {
+    manages_virtual_displays
+        && ticket.is_some()
+        && config.phone_screen_mode() == PhoneScreenMode::WhileConnected
+        && config.windows_primary_screen.is_none()
+        && !config.use_uu_super_screen
 }
 
 fn should_apply_screen_policy(
@@ -1705,6 +1734,61 @@ mod tests {
     use super::{UuReading, fresh_uu_panel_target, panel_recovery_bounds, read_uu_sample};
 
     #[test]
+    fn cursor_guard_runs_on_every_interrupted_poll_and_stops_for_live_or_permanent_screens() {
+        use super::screen_policy::tests::config_with_two_screens;
+        use super::{CrossDeskSession, PhoneScreenMode, ReconnectControl, should_return_interrupted_cursor};
+        use snug_core::session::SessionEpisode;
+
+        let mut config = config_with_two_screens();
+        config.simultaneous_screens = true;
+        config.set_phone_screen_mode(PhoneScreenMode::WhileConnected);
+        let mut control = ReconnectControl::default();
+        let mut sun = SessionEpisode::default();
+        let mut todesk = SessionEpisode::default();
+        let poll = |control: &mut ReconnectControl, sun: &mut SessionEpisode, todesk: &mut SessionEpisode| {
+            control.reconcile(
+                &mut snug_core::RemoteSession::default(),
+                &mut CrossDeskSession::default(),
+                sun,
+                &mut SessionEpisode::default(),
+                &mut SessionEpisode::default(),
+                todesk,
+            );
+            control.offered
+        };
+        sun.connected(0.);
+        sun.disconnected(1.);
+        let first = poll(&mut control, &mut sun, &mut todesk);
+        assert!(should_return_interrupted_cursor(true, first, &config));
+        let next = poll(&mut control, &mut sun, &mut todesk);
+        assert!(should_return_interrupted_cursor(true, next, &config));
+        assert!(!should_return_interrupted_cursor(false, next, &config));
+
+        todesk.connected(2.);
+        let other_live = poll(&mut control, &mut sun, &mut todesk);
+        assert!(!should_return_interrupted_cursor(true, other_live, &config));
+        todesk.disconnected(3.);
+        sun.connected(4.);
+        let reconnected = poll(&mut control, &mut sun, &mut todesk);
+        assert!(!should_return_interrupted_cursor(true, reconnected, &config));
+        sun.disconnected(5.);
+        control.requested = poll(&mut control, &mut sun, &mut todesk);
+        let ended = poll(&mut control, &mut sun, &mut todesk);
+        assert!(!should_return_interrupted_cursor(true, ended, &config));
+
+        config.use_uu_super_screen = true;
+        assert!(!should_return_interrupted_cursor(true, next, &config));
+        config.use_uu_super_screen = false;
+        config.windows_primary_screen = Some("tablet-1".into());
+        assert!(!should_return_interrupted_cursor(true, next, &config));
+        config.windows_primary_screen = None;
+        for mode in [PhoneScreenMode::Always, PhoneScreenMode::Off] {
+            config.set_phone_screen_mode(mode);
+            assert!(!should_return_interrupted_cursor(true, next, &config));
+        }
+    }
+
+    #[test]
     fn cli_preview_lists_screens_without_starting_desktop_or_remote_workers() {
         let dir = std::env::temp_dir().join(format!("snug-preview-{}", snug_core::config::new_guid()));
         std::fs::create_dir(&dir).unwrap();
@@ -1800,6 +1884,18 @@ mod tests {
             super::screen_label(&screen),
             format!("Desk · {}", screen.name)
         );
+        use snug_core::i18n::{Language, with_language};
+        for (language, expected) in [
+            (Language::English, "Desk · Snug Phone"),
+            (Language::Japanese, "Desk · Snug スマホ画面"),
+        ] {
+            with_language(language, || {
+                assert_eq!(super::screen_label(&screen), expected);
+                let mut custom = screen.clone();
+                custom.name = "我的手机".into();
+                assert_eq!(super::screen_label(&custom), "Desk · 我的手机");
+            });
+        }
     }
 
     #[test]

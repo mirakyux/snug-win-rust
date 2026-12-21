@@ -8,9 +8,11 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 仓库直接维护驱动、IPC、日志和 WDF 绑定，并将它们作为独立的 Cargo 工作区构建，使用固定的 `nightly-2024-07-26`。当前驱动版本为 `0.4.0.15`，日期为 `12/15/2026`。本地签名包的来源和签名者指纹见 `source.lock.json`。用户下载的发布资产使用 Snug 的应用版本。
 
+`sourceTreeSha256` 校验当前完整源码树，`releaseSourceTreeSha256` 记录签名包实际使用的源码树。两个值通常相同。当前仅 `driver-ipc/src/mock.rs` 与签名时不同，这个模块只在 `#[cfg(test)]` 下编译。校验脚本先核对完整源码，再用 `releaseIpcMockSha256` 在内存中还原该文件签名时的摘要，核对原始发布树。其他文件有任何差异都会阻止复用该包。下次从当前源码重新构建并签名时，更新发布归档和源码树摘要，移除 `releaseIpcMockSha256`。
+
 资源管理修复保留 DXGI 设备引用，在完成帧前释放画面表面，管理光标事件与上下文清理，并处理 MMCSS 注册失败时的 swapchain 释放。新增 `SnugUpdate` 原子请求在驱动锁内检查编号、合并并应用指定屏幕，保留其他屏幕；所有修改操作共同串行覆盖 WDF 到达阶段，避免另一客户端提前删除待到达屏幕。旧版 `Notify` 保留全量替换语义。请求、回复和兼容边界见 [原子更新协议](atomic-update.md)。
 
-`0.4.0.4` 修复到达失败后的对象清理与重试、撤离失败时的对象和状态保留，以及竖屏和高分辨率的时序计算。替换物理失败返回 `ApplyFailed`；创建的 `Applied` 表示已接受编号，应用先记录归属再等待桌面上线。应用端对应修复见 [生命周期审计修复记录](../docs/lifecycle-audit-fixes-20261126.md)。
+`0.4.0.4` 修复到达失败后的对象清理与重试、撤离失败时的对象和状态保留，以及竖屏和高分辨率的时序计算。替换物理失败返回 `ApplyFailed`；创建的 `Applied` 表示已接受编号，应用先记录归属再等待桌面上线。应用端对应修复见 [生命周期审计修复记录](../docs/archive/lifecycle-audit-fixes-20261126.md)。
 
 `0.4.0.5` 新增带随机归属凭据的 `SnugReserve`、`SnugCreate`、`SnugReplace`、`SnugRelease`。应用确认预留后保存创建意图，落盘成功才创建；应答丢失后用同一凭据清理，不以编号或相同配置推断归属。空预留 30 秒后失效，已接受创建的归属持续到撤除或外部替换。版本同时修复初始化失败传播与空模式缓冲查询。
 
@@ -22,7 +24,7 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 `0.4.0.9` 关闭无凭据旧命令绕过归属保护的入口。`Notify`、`Remove`、`RemoveAll` 和无 owner 的 `SnugUpdate` 在同一修改锁内先检查预留，再调用原生 API。请求触及已拥有或空预留编号时，整批拒绝；拒绝不修改缓存、凭据、租期和 WDF 对象，也不广播事件。全量 `Notify` 不能删除、替换或重试已拥有显示；无凭据 `SnugUpdate` 返回 `NotFound`。旧命令不再事后撤销凭据，也不主动清理过期空预留；过期清理仍由 `SnugReserve` 和 `SnugCreate` 执行。
 
-`0.4.0.10` 和 `0.4.0.11` 是隔离实验候选，未作为生产源码交付。前者单独试验 `IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE`，后者仅为 `1280×720@60` 和 `1600×900@60` 生成首选详细时序描述符（DTD）。当前源码不包含该标志，也不采用两模式白名单。实验范围与结果见[权限与硬件验证记录](../docs/permissions-hardware-validation-20261126.md)。
+`0.4.0.10` 和 `0.4.0.11` 是隔离实验候选，未作为生产源码交付。前者单独试验 `IDDCX_ADAPTER_FLAGS_USE_SMALLEST_MODE`，后者仅为 `1280×720@60` 和 `1600×900@60` 生成首选详细时序描述符（DTD）。当前源码不包含该标志，也不采用两模式白名单。实验范围与结果见[权限与硬件验证记录](../docs/archive/permissions-hardware-validation-20261126.md)。
 
 `0.4.0.12` 根据首个请求模式及其首个刷新率生成 EDID 首选 DTD，并检查可表示范围和时钟量化误差。它保留厂商、产品和序列身份，仅调整首选 DTD、必要的最大像素时钟上限和校验和；无法表示时回退到同一序列号的原始 EDID。原有多模式、多刷新率 IPC 校验和模式回调保持不变。
 
@@ -34,7 +36,9 @@ Snug 在仓库内维护 Windows 虚拟显示驱动。正式构建把签名驱动
 
 未拥有、未预留的旧客户端显示继续支持全量更新、空状态清除与恢复、增量修改和撤屏。已有 owner 时，旧版增量请求仍可独立修改其他未拥有编号。V2 应用通过带 owner 的创建和模式替换发布唯一目标模式，不再依赖查询后按可复用原生标识写入。具体行为和兼容限制见 [原子更新协议](atomic-update.md)。
 
-应用要求 V2 驱动确认基础归属请求。旧 V2 驱动不支持时返回错误，不回退到读取快照后发送全量 `Notify`。Legacy 的 `Add` 路径独立保留。应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名，升级后需重新登记新版权限代理；旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号；V2 确认删除或凭据已不再拥有资源后才释放归属。
+新建屏幕要求 V2 驱动确认归属预留和创建请求。旧驱动不支持时，Snug 会报错。驱动协议保留 Legacy 的 `Add`，Snug 不会用它或全量 `Notify` 绕过归属检查。创建结果不明时保留原编号和令牌，供后续核实与清理。
+
+应用与权限代理使用 `OwnedReserve`、`OwnedCreate`、`OwnedReplace`、`OwnedRelease`、`VerifyOwner` 和 `OwnedSetDpiScale` 请求名。升级后需重新登记新版权限代理，旧代理在写入驱动前拒绝未知请求。无令牌的旧会话仅能通过 Legacy 修改模式或撤屏，代理分别使用 `LegacyOnlyReplace` 和 `LegacyOnlyRemove`，防止旧代理绕过 V2 保护。Legacy 撤屏后仍待驱动确认的编号归属继续保留，新建跳过这些编号。V2 确认删除或凭据已不再拥有资源后才释放归属。
 
 ## 构建与签名
 
@@ -59,7 +63,7 @@ pwsh -File driver/tests/run-input-regressions.ps1
 
 使用已配置且受目标系统信任的代码签名证书时，传入本机证书存储中的 `-SignerThumbprint`。如果证书在计算机存储中，再加 `-MachineSigner`。脚本依次签名 DLL、生成 CAT、签名 CAT，并校验签名以及 CAT 中的 DLL 和 INF 哈希。公开分发需要符合目标系统的 PnP 驱动签名要求。见 [Windows 驱动签名类别](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/signature-categories-and-driver-installation)。
 
-本机沿用项目自签证书时，若证书只出现在受信任的发布者列表，可使用本地工具 `target/snug-driver-toolchain/local-native-signing-reference.ps1` 中的 `Get-SnugNativeTestKeyReference`。它按公开证书匹配 Windows CNG 容器。用 SignTool 的 `/f`、`/csp` 和 `/kc` 签署 DLL，重新生成并签署 CAT。由 `Read-VerifiedDriverPackage` 校验通过后登记归档和源码版本，运行 `scripts/prepare-driver.ps1`，再编译带 `bundled-driver` 的应用并签署 EXE。完整打包流程见[发布说明](../docs/release.md)。
+本机沿用项目自签证书时，若证书只出现在受信任的发布者列表，可使用本地工具 `target/snug-driver-toolchain/local-native-signing-reference.ps1` 中的 `Get-SnugNativeTestKeyReference`。它按公开证书匹配 Windows CNG 容器。用 SignTool 的 `/f`、`/csp` 和 `/kc` 签署 DLL，重新生成并签署 CAT。由 `Read-VerifiedDriverPackage` 校验通过后登记归档和源码版本，运行 `scripts/prepare-driver.ps1`，再编译带 `bundled-driver` 的应用并签署 EXE。完整打包流程见[发布说明](../docs/development/release.md)。
 
 ## 真机验收
 
@@ -69,4 +73,4 @@ pwsh -File driver/tests/run-input-regressions.ps1
 
 此前 `0.4.0.8` 的构建记录保留在 `target/owner-check-driver-build-20261126-final/`，离线签名副本保留在 `target/acceptance-complete-20261126/signed-candidate/`。这些旧产物不包含 `0.4.0.9` 的旧协议保护。`0.4.0.10` 和 `0.4.0.11` 仅用于隔离实验。验收时独立核对实际加载版本和签名后 DLL 哈希。
 
-本轮生产生命周期回归在 Debug 和 Release 下各通过 45 项，覆盖无凭据混批拒绝、空预留保护、锁等待后的归属检查，以及未拥有显示的旧协议恢复。测试使用 WDF 替身，不等于真实驱动装载或显示行为验收。此前资源修复的验证记录见[驱动验证记录](../docs/driver-hardening-20261123.md)，此前持续取帧修复见[继续审查记录](../docs/continued-audit-fixes-20261126.md)，归属协议与交互修复见[多轮审查记录](../docs/overnight-audit-fixes-20261126.md)。
+本轮生产生命周期回归在 Debug 和 Release 下各通过 45 项，覆盖无凭据混批拒绝、空预留保护、锁等待后的归属检查，以及未拥有显示的旧协议恢复。测试使用 WDF 替身，不等于真实驱动装载或显示行为验收。此前资源修复的验证记录见[驱动验证记录](../docs/archive/driver-hardening-20261123.md)，此前持续取帧修复见[继续审查记录](../docs/archive/continued-audit-fixes-20261126.md)，归属协议与交互修复见[多轮审查记录](../docs/archive/overnight-audit-fixes-20261126.md)。

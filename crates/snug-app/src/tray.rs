@@ -23,6 +23,12 @@ const IDLE_ICON: &[u8; ICON_BYTES] = include_bytes!("../assets/snugwin-idle-32x3
 /// 已连接图标，与旧版运行时 ICO 解码及缩放后的像素逐字节一致。
 const CONNECTED_ICON: &[u8; ICON_BYTES] = include_bytes!("../assets/snugwin-connected-32x32.rgba");
 
+type MenuLabel = fn() -> &'static str;
+
+fn display_policy() -> &'static str {
+    tr!("屏幕显示策略", "Show displays", "画面の表示条件")
+}
+
 /// 托盘上的一次用户操作。副作用由调用方落地（和 `settings` 的动作队列同风格）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrayCommand {
@@ -52,6 +58,8 @@ impl TrayCommand {
 pub struct Tray {
     _icon: TrayIcon,
     status_item: MenuItem,
+    labels: Vec<(MenuItem, MenuLabel)>,
+    modes: Submenu,
     mode_items: [(PhoneScreenMode, CheckMenuItem); 3],
     reentry_item: MenuItem,
     end_remote_item: MenuItem,
@@ -73,17 +81,28 @@ pub struct Tray {
 impl Tray {
     /// 建托盘。找不到 shell（如某些会话/服务环境）时返回 `None`，不 panic。
     pub fn new(connected: bool, mode: PhoneScreenMode, preview_only: bool) -> Option<Self> {
-        let status = if preview_only { "状态：只读预览" } else { "状态：初始化中" };
+        let status = if preview_only {
+            tr!("状态：只读预览", "Status: Read-only preview", "状態：読み取り専用プレビュー")
+        } else {
+            tr!("状态：初始化中", "Status: Starting…", "状態：起動中")
+        };
         let status_item = MenuItem::new(status, false, None);
-        let settings = MenuItem::new("打开桌面设置...", true, None);
-        let preview = MenuItem::new("预览手机界面...", true, None);
-        let update = MenuItem::new("检查更新...", true, None);
-        let diagnostics = MenuItem::new("驱动与日志...", true, None);
-        let projection = MenuItem::new("虚拟屏投影...", true, None);
+        // Keep native menu IDs, enabled state and pending commands across language changes.
+        let mut labels = Vec::new();
+        let mut item = |label: MenuLabel, enabled| {
+            let item = MenuItem::new(label(), enabled, None);
+            labels.push((item.clone(), label));
+            item
+        };
+        let settings = item(|| tr!("打开桌面设置...", "Desktop settings…", "デスクトップ設定…"), true);
+        let preview = item(|| tr!("预览手机界面...", "Preview phone screen…", "スマホ画面をプレビュー…"), true);
+        let update = item(|| tr!("检查更新...", "Check for updates…", "更新を確認…"), true);
+        let diagnostics = item(|| tr!("驱动与日志...", "Driver and logs…", "ドライバーとログ…"), true);
+        let projection = item(|| tr!("虚拟屏投影...", "Project virtual display…", "仮想画面を投影…"), true);
         // C# 里这一项默认 `Visible = false`，只在"手机屏被收起且还在会话里"时出现。
-        let reentry = MenuItem::new("重新进入手机屏", false, None);
-        let end_remote_item = MenuItem::new("立即结束本次远程", false, None);
-        let clear_primary_item = MenuItem::new("取消设为主屏", false, None);
+        let reentry = item(|| tr!("重新进入手机屏", "Reopen phone screen", "スマホ画面を再表示"), false);
+        let end_remote_item = item(|| tr!("立即结束本次远程", "End remote session now", "リモート接続を今すぐ終了"), false);
+        let clear_primary_item = item(|| tr!("取消设为主屏", "Restore primary display", "メイン画面を元に戻す"), false);
         let mode_items = PHONE_SCREEN_MODES.map(|option| {
             let item = CheckMenuItem::new(
                 phone_screen_mode_label(option),
@@ -93,13 +112,16 @@ impl Tray {
             );
             (option, item)
         });
-        let modes = Submenu::new("屏幕显示策略", true);
+        let modes = Submenu::new(display_policy(), true);
         for (_, item) in &mode_items {
             modes.append(item).ok()?;
         }
-        let quit_label = if preview_only { "退出预览" } else { "退出 SnugWin（先还原窗口）" };
-        let quit = MenuItem::new(quit_label, true, None);
-        let rebuild_settings = MenuItem::new("重建设置窗口", false, None);
+        let quit = if preview_only {
+            item(|| tr!("退出预览", "Exit preview", "プレビューを終了"), true)
+        } else {
+            item(|| tr!("退出 SnugWin（先还原窗口）", "Restore windows and quit SnugWin", "ウィンドウを元に戻して SnugWin を終了"), true)
+        };
+        let rebuild_settings = item(|| tr!("重建设置窗口", "Recreate settings window", "設定ウィンドウを作り直す"), false);
 
         let menu = Menu::new();
         menu.append_items(&[
@@ -135,7 +157,11 @@ impl Tray {
             // "<初始值> <当前 szTip>" 两段（真机：`SnugWin - UU远程手机竖屏伴侣
             // SnugWin - 手机屏：关`）；鼠标悬停看到的是 szTip，是正确的。
             // crate 没有"改窗口标题"的接口，这里不折腾，保留产品名。
-            .with_tooltip(if preview_only { "SnugWin - 只读预览" } else { "SnugWin - UU远程手机竖屏伴侣" })
+            .with_tooltip(if preview_only {
+                tr!("SnugWin - 只读预览", "SnugWin - Read-only preview", "SnugWin - 読み取り専用プレビュー")
+            } else {
+                tr!("SnugWin - UU远程手机竖屏伴侣", "SnugWin - Phone display for UU Remote", "SnugWin - UU Remote 用スマホ画面")
+            })
             .with_icon(icon)
             .build()
             .ok()?;
@@ -143,6 +169,8 @@ impl Tray {
         Some(Self {
             _icon: tray,
             status_item,
+            labels,
+            modes,
             mode_items,
             reentry_id: reentry.id().clone(),
             reentry_item: reentry,
@@ -160,6 +188,16 @@ impl Tray {
             connected,
             last_summary: String::new(),
         })
+    }
+
+    pub fn refresh_language(&self) {
+        for (item, label) in &self.labels {
+            item.set_text(label());
+        }
+        self.modes.set_text(display_policy());
+        for (mode, item) in &self.mode_items {
+            item.set_text(phone_screen_mode_label(*mode));
+        }
     }
 
     /// 收一次托盘事件（每帧调）。菜单点击与双击都从这里出来。
@@ -239,7 +277,7 @@ impl Tray {
 
     /// 刷新状态行、提示文字与图标（对应 C# `RefreshTray`）。
     pub fn set_status(&mut self, summary: &str, connected: bool) {
-        let text = format!("状态：{summary}");
+        let text = trf!("状态：{summary}", "Status: {summary}", "状態：{summary}");
         if text != self.status_item.text() {
             self.status_item.set_text(&text);
         }
@@ -280,6 +318,34 @@ fn load_icon(bytes: &[u8]) -> Option<Icon> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows desktop with a notification area"]
+    fn live_menu_switches_language_without_losing_commands_or_display_mode() {
+        use snug_core::i18n::{Language, with_language};
+        let mut tray = Tray::new(false, PhoneScreenMode::Always, false).unwrap();
+        let settings = tray.settings_id.clone();
+        tray.set_settings_open(true);
+        for (language, label, policy, status) in [
+            (Language::English, "Desktop settings…", "Show displays", "Status: Display off"),
+            (Language::Japanese, "デスクトップ設定…", "画面の表示条件", "状態：画面オフ"),
+            (Language::Chinese, "打开桌面设置...", "屏幕显示策略", "状态：屏幕已关闭"),
+        ] {
+            with_language(language, || {
+                tray.refresh_language();
+                tray.set_status(tr!("屏幕已关闭", "Display off", "画面オフ"), false);
+                let (item, _) = tray.labels.iter().find(|(item, _)| item.id() == &settings).unwrap();
+                assert_eq!(item.text(), label);
+                assert_eq!(tray.modes.text(), policy);
+                assert_eq!(tray.status_item.text(), status);
+                assert!(tray.rebuild_settings.is_enabled());
+                for (mode, item) in &tray.mode_items {
+                    assert_eq!(item.text(), phone_screen_mode_label(*mode));
+                    assert_eq!(item.is_checked(), *mode == PhoneScreenMode::Always);
+                }
+            });
+        }
+    }
 
     #[test]
     fn preview_tray_only_opens_read_only_windows_or_quits() {

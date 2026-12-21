@@ -4,21 +4,21 @@ impl SettingsWindow {
     pub(super) fn desktop_general(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(!self.show_diagnostics && !self.show_updates, "偏好")
+                .selectable_label(!self.show_diagnostics && !self.show_updates, tr!("偏好", "Preferences", "環境設定"))
                 .clicked()
             {
                 self.show_diagnostics = false;
                 self.show_updates = false;
             }
             if ui
-                .selectable_label(self.show_diagnostics, "驱动与日志")
+                .selectable_label(self.show_diagnostics, tr!("驱动与日志", "Driver & logs", "ドライバーとログ"))
                 .clicked()
             {
                 self.show_diagnostics = true;
                 self.show_updates = false;
             }
             if ui
-                .selectable_label(self.show_updates, "更新与关于")
+                .selectable_label(self.show_updates, tr!("更新与关于", "Updates & about", "更新とアプリ情報"))
                 .clicked()
             {
                 self.show_diagnostics = false;
@@ -38,38 +38,39 @@ impl SettingsWindow {
 
     fn desktop_preferences(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig) {
         self.editing_controls(ui);
-        let theme = match cfg.theme {
-            AppThemeMode::Light => "浅色",
-            AppThemeMode::Dark => "深色",
-            AppThemeMode::Auto => "跟随系统",
-        };
         egui::Grid::new("desktop-appearance")
             .num_columns(2)
             .spacing([20.0, 8.0])
             .show(ui, |ui| {
-                ui.label("外观");
+                ui.label(tr!("外观", "Appearance", "外観"));
                 egui::ComboBox::from_id_salt("desktop-theme")
-                    .selected_text(theme)
+                    .selected_text(theme_label(cfg.theme))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut cfg.theme, AppThemeMode::Light, "浅色");
-                        ui.selectable_value(&mut cfg.theme, AppThemeMode::Dark, "深色");
-                        ui.selectable_value(&mut cfg.theme, AppThemeMode::Auto, "跟随系统");
+                        for theme in THEMES {
+                            ui.selectable_value(&mut cfg.theme, theme, theme_label(theme));
+                        }
                     });
                 ui.end_row();
+                language_picker(ui, cfg);
+                ui.end_row();
 
-                for (label, steps) in [
-                    ("手机应用字号", &mut cfg.zoom_steps),
-                    ("平板应用字号", &mut cfg.tablet_zoom_steps),
+                for (id, label, steps) in [
+                    ("phone-zoom", tr!("手机应用字号", "Phone text size", "スマホの文字サイズ"), &mut cfg.zoom_steps),
+                    ("tablet-zoom", tr!("平板应用字号", "Tablet text size", "タブレットの文字サイズ"), &mut cfg.tablet_zoom_steps),
                 ] {
                     let label_id = ui.label(label).id;
-                    egui::ComboBox::from_id_salt(label)
+                    egui::ComboBox::from_id_salt(id)
                         .selected_text(zoom_label(*steps))
                         .show_ui(ui, |ui| {
                             for value in 0..=4 {
                                 ui.selectable_value(steps, value, zoom_label(value));
                             }
                         }).response.labelled_by(label_id)
-                        .on_hover_text("终端与代码编辑器按应用记忆字号。电脑屏使用触摸模式时沿用平板字号。");
+                        .on_hover_text(tr!(
+                            "终端与代码编辑器按应用记忆字号。电脑屏使用触摸模式时沿用平板字号。",
+                            "Terminals and code editors remember text size per app. Computers in Touch mode use the tablet setting.",
+                            "ターミナルとコードエディターはアプリごとに文字サイズを記憶します。パソコンのタッチモードにはタブレットの設定を使います。",
+                        ));
                     ui.end_row();
                 }
             });
@@ -85,19 +86,67 @@ impl SettingsWindow {
         ui.weak(self.autostart_description());
         self.show_autostart_error(ui);
         ui.add_space(6.0);
-        ui.checkbox(&mut cfg.uu_background_wait, "UU 切后台时保留屏幕");
-        ui.weak("已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。");
-        ui.checkbox(&mut cfg.crossdesk_enabled, "启用 CrossDesk（实验性）");
-        ui.weak("尚未经过真机远控测试。手机端请使用绝对鼠标。");
+        ui.checkbox(&mut cfg.uu_background_wait, tr!(
+            "UU 切后台时保留屏幕",
+            "Keep screens when UU is in the background",
+            "UU がバックグラウンドでも画面を維持",
+        ));
+        ui.weak(tr!(
+            "已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。",
+            "Wait up to 10 minutes if the phone signal drops. End the session sooner from the tray.",
+            "スマホとの接続が途切れても最大10分待ちます。トレイからすぐに終了できます。",
+        ));
+        ui.checkbox(&mut cfg.crossdesk_enabled, tr!(
+            "启用 CrossDesk（实验性）",
+            "Enable CrossDesk (experimental)",
+            "CrossDesk を有効にする（試験機能）",
+        ));
+        ui.weak(tr!(
+            "尚未经过真机远控测试。手机端请使用绝对鼠标。",
+            "Not yet tested on a live connection. Use absolute mouse mode on your phone.",
+            "実機での接続は未検証です。スマホではマウスの絶対座標モードをお使いください。",
+        ));
         self.crossdesk_restart_controls(ui, cfg);
-        ui.checkbox(&mut cfg.rustdesk_enabled, "启用 RustDesk（实验性）");
-        ui.weak("检测当前 Windows 会话的受控桌面连接。画布适配需要支持 Snug 视口协议的客户端。");
-        ui.checkbox(&mut cfg.asklink_enabled, "启用连连控（实验性）")
-            .on_hover_text("识别被控悬浮窗。建议提前建屏，连接后使用触控模式。");
-        ui.checkbox(&mut cfg.sunlogin_enabled, "启用向日葵（实验性）");
-        ui.weak("检测本机被控桌面会话，按手机屏设置建屏或收屏。");
-        ui.checkbox(&mut cfg.todesk_enabled, "启用 ToDesk（实验性）");
-        ui.weak("按 Windows 视频会话进程识别连接；真实连断、切屏和触摸仍待验证。");
+        ui.checkbox(&mut cfg.rustdesk_enabled, tr!(
+            "启用 RustDesk（实验性）",
+            "Enable RustDesk (experimental)",
+            "RustDesk を有効にする（試験機能）",
+        ));
+        ui.weak(tr!(
+            "检测当前 Windows 会话的受控桌面连接。画布适配需要支持 Snug 视口协议的客户端。",
+            "Detect incoming connections to this Windows session. Canvas sizing requires a client that supports the Snug viewport protocol.",
+            "この Windows セッションへの接続を検出します。キャンバスの調整には Snug のビューポートプロトコルに対応したクライアントが必要です。",
+        ));
+        ui.checkbox(&mut cfg.asklink_enabled, tr!(
+            "启用连连控（实验性）",
+            "Enable AskLink (experimental)",
+            "AskLink を有効にする（試験機能）",
+        ))
+            .on_hover_text(tr!(
+                "识别被控悬浮窗。建议提前建屏，连接后使用触控模式。",
+                "Detect the host overlay. Create the screen in advance and select Touch after connecting.",
+                "ホストのフローティングウィンドウを検出します。事前に画面を作成し、接続後にタッチモードを選んでください。",
+            ));
+        ui.checkbox(&mut cfg.sunlogin_enabled, tr!(
+            "启用向日葵（实验性）",
+            "Enable Sunlogin (experimental)",
+            "Sunlogin を有効にする（試験機能）",
+        ));
+        ui.weak(tr!(
+            "检测本机被控桌面会话，按手机屏设置建屏或收屏。",
+            "Detect incoming remote sessions and show or hide screens based on your settings.",
+            "リモート接続を検出し、スマホ画面の設定に合わせて画面を表示・非表示にします。",
+        ));
+        ui.checkbox(&mut cfg.todesk_enabled, tr!(
+            "启用 ToDesk（实验性）",
+            "Enable ToDesk (experimental)",
+            "ToDesk を有効にする（試験機能）",
+        ));
+        ui.weak(tr!(
+            "按 Windows 视频会话进程识别连接；真实连断、切屏和触摸仍待验证。",
+            "Detect sessions via the Windows video process. Live connections, screen switching and touch are untested.",
+            "Windows の映像セッション用プロセスから接続を検出します。実機での接続・切断、画面切り替え、タッチ操作は未検証です。",
+        ));
     }
 
     fn desktop_driver_controls(&mut self, ui: &mut egui::Ui) {
@@ -106,9 +155,9 @@ impl SettingsWindow {
         self.show_virtual_display_status(ui);
         ui.horizontal_wrapped(|ui| {
             let retry_label = if self.status.driver_reconnecting {
-                "正在连接…"
+                tr!("正在连接…", "Connecting…", "接続中…")
             } else {
-                "重试连接"
+                tr!("重试连接", "Retry connection", "再接続")
             };
             if ui
                 .add_enabled(
@@ -119,7 +168,7 @@ impl SettingsWindow {
             {
                 self.actions.push(SettingsAction::RetryDriverConnection);
             }
-            if ui.button("安装或修复驱动").clicked() {
+            if ui.button(tr!("安装或修复驱动", "Install or repair driver", "ドライバーをインストール・修復")).clicked() {
                 self.actions.push(SettingsAction::InstallDriver);
             }
         });
@@ -129,15 +178,15 @@ impl SettingsWindow {
     fn desktop_diagnostics(&mut self, ui: &mut egui::Ui) {
         ui.scope(|ui| self.desktop_driver_controls(ui));
         if !self.status.elevated {
-            ui.collapsing("高级与权限", |ui| {
+            ui.collapsing(tr!("高级与权限", "Advanced & permissions", "詳細設定と権限"), |ui| {
                 self.editing_controls(ui);
-                if ui.button("以管理员身份重启").clicked() {
+                if ui.button(tr!("以管理员身份重启", "Restart as administrator", "管理者として再起動")).clicked() {
                     self.actions.push(SettingsAction::RestartElevated);
                 }
             });
         }
         ui.separator();
-        ui.collapsing("运行日志", |ui| {
+        ui.collapsing(tr!("运行日志", "Activity log", "動作ログ"), |ui| {
             let mut logs = self.logs.as_str();
             egui::ScrollArea::vertical()
                 .id_salt("desktop-runtime-log")
@@ -159,18 +208,30 @@ impl SettingsWindow {
         ui.scope(|ui| {
             self.editing_controls(ui);
             self.update_controls(ui);
-            ui.checkbox(&mut cfg.auto_check_updates, "启动时自动检查新版本")
-                .on_hover_text("自动下载前校对 SHA-256 校验和。");
+            ui.checkbox(&mut cfg.auto_check_updates, tr!("启动时自动检查新版本", "Check for updates at startup", "起動時に更新を自動で確認"))
+                .on_hover_text(tr!(
+                    "自动下载前校对 SHA-256 校验和。",
+                    "Verifies the SHA-256 checksum of the update package.",
+                    "更新パッケージの SHA-256 チェックサムを検証します。",
+                ));
         });
 
         ui.separator();
-        ui.strong("开源信息");
-        ui.label("MIT License。参考 nicocart/snug-win、zephyr4123/snug 和 Phosphor Icons。");
-        ui.label("虚拟屏组件源自 MolotovCherry/virtual-display-rs。");
-        if ui.add_enabled(!self.read_only, egui::Button::new("打开 GitHub 仓库")).clicked() {
+        ui.strong(tr!("开源信息", "Open source", "オープンソース情報"));
+        ui.label(tr!(
+            "MIT License。参考 nicocart/snug-win、zephyr4123/snug 和 Phosphor Icons。",
+            "MIT License. Credits: nicocart/snug-win, zephyr4123/snug and Phosphor Icons.",
+            "MIT ライセンス。参考：nicocart/snug-win、zephyr4123/snug、Phosphor Icons。",
+        ));
+        ui.label(tr!(
+            "虚拟屏组件源自 MolotovCherry/virtual-display-rs。",
+            "Virtual display driver: MolotovCherry/virtual-display-rs.",
+            "仮想ディスプレイドライバー：MolotovCherry/virtual-display-rs。",
+        ));
+        if ui.add_enabled(!self.read_only, egui::Button::new(tr!("打开 GitHub 仓库", "View on GitHub", "GitHub で開く"))).clicked() {
             self.actions.push(SettingsAction::OpenRepository);
         }
-        ui.collapsing("随附字体与图标许可", |ui| {
+        ui.collapsing(tr!("随附字体与图标许可", "Font and icon licenses", "フォントとアイコンのライセンス"), |ui| {
             for (name, license) in [
                 (
                     "Hack-Regular",

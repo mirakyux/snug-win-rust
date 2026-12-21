@@ -11,6 +11,8 @@ use thiserror::Error;
 use crate::geometry::Size;
 use crate::screen_fit::{PhoneSpec, ScreenFit};
 
+mod packed;
+
 /// 虚拟手机屏的显示名（C# `PhoneScreenSpec.Name`）。
 pub const PHONE_SCREEN_NAME: &str = "Snug 手机屏";
 
@@ -55,12 +57,12 @@ impl DeviceKind {
         }
     }
 
-    /// 界面上的中文名（C# `DisplayName()`）。
+    /// 界面名称，不用于序列化设备类型。
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Phone => "手机",
-            Self::Tablet => "平板",
-            Self::Computer => "电脑",
+            Self::Phone => tr!("手机", "Phone", "スマホ"),
+            Self::Tablet => tr!("平板", "Tablet", "タブレット"),
+            Self::Computer => tr!("电脑", "Computer", "パソコン"),
         }
     }
 
@@ -84,11 +86,11 @@ pub enum ScreenOrientation {
 }
 
 impl ScreenOrientation {
-    /// 界面上的中文名（C# `DisplayName()`）。
+    /// 界面名称，不用于序列化屏幕方向。
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Portrait => "竖屏",
-            Self::Landscape => "横屏",
+            Self::Portrait => tr!("竖屏", "Portrait", "縦向き"),
+            Self::Landscape => tr!("横屏", "Landscape", "横向き"),
         }
     }
 
@@ -175,6 +177,11 @@ pub struct PhoneModel {
 impl PhoneModel {
     pub fn id(&self) -> String {
         format!("{} {}", self.brand, self.name)
+    }
+
+    // Screen rows resolve the saved (untranslated) ID on every frame.
+    fn matches_id(&self, id: &str) -> bool {
+        id.strip_prefix(&self.brand).and_then(|s| s.strip_prefix(' ')) == Some(self.name.as_str())
     }
 }
 
@@ -304,8 +311,9 @@ struct RawModel {
 impl PhoneCatalog {
     pub fn bundled() -> &'static Self {
         static CATALOG: std::sync::LazyLock<PhoneCatalog> = std::sync::LazyLock::new(|| {
-            PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json"))
-                .expect("the bundled device catalog must be valid")
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/phone-models.pack"));
+            let json = String::from_utf8(packed::unpack(bytes)).expect("bundled catalog must be UTF-8");
+            PhoneCatalog::from_json(&json).expect("the bundled device catalog must be valid")
         });
         &CATALOG
     }
@@ -386,12 +394,12 @@ impl PhoneCatalog {
 
     /// 按机型名找（C# `FindModel(id)`，不限种类）。
     pub fn find_model(&self, id: &str) -> Option<&PhoneModel> {
-        self.models().find(|m| m.id() == id)
+        self.models().find(|m| m.matches_id(id))
     }
 
     /// 按机型名 + 种类找（C# `FindModel(id, kind)`）。
     pub fn find_model_of_kind(&self, id: &str, kind: DeviceKind) -> Option<&PhoneModel> {
-        self.models().find(|m| m.id() == id && m.kind == kind)
+        self.models().find(|m| m.kind == kind && m.matches_id(id))
     }
 
     /// 启动时按机型名核对机型库，命中就用库里的数值（机型库改名/删除时沿用存下的）。
@@ -670,12 +678,14 @@ mod tests {
     }
 
     #[test]
+    fn bundled_catalog_preserves_every_brand_and_model_in_source_order() {
+        let source = PhoneCatalog::from_json(include_str!("../../../assets/phone-models.json")).unwrap();
+        assert_eq!(PhoneCatalog::bundled().brands, source.brands);
+    }
+
+    #[test]
     fn bundled_catalog_migrates_upstream_ipad_model_names() {
-        let catalog = PhoneCatalog::from_json(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../assets/phone-models.json"
-        )))
-        .expect("bundled catalog");
+        let catalog = PhoneCatalog::bundled();
         let choice = PhoneChoice {
             model: Some("Apple iPad mini (6th generation)".to_string()),
             screen: PhoneScreenSpec::new(1488, 2266, Some(744)),

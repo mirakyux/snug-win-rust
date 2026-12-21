@@ -118,6 +118,8 @@ impl std::fmt::Display for DisplayModeInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OtherDisplay {
     pub display_id: u32,
+    /// 确认恢复对象仍是原来的物理输出。显示源编号和设备名都可能被复用。
+    pub physical_path: String,
     pub device_name: String,
     pub friendly_name: String,
     pub mode: DisplayModeInfo,

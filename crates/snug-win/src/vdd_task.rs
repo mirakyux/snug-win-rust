@@ -38,6 +38,7 @@ use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_BSTR};
 use windows::core::{BSTR, HSTRING, Interface};
 
 use crate::vdd_broker::ProcessIdentity;
+use snug_core::tr;
 
 const TASK_PREFIX: &str = "Snug-VddBroker-";
 const HELPER_NAME: &str = "snug-vdd-broker.exe";
@@ -154,7 +155,11 @@ impl SecurityDescriptor {
         unsafe { GetSecurityDescriptorControl(self.0, &mut control, &mut revision) }
             .map_err(windows_error)?;
         if control & SE_DACL_PROTECTED.0 == 0 {
-            return Err(denied("驱动权限代理的访问列表未受保护"));
+            return Err(denied(tr!(
+                "驱动权限代理的访问列表未受保护",
+                "The driver broker’s access control list is not protected",
+                "ドライバー権限ブローカーのアクセス制御リストが保護されていません"
+            )));
         }
         let mut present = Default::default();
         let mut defaulted = Default::default();
@@ -162,7 +167,11 @@ impl SecurityDescriptor {
         unsafe { GetSecurityDescriptorDacl(self.0, &mut present, &mut dacl, &mut defaulted) }
             .map_err(windows_error)?;
         if !present.as_bool() || dacl.is_null() {
-            return Err(denied("驱动权限代理的访问列表缺失"));
+            return Err(denied(tr!(
+                "驱动权限代理的访问列表缺失",
+                "The driver broker’s access control list is missing",
+                "ドライバー権限ブローカーのアクセス制御リストがありません"
+            )));
         }
         Ok(dacl)
     }
@@ -176,7 +185,11 @@ impl Drop for SecurityDescriptor {
 
 fn require_acl(actual: &SecurityDescriptor, expected_sddl: &str) -> io::Result<()> {
     if actual.protected_aces()? != SecurityDescriptor::parse(expected_sddl)?.protected_aces()? {
-        return Err(denied("驱动权限代理的访问列表与预期不符"));
+        return Err(denied(tr!(
+            "驱动权限代理的访问列表与预期不符",
+            "The driver broker’s access control list does not match the expected permissions",
+            "ドライバー権限ブローカーのアクセス制御リストが想定と異なります"
+        )));
     }
     Ok(())
 }
@@ -204,7 +217,11 @@ fn file_descriptor(file: &fs::File) -> io::Result<SecurityDescriptor> {
 fn open_protected_directory(path: &Path) -> io::Result<fs::File> {
     let attrs = fs::symlink_metadata(path)?;
     if !attrs.is_dir() || attrs.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(denied("驱动权限代理目录不是普通目录"));
+        return Err(denied(tr!(
+            "驱动权限代理目录不是普通目录",
+            "The driver broker folder is not a regular directory",
+            "ドライバー権限ブローカーのフォルダーが通常のディレクトリではありません"
+        )));
     }
     let directory = fs::OpenOptions::new()
         .access_mode((READ_CONTROL | FILE_READ_ATTRIBUTES).0)
@@ -212,7 +229,11 @@ fn open_protected_directory(path: &Path) -> io::Result<fs::File> {
         .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
         .open(path)?;
     if directory.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(denied("驱动权限代理目录包含重解析点"));
+        return Err(denied(tr!(
+            "驱动权限代理目录包含重解析点",
+            "The driver broker folder contains a reparse point",
+            "ドライバー権限ブローカーのフォルダーに再解析ポイントがあります"
+        )));
     }
     require_acl(&file_descriptor(&directory)?, DIRECTORY_ACL)?;
     Ok(directory)
@@ -239,7 +260,11 @@ fn mapped_executable() -> io::Result<fs::File> {
         || !String::from_utf16_lossy(&mapped[..mapped_len])
             .eq_ignore_ascii_case(&String::from_utf16_lossy(&opened[..opened_len]))
     {
-        return Err(denied("无法确认复制来源与当前运行的 Snug 一致"));
+        return Err(denied(tr!(
+            "无法确认复制来源与当前运行的 Snug 一致",
+            "Cannot verify that the source file matches the running copy of Snug",
+            "コピー元が実行中の Snug と同一か確認できません"
+        )));
     }
     Ok(source)
 }
@@ -251,7 +276,11 @@ fn existing_regular_file(path: &Path) -> io::Result<bool> {
         {
             Ok(true)
         }
-        Ok(_) => Err(denied("驱动权限代理路径不是普通文件")),
+        Ok(_) => Err(denied(tr!(
+            "驱动权限代理路径不是普通文件",
+            "The driver broker path does not point to a regular file",
+            "ドライバー権限ブローカーのパスが通常のファイルを指していません"
+        ))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
@@ -261,7 +290,11 @@ pub(crate) fn install_protected_copy(path: &Path) -> io::Result<bool> {
     let mut source = mapped_executable()?;
     let directory = path
         .parent()
-        .ok_or_else(|| io::Error::other("驱动权限代理路径无效"))?;
+        .ok_or_else(|| io::Error::other(tr!(
+            "驱动权限代理路径无效",
+            "Invalid driver broker path",
+            "ドライバー権限ブローカーのパスが無効です"
+        )))?;
     match crate::system_paths::create_protected_directory(directory) {
         Ok(()) => (),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
@@ -299,7 +332,11 @@ pub(crate) fn install_protected_copy(path: &Path) -> io::Result<bool> {
 }
 
 pub(crate) fn verify_protected_copy(path: &Path) -> io::Result<()> {
-    let directory = path.parent().ok_or_else(|| denied("受保护程序目录无效"))?;
+    let directory = path.parent().ok_or_else(|| denied(tr!(
+        "受保护程序目录无效",
+        "Invalid protected program folder",
+        "保護されたプログラムフォルダーが無効です"
+    )))?;
     let _directory = open_protected_directory(directory)?;
     let file = fs::OpenOptions::new()
         .access_mode((READ_CONTROL | FILE_READ_ATTRIBUTES).0)
@@ -308,7 +345,11 @@ pub(crate) fn verify_protected_copy(path: &Path) -> io::Result<()> {
         .open(path)?;
     let info = file.metadata()?;
     if !info.is_file() || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err(denied("受保护程序必须是普通文件"));
+        return Err(denied(tr!(
+            "受保护程序必须是普通文件",
+            "The protected executable must be a regular file",
+            "保護された実行ファイルには通常のファイルを指定してください"
+        )));
     }
     require_acl(&file_descriptor(&file)?, HELPER_ACL)
 }
@@ -367,7 +408,11 @@ pub(crate) fn scheduled_task(folder: &ITaskFolder, name: &BSTR) -> io::Result<Op
 
 pub(crate) fn path_text(path: &Path) -> io::Result<&str> {
     path.to_str()
-        .ok_or_else(|| io::Error::other("驱动权限代理路径无法表示为 Unicode"))
+        .ok_or_else(|| io::Error::other(tr!(
+            "驱动权限代理路径无法表示为 Unicode",
+            "The driver broker path cannot be represented in Unicode",
+            "ドライバー権限ブローカーのパスを Unicode で表現できません"
+        )))
 }
 
 pub(crate) fn verify_task_acl(task: &IRegisteredTask, sid: &str) -> io::Result<()> {
@@ -390,7 +435,11 @@ pub(crate) fn verify_task_acl(task: &IRegisteredTask, sid: &str) -> io::Result<(
             || !IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
                 && !IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
         {
-            return Err(denied("驱动权限代理任务不属于管理员"));
+            return Err(denied(tr!(
+                "驱动权限代理任务不属于管理员",
+                "The driver broker task is not owned by an administrator",
+                "ドライバー権限ブローカーのタスクの所有者が管理者ではありません"
+            )));
         }
 
     }
@@ -423,7 +472,11 @@ fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Resu
             || trigger_count != 0
             || action_count != 1
         {
-            return Err(denied("驱动权限代理任务的账户、触发器或操作不符"));
+            return Err(denied(tr!(
+                "驱动权限代理任务的账户、触发器或操作不符",
+                "The driver broker task has an unexpected account, trigger, or action",
+                "ドライバー権限ブローカーのタスクのアカウント、トリガー、または操作が想定と異なります"
+            )));
         }
         let action: IExecAction = actions
             .get_Item(1)
@@ -448,7 +501,11 @@ fn verify_task(task: &IRegisteredTask, sid: &str, executable: &Path) -> io::Resu
                 .to_string()
                 .eq_ignore_ascii_case(path_text(executable.parent().unwrap())?)
         {
-            return Err(denied("驱动权限代理的启动命令不符"));
+            return Err(denied(tr!(
+                "驱动权限代理的启动命令不符",
+                "Unexpected launch command for the driver broker",
+                "ドライバー権限ブローカーの起動コマンドが想定と異なります"
+            )));
         }
     }
     Ok(())
@@ -531,7 +588,11 @@ pub fn set_enabled(enabled: bool, parent_pid: u32) -> io::Result<()> {
         || !caller.same_user_session(&parent)
         || !crate::elevation::is_same_executable_process(parent_pid)?
     {
-        return Err(denied("请使用当前登录账户的管理员权限设置驱动授权"));
+        return Err(denied(tr!(
+            "请使用当前登录账户的管理员权限设置驱动授权",
+            "Use administrator rights on the signed-in account to authorize the driver",
+            "現在サインインしているアカウントの管理者権限でドライバーを承認してください"
+        )));
     }
     set_for_account(enabled, &caller)
 }
@@ -540,7 +601,11 @@ pub fn set_enabled(enabled: bool, parent_pid: u32) -> io::Result<()> {
 pub fn set_enabled_from_elevated_app(enabled: bool) -> io::Result<()> {
     let caller = current_identity()?;
     if !caller.elevated() || caller.session_id() == 0 {
-        return Err(denied("请使用当前登录账户的管理员权限设置驱动授权"));
+        return Err(denied(tr!(
+            "请使用当前登录账户的管理员权限设置驱动授权",
+            "Use administrator rights on the signed-in account to authorize the driver",
+            "現在サインインしているアカウントの管理者権限でドライバーを承認してください"
+        )));
     }
     set_for_account(enabled, &caller)
 }
@@ -624,21 +689,37 @@ fn valid_arguments(parent: u32, pipe: &str) -> bool {
 
 pub(crate) fn launch(parent: u32, pipe: &str) -> io::Result<()> {
     if parent != std::process::id() || !valid_arguments(parent, pipe) {
-        return Err(denied("驱动权限代理任务参数无效"));
+        return Err(denied(tr!(
+            "驱动权限代理任务参数无效",
+            "Invalid driver broker task arguments",
+            "ドライバー権限ブローカーのタスク引数が無効です"
+        )));
     }
     let caller = current_identity()?;
     let session = i32::try_from(caller.session_id())
         .ok()
         .filter(|id| *id > 0)
-        .ok_or_else(|| denied("驱动权限代理要求交互式 Windows 会话"))?;
+        .ok_or_else(|| denied(tr!(
+            "驱动权限代理要求交互式 Windows 会话",
+            "The driver broker requires an interactive Windows session",
+            "ドライバー権限ブローカーには Windows の対話型セッションが必要です"
+        )))?;
     let _com = Com::enter()?;
     let (_, folder) = connect()?;
     let name = BSTR::from(task_name(caller.sid()));
     let task = scheduled_task(&folder, &name)?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "尚未设置驱动后台权限"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, tr!(
+            "尚未设置驱动后台权限",
+            "Background driver access has not been set up",
+            "ドライバーのバックグラウンドアクセスが未設定です"
+        )))?;
     verify_task(&task, caller.sid(), &helper_path(caller.sid())?)?;
     if !unsafe { task.Enabled() }.map_err(windows_error)?.as_bool() {
-        return Err(denied("驱动后台权限已停用"));
+        return Err(denied(tr!(
+            "驱动后台权限已停用",
+            "Background driver access is disabled",
+            "ドライバーのバックグラウンドアクセスが無効です"
+        )));
     }
     let params = task_arguments(parent, pipe)?;
     unsafe { task.RunEx(&params, TASK_RUN_USE_SESSION_ID.0, session, &BSTR::new()) }
@@ -649,7 +730,11 @@ pub(crate) fn launch(parent: u32, pipe: &str) -> io::Result<()> {
 fn task_arguments(parent: u32, pipe: &str) -> io::Result<VARIANT> {
     let array = unsafe { SafeArrayCreateVector(VT_BSTR, 0, 2) };
     if array.is_null() {
-        return Err(io::Error::other("无法创建驱动任务参数"));
+        return Err(io::Error::other(tr!(
+            "无法创建驱动任务参数",
+            "Could not create driver task arguments",
+            "ドライバーのタスク引数を作成できません"
+        )));
     }
     let arguments = Arguments(array);
     for (index, value) in [BSTR::from(parent.to_string()), BSTR::from(pipe)]

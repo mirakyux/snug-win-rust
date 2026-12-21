@@ -68,20 +68,28 @@ impl Shots {
                         ui.vertical_centered(|ui| match overlay {
                             ScreenshotOverlay::Preview(image) => {
                                 ui.label(
-                                    egui::RichText::new("已复制到剪贴板").color(egui::Color32::LIGHT_GREEN),
+                                    egui::RichText::new(tr!(
+                                        "已复制到剪贴板",
+                                        "Copied to clipboard",
+                                        "クリップボードにコピーしました",
+                                    )).color(egui::Color32::LIGHT_GREEN),
                                 );
                                 self.show_image(ctx, ui, &image, screen);
                                 ui.horizontal(|ui| {
-                                    if ui.button("裁剪").clicked() {
+                                    if ui.button(tr!("裁剪", "Crop", "切り抜き")).clicked() {
                                         self.inner.open_crop();
                                     }
-                                    if ui.button("关闭").clicked() {
+                                    if ui.button(tr!("关闭", "Close", "閉じる")).clicked() {
                                         self.inner.dismiss();
                                     }
                                 });
                             }
                             ScreenshotOverlay::Cropping(image) => {
-                                ui.label("拖动框选要裁剪的区域");
+                                ui.label(tr!(
+                                    "拖动框选要裁剪的区域",
+                                    "Drag to select an area to crop",
+                                    "ドラッグして切り抜く範囲を選択",
+                                ));
                                 let image_rect = self.show_image(ctx, ui, &image, screen);
                                 let response = ui.allocate_rect(
                                     image_rect,
@@ -106,7 +114,7 @@ impl Shots {
                                 }
                                 let finished = response.drag_stopped();
                                 ui.horizontal(|ui| {
-                                    if ui.button("取消").clicked() {
+                                    if ui.button(tr!("取消", "Cancel", "キャンセル")).clicked() {
                                         self.inner.cancel_crop();
                                         self.drag = Drag::default();
                                     }
@@ -126,7 +134,7 @@ impl Shots {
                             }
                             ScreenshotOverlay::Notice(notice) => {
                                 ui.label(egui::RichText::new(notice_text(notice)).size(16.0));
-                                if ui.button("关闭").clicked() {
+                                if ui.button(tr!("关闭", "Close", "閉じる")).clicked() {
                                     self.inner.dismiss();
                                 }
                             }
@@ -210,15 +218,27 @@ fn unit_selection(
     Some(Rect::new(left as f64, top as f64, (right - left) as f64, (bottom - top) as f64))
 }
 
-/// 提示文案（逐字对齐 C# `ScreenshotOverlayWindow`）。
+/// 中文提示文案与 C# `ScreenshotOverlayWindow` 对齐。
 fn notice_text(notice: ScreenshotNotice) -> &'static str {
     match notice {
-        ScreenshotNotice::Cropped => "已裁剪并复制到剪贴板",
-        ScreenshotNotice::NeedsPermission => "没有截屏权限：请检查系统的屏幕捕获权限",
-        ScreenshotNotice::WindowGone => "窗口已经不在了",
-        ScreenshotNotice::Failed => "截图失败",
-        ScreenshotNotice::CopyFailed => "截图成功，但写入剪贴板失败",
-        ScreenshotNotice::CropFailed => "裁剪失败",
+        ScreenshotNotice::Cropped => tr!(
+            "已裁剪并复制到剪贴板",
+            "Cropped and copied to clipboard",
+            "切り抜いてクリップボードにコピーしました",
+        ),
+        ScreenshotNotice::NeedsPermission => tr!(
+            "没有截屏权限：请检查系统的屏幕捕获权限",
+            "Allow screen capture in Windows settings.",
+            "Windows の設定で画面キャプチャを許可してください。",
+        ),
+        ScreenshotNotice::WindowGone => tr!("窗口已经不在了", "The window is no longer open.", "ウィンドウはすでに閉じています。"),
+        ScreenshotNotice::Failed => tr!("截图失败", "Couldn’t take a screenshot.", "スクリーンショットを撮れませんでした。"),
+        ScreenshotNotice::CopyFailed => tr!(
+            "截图成功，但写入剪贴板失败",
+            "Screenshot taken, but it couldn’t be copied to the clipboard.",
+            "撮影しましたが、クリップボードにコピーできませんでした。",
+        ),
+        ScreenshotNotice::CropFailed => tr!("裁剪失败", "Couldn’t crop the screenshot.", "画像を切り抜けませんでした。"),
     }
 }
 

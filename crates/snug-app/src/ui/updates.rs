@@ -33,7 +33,11 @@ impl PhoneHomeApp {
         if !service.is_configured() {
             crate::warn!("设置：更新检查不可用，构建时指定的发布仓库无效");
             self.settings
-                .set_update_state(UpdateUiState::CheckFailed("未配置发布仓库".to_string()));
+                .set_update_state(UpdateUiState::CheckFailed(tr!(
+                    "未配置发布仓库",
+                    "No release repository configured",
+                    "リリース元が未設定です"
+                ).into()));
             return;
         }
 
@@ -68,7 +72,11 @@ impl PhoneHomeApp {
                 self.install_after_update_check = false;
                 crate::warn!("设置：更新检查线程异常结束");
                 self.settings
-                    .set_update_state(UpdateUiState::CheckFailed("检查线程异常结束".to_string()));
+                    .set_update_state(UpdateUiState::CheckFailed(tr!(
+                        "检查线程异常结束",
+                        "The update check stopped unexpectedly",
+                        "更新の確認が予期せず終了しました"
+                    ).into()));
                 return;
             }
         };
@@ -128,7 +136,11 @@ impl PhoneHomeApp {
                 self.settings
                     .set_update_state(UpdateUiState::InstallFailed {
                         version,
-                        message: format!("无法打开更新入口：{error}"),
+                        message: trf!(
+                            "无法打开更新入口：{error}",
+                            "Could not open the updater: {error}",
+                            "更新画面を開けません：{error}"
+                        ),
                     });
             }
             return;
@@ -141,7 +153,7 @@ impl PhoneHomeApp {
             self.settings
                 .set_update_state(UpdateUiState::InstallFailed {
                     version,
-                    message: "未配置发布仓库".to_string(),
+                    message: tr!("未配置发布仓库", "No release repository configured", "リリース元が未設定です").into(),
                 });
             return;
         }
@@ -194,7 +206,11 @@ impl PhoneHomeApp {
                     self.settings
                         .set_update_state(UpdateUiState::InstallFailed {
                             version,
-                            message: "下载线程异常结束".to_string(),
+                            message: tr!(
+                                "下载线程异常结束",
+                                "The download stopped unexpectedly",
+                                "ダウンロードが予期せず終了しました"
+                            ).into(),
                         });
                     return;
                 }

@@ -8,30 +8,73 @@ use std::io;
 use std::sync::Arc;
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontTweak};
+use snug_core::i18n::{self, Language};
 
-/// 恢复原版 egui 字体后备，再优先选用系统中文字体（如果可用）。
+// 同一份清单决定打包的字形、UI 可用的常量以及测试覆盖范围。
+macro_rules! phosphor_icons {
+    ($($name:ident),+ $(,)?) => {
+        phosphor_source::subset! {
+            mod subset {
+                use regular::{$($name),+};
+            }
+        }
+        pub(crate) mod icons {
+            pub use super::subset::regular::{$($name),+};
+            #[cfg(test)]
+            pub(super) const ALL: &[&str] = &[$($name),+];
+        }
+    };
+}
+
+// 新增 Regular 图标时在这里加入名称，调用方使用 crate::embedded_fonts::icons::名称。
+phosphor_icons! {
+    APP_WINDOW, ARROW_COUNTER_CLOCKWISE, ARROW_LEFT, ARROW_RIGHT, ARROW_UP,
+    ARROW_U_UP_LEFT, CHECK, DEVICE_MOBILE, EYE, GEAR, MAGNIFYING_GLASS,
+    MINUS, PLUS, PUSH_PIN_SIMPLE, X, X_CIRCLE,
+}
+
+/// Register the shared texture hook only once, not on every language change.
 pub(crate) fn install(ctx: &egui::Context) -> std::io::Result<()> {
     ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(|ui| sync_viewport_font_atlas(ui.ctx())));
-    let candidates = [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyhl.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-        r"C:\Windows\Fonts\Deng.ttf",
-    ];
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let fonts = definitions(Some(bytes))?;
-        ctx.set_fonts(fonts);
-        crate::info!("已加载中文字体：{path}");
-        return Ok(());
+    let mut fonts = definitions()?;
+    let directory = snug_win::system_paths::system_directory()?.with_file_name("Fonts");
+    let chinese = ["msyh.ttc", "NotoSansSC-VF.ttf", "msyhl.ttc", "simhei.ttf", "simsun.ttc", "Deng.ttf"];
+    let japanese = ["meiryo.ttc", "YuGothM.ttc", "YuGothR.ttc", "NotoSansJP-VF.ttf", "msgothic.ttc"];
+    for (name, files) in [("zh", &chinese[..]), ("ja", &japanese[..])] {
+        if let Some(bytes) = files.iter().find_map(|file| std::fs::read(directory.join(file)).ok()) {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+        }
     }
-    crate::warn!("没有找到可用的中文字体，界面中文可能显示为方块");
-    // Keep bundled Latin and symbol fallback available without OS fonts.
-    ctx.set_fonts(definitions(None)?);
+    if !fonts.font_data.contains_key("zh") && !fonts.font_data.contains_key("ja") {
+        crate::warn!("没有找到可用的中日文字体，部分文本可能无法显示");
+    }
+    prioritize(&mut fonts, i18n::current());
+    ctx.set_fonts(fonts);
     Ok(())
+}
+
+/// FontData is shared by Arc. Switching language only reorders existing faces.
+pub(crate) fn refresh(ctx: &egui::Context) {
+    let mut fonts = ctx.fonts(|fonts| fonts.definitions().clone());
+    prioritize(&mut fonts, i18n::current());
+    ctx.set_fonts(fonts);
+}
+
+fn prioritize(fonts: &mut FontDefinitions, language: Language) {
+    // Keep both scripts for the language picker and app names. Use the native
+    // Han forms for the active locale and never use the icon subset for text.
+    for family in fonts.families.values_mut() {
+        family.retain(|name| name != "zh" && name != "ja");
+        for (locale, name) in [(Language::Chinese, "zh"), (Language::Japanese, "ja")] {
+            if fonts.font_data.contains_key(name) {
+                if language == locale {
+                    family.insert(0, name.into());
+                } else {
+                    family.push(name.into());
+                }
+            }
+        }
+    }
 }
 
 /// Keep the shared font texture large enough before egui submits glyph patches.
@@ -92,7 +135,7 @@ const ASSETS: [FontAsset; 4] = [
     },
 ];
 
-pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
+fn definitions() -> io::Result<FontDefinitions> {
     let mut font_data = BTreeMap::new();
     for asset in ASSETS {
         let bytes =
@@ -101,7 +144,8 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
         if !actual.eq_ignore_ascii_case(asset.sha256) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("内置字体 {} 的 SHA-256 不匹配", asset.name),
+                trf!("内置字体 {} 的 SHA-256 不匹配", "Bundled font {} failed SHA-256 verification.",
+                    "内蔵フォント {} の SHA-256 が一致しません。", asset.name),
             ));
         }
         let data = FontData::from_owned(bytes);
@@ -115,22 +159,17 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
         };
         font_data.insert(asset.name.to_owned(), Arc::new(data));
     }
-    let mut proportional = vec![
+    let proportional = vec![
         "Ubuntu-Light".to_owned(),
         "NotoEmoji-Regular".to_owned(),
         "emoji-icon-font".to_owned(),
     ];
-    let mut monospace = vec![
+    let monospace = vec![
         "Hack".to_owned(),
         "Ubuntu-Light".to_owned(),
         "NotoEmoji-Regular".to_owned(),
         "emoji-icon-font".to_owned(),
     ];
-    if let Some(bytes) = cjk_font {
-        font_data.insert("cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        proportional.insert(0, "cjk".to_owned());
-        monospace.insert(0, "cjk".to_owned());
-    }
     let mut definitions = FontDefinitions {
         font_data,
         families: BTreeMap::from([
@@ -138,7 +177,7 @@ pub fn definitions(cjk_font: Option<Vec<u8>>) -> io::Result<FontDefinitions> {
             (FontFamily::Monospace, monospace),
         ]),
     };
-    egui_phosphor::add_to_fonts(&mut definitions, egui_phosphor::Variant::Regular);
+    phosphor_source::add_font_bytes_to_fonts(&mut definitions, "phosphor", &subset::regular::FONT);
     Ok(definitions)
 }
 
@@ -148,7 +187,7 @@ mod tests {
 
     #[test]
     fn keeps_bundled_egui_font_metadata_and_phosphor_fallback_order() {
-        let definitions = definitions(None).unwrap();
+        let definitions = definitions().unwrap();
         assert_eq!(definitions.font_data.len(), 5);
         assert_eq!(
             definitions.families[&FontFamily::Proportional],
@@ -167,6 +206,11 @@ mod tests {
         assert_eq!(definitions.font_data["Ubuntu-Light"].index, 0);
         assert_eq!(definitions.font_data["NotoEmoji-Regular"].index, 0);
         assert_eq!(definitions.font_data["emoji-icon-font"].index, 0);
+        let phosphor = definitions.font_data["phosphor"].as_ref().as_ref();
+        assert!(
+            phosphor.len() < phosphor_source::Variant::Regular.font_bytes().len(),
+            "the UI must register the icon subset, not the full Phosphor font"
+        );
         assert_eq!(definitions.font_data["Hack"].tweak, FontTweak::default());
         assert_eq!(
             definitions.font_data["Ubuntu-Light"].tweak,
@@ -198,7 +242,7 @@ mod tests {
     #[test]
     fn embedded_fonts_render_ascii_and_original_symbol_fallback_without_system_fonts() {
         let context = eframe::egui::Context::default();
-        context.set_fonts(definitions(None).unwrap());
+        context.set_fonts(definitions().unwrap());
         let mut output = context.run_ui(eframe::egui::RawInput::default(), |ui| {
             ui.ctx().fonts_mut(|fonts| {
                 for family in [FontFamily::Proportional, FontFamily::Monospace] {
@@ -208,16 +252,14 @@ mod tests {
                 }
                 let proportional = eframe::egui::FontId::proportional(16.0);
                 assert!(fonts.has_glyphs(&proportional, "⏏ ⚙ 📱 📷 🔍"));
-                assert!(fonts.has_glyphs(
-                    &proportional,
-                    egui_phosphor::regular::PUSH_PIN_SIMPLE
-                ));
-                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_LEFT));
-                assert!(fonts.has_glyphs(&proportional, egui_phosphor::regular::ARROW_UP));
-                assert!(fonts.has_glyphs(
-                    &proportional,
-                    egui_phosphor::regular::MAGNIFYING_GLASS
-                ));
+                let glyphs = fonts.characters(&FontFamily::Proportional);
+                for icon in icons::ALL {
+                    let codepoint = icon.chars().next().unwrap();
+                    assert!(
+                        glyphs.get(&codepoint).is_some_and(|faces| faces.iter().any(|face| face == "phosphor")),
+                        "missing Phosphor icon U+{:04X}", codepoint as u32
+                    );
+                }
                 let monospace = eframe::egui::FontId::monospace(16.0);
                 assert!(fonts.has_glyphs(&monospace, "→ ● ⏏ ⚙ 📱 📷 🔍"));
             });
@@ -229,7 +271,7 @@ mod tests {
     fn alternating_dpi_viewports_can_append_glyphs_to_the_larger_atlas() {
         use eframe::egui;
         let ctx = egui::Context::default();
-        ctx.set_fonts(definitions(None).unwrap());
+        ctx.set_fonts(definitions().unwrap());
         ctx.on_end_pass("snug-viewport-font-atlas", Arc::new(|ui| sync_viewport_font_atlas(ui.ctx())));
         ctx.set_embed_viewports(false);
         let child = egui::ViewportId::from_hash_of("settings");
@@ -257,13 +299,34 @@ mod tests {
     }
 
     #[test]
-    fn cjk_font_is_inserted_first_but_never_required_for_embedded_fallbacks() {
-        let bundled = definitions(None).unwrap();
-        let ubuntu_bytes = bundled.font_data["Ubuntu-Light"].as_ref().as_ref().to_vec();
-        let with_cjk = definitions(Some(ubuntu_bytes)).unwrap();
-        assert_eq!(with_cjk.families[&FontFamily::Proportional][0], "cjk");
-        assert_eq!(with_cjk.families[&FontFamily::Monospace][0], "cjk");
-        assert_eq!(with_cjk.font_data.len(), 6);
-        assert_eq!(bundled.font_data.len(), 5);
+    fn language_changes_reuse_fonts_and_keep_text_ahead_of_icons() {
+        let ctx = egui::Context::default();
+        install(&ctx).unwrap();
+        for lang in [Language::Chinese, Language::English, Language::Japanese, Language::English] {
+            i18n::with_language(lang, || {
+                ctx.run_ui(Default::default(), |ui| refresh(ui.ctx())).drop_without_applying_deltas();
+                ctx.run_ui(Default::default(), |ui| ui.ctx().fonts_mut(|fonts| {
+                    let defs = fonts.definitions();
+                    let family = &defs.families[&FontFamily::Proportional];
+                    for (locale, name) in [(Language::Chinese, "zh"), (Language::Japanese, "ja")] {
+                        if defs.font_data.contains_key(name) {
+                            assert_eq!(family.iter().filter(|s| *s == name).count(), 1);
+                            if lang == locale {
+                                assert_eq!(family[0], name);
+                            }
+                        }
+                    }
+                    if lang == Language::English {
+                        assert_eq!(&family[..2], ["Ubuntu-Light", "phosphor"]);
+                        assert_eq!(defs.families[&FontFamily::Monospace][0], "Hack");
+                    }
+                    let font = egui::FontId::proportional(18.0);
+                    if defs.font_data.contains_key("ja") && defs.font_data.contains_key("zh") {
+                        assert!(fonts.has_glyphs(&font, "简体中文 日本語 フォント あいうえお"));
+                    }
+                    assert!(fonts.has_glyphs(&font, "English"));
+                })).drop_without_applying_deltas();
+            });
+        }
     }
 }

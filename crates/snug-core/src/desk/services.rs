@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use crate::geometry::Rect;
 use crate::screen_fit::ScreenFit;
-use crate::windows::{AppInfo, DisplayModeInfo, OtherDisplay, WindowInfo, WindowKey};
+use crate::windows::{AppInfo, OtherDisplay, WindowInfo, WindowKey};
 
 /// Win32 workspace coordinates must round-trip through WINDOWPLACEMENT, including
 /// the normal size to use when a maximized window is later restored.
@@ -87,6 +87,19 @@ pub enum PhoneScreenErrorKind {
     NeverOnline,
     SharedSource,
     PhysicalDisplayLost,
+    PrimaryChanged,
+    PhysicalIdentityUncertain,
+    TargetInactive,
+}
+
+impl PhoneScreenErrorKind {
+    /// Driver readiness does not establish that the original physical desktop is safe.
+    pub(crate) fn requires_manual_retry(self) -> bool {
+        matches!(
+            self,
+            Self::PhysicalDisplayLost | Self::PrimaryChanged | Self::PhysicalIdentityUncertain
+        )
+    }
 }
 
 /// 加手机屏失败（对应 C# `PhoneScreenException`）。
@@ -107,7 +120,10 @@ impl PhoneScreenException {
             }
             PhoneScreenErrorKind::NeverOnline => "手机屏已创建但系统未将其上线",
             PhoneScreenErrorKind::SharedSource => "手机屏与其他显示目标共享桌面源，未能确认为独立扩展屏",
-            PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体显示器持续离线或主屏身份发生变化",
+            PhoneScreenErrorKind::PhysicalDisplayLost => "原有实体屏已离开活动桌面",
+            PhoneScreenErrorKind::PrimaryChanged => "主显示器已改变",
+            PhoneScreenErrorKind::PhysicalIdentityUncertain => "无法确认原有实体屏的身份",
+            PhoneScreenErrorKind::TargetInactive => "Windows 已识别虚拟屏，但尚未将其加入桌面",
         };
         Self {
             kind,
@@ -138,6 +154,10 @@ impl std::fmt::Display for PhoneScreenException {
 
 impl std::error::Error for PhoneScreenException {}
 
+/// 仅用于本次加撤屏，等其它屏的模式恢复后再核对布局。提交前调用传入的
+/// 拓扑变更通知；提交后即使未能确认结果，也返回 true 让桌面先稳定再还原窗口。
+pub type LayoutRepair<'a> = Box<dyn FnOnce(&dyn Fn()) -> bool + 'a>;
+
 /// 虚拟手机屏（对应 C# `IPhoneDisplays`）。
 pub trait PhoneDisplays: Send + Sync {
     /// An existing external display may host Snug without a desktop topology change.
@@ -156,12 +176,23 @@ pub trait PhoneDisplays: Send + Sync {
         self.create(fit)
     }
 
+    fn create_with_layout(
+        &self,
+        fit: ScreenFit,
+        name: &str,
+    ) -> Result<(u32, Option<LayoutRepair<'_>>), PhoneScreenException> {
+        self.create_named(fit, name).map(|id| (id, None))
+    }
+
     /// 把已有手机屏改成新的比例。
     fn reshape(&self, display_id: u32, fit: ScreenFit) -> bool;
     fn fit_of(&self, display_id: u32) -> Option<ScreenFit>;
     /// 撤掉手机屏，返回桌面输出是否已经下线、可以开始新的会话。
     /// 平台可以继续保留未获驱动确认的归属记录，并避免复用这些编号。
     fn retire(&self, display_id: u32) -> bool;
+    fn retire_with_layout(&self, display_id: u32) -> (bool, Option<LayoutRepair<'_>>) {
+        (self.retire(display_id), None)
+    }
     fn is_online(&self, display_id: u32) -> bool;
     /// Periodic maintenance only for a previously ready, still wanted display.
     fn check_ready_display(&self, _display_id: u32, _observed: &[(u32, String)]) {}
@@ -172,7 +203,7 @@ pub trait PhoneDisplays: Send + Sync {
     fn window_area_of(&self, display_id: u32) -> Option<Rect>;
     fn main_area(&self) -> Option<Rect>;
     fn other_displays(&self) -> Vec<OtherDisplay>;
-    fn set_mode(&self, display_id: u32, mode: DisplayModeInfo, permanently: bool);
+    fn set_mode(&self, saved: &OtherDisplay, permanently: bool);
 }
 
 /// Relative input cannot always prove whether the application consumed every step.
@@ -188,6 +219,10 @@ pub trait WindowControl: Send + Sync {
     fn exists(&self, window: WindowKey) -> bool;
     /// OS process creation time distinguishes recycled PIDs across recovery.
     fn process_start_stamp(&self, pid: i32) -> Option<u64>;
+    /// A verified foreground HWND and its owning process. None if unavailable.
+    fn foreground_window(&self) -> Option<WindowKey> { None }
+    /// Includes hidden top-level windows. An incomplete scan cannot establish newness.
+    fn top_level_windows(&self, _pid: i32) -> Option<Vec<WindowKey>> { None }
     fn focused_text_input(&self, _window: WindowKey) -> bool { false }
     fn saved_placement(&self, _window: WindowKey) -> Option<SavedWindowPlacement> { None }
     fn restore_placement(&self, _window: WindowKey, _saved: SavedWindowPlacement) -> bool { false }

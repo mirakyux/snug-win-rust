@@ -28,6 +28,7 @@ pub mod elevation;
 mod logging;
 pub mod placement;
 mod process;
+mod remote_host;
 pub mod rustdesk;
 pub mod screenshot;
 pub mod selection_action;
@@ -63,6 +64,32 @@ pub use window::{WinDesktop, WinWindows, find_own_window, frame_of, request_own_
 
 pub use logging::{info, set_info_sink, set_warn_sink, warn};
 pub use theme::system_uses_light_theme;
+
+/// Windows display language, independent of the user's regional number/date format.
+pub fn system_language() -> snug_core::i18n::Language {
+    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    language_for_id(id)
+}
+
+fn language_for_id(id: u16) -> snug_core::i18n::Language {
+    use snug_core::i18n::Language;
+    // PRIMARYLANGID discards regional sublanguage bits.
+    match id & 0x03ff {
+        0x04 => Language::Chinese,
+        0x11 => Language::Japanese,
+        _ => Language::English,
+    }
+}
+
+#[test]
+fn windows_display_language_ignores_region_and_falls_back_to_english() {
+    use snug_core::i18n::Language;
+    assert_eq!(language_for_id(0x0804), Language::Chinese);
+    assert_eq!(language_for_id(0x0404), Language::Chinese);
+    assert_eq!(language_for_id(0x0411), Language::Japanese);
+    assert_eq!(language_for_id(0x0809), Language::English);
+    assert_eq!(language_for_id(0x040c), Language::English);
+}
 
 #[cfg(test)]
 pub(crate) use logging::{test_infos, test_warnings};

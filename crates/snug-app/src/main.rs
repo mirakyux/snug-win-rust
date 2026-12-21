@@ -5,13 +5,16 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[macro_use(tr, trf)]
+extern crate snug_core;
+
 mod bubble;
 mod controller;
-mod sunlogin_session;
 mod desktop_settings;
 mod display_layout;
 mod driver;
 mod embedded_fonts;
+mod host_session;
 mod library;
 mod computer_library;
 mod logging;
@@ -26,15 +29,18 @@ mod theme;
 mod shots;
 mod startup;
 mod tray;
-mod todesk_session;
 mod ui;
 
 use eframe::egui;
 use snug_core::Paths;
 
 fn main() -> eframe::Result<()> {
+    let system_language = snug_win::system_language();
+    snug_core::i18n::activate(snug_core::i18n::Language::System, system_language);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     if arguments.first().is_some_and(|arg| matches!(arg.as_str(), "--check-remote" | "--dump-remote")) {
+        let config = startup::load_config(&Paths::default(), false);
+        snug_core::i18n::activate(config.language, system_language);
         std::process::exit(remote_check::run(&arguments));
     }
     let preview_settings = arguments.iter().find_map(|argument| startup::phone_settings_preview(argument));
@@ -78,7 +84,8 @@ fn main() -> eframe::Result<()> {
     }
     if let Some(index) = arguments.iter().position(|arg| arg == "--wait-for-parent") {
         let wait = arguments.get(index + 1).and_then(|arg| arg.parse().ok())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "缺少先前实例的进程号"))
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                tr!("缺少先前实例的进程号", "Missing process ID for the previous instance.", "前のプロセスの ID が指定されていません。")))
             .and_then(snug_win::elevation::wait_for_same_executable_process);
         if let Err(error) = wait {
             snug_win::elevation::show_error_dialog(&error.to_string());
@@ -93,13 +100,15 @@ fn main() -> eframe::Result<()> {
                 Ok(()) => return Ok(()),
                 Err(error) if (error.code().0 as u32 & 0xffff) == 5 => return Ok(()),
                 Err(error) => {
-                    snug_win::elevation::show_error_dialog(&format!("无法以管理员身份启动 Snug：{error}"));
+                    snug_win::elevation::show_error_dialog(&trf!("无法以管理员身份启动 Snug：{error}",
+                        "Couldn't start Snug as administrator: {error}", "管理者として Snug を起動できませんでした：{error}"));
                     return Err(eframe::Error::AppCreation(Box::new(error)));
                 }
             }
         }
         startup::StartupPermission::RejectElevatedUpdate => {
-            snug_win::elevation::show_error_dialog("请从普通权限的桌面打开更新模式。");
+            snug_win::elevation::show_error_dialog(tr!("请从普通权限的桌面打开更新模式。",
+                "Open the updater without administrator privileges.", "管理者権限を使わずに更新を開始してください。"));
             return Ok(());
         }
         startup::StartupPermission::SkipOrdinaryBackground => return Ok(()),
@@ -107,8 +116,10 @@ fn main() -> eframe::Result<()> {
     }
     let paths = Paths::default();
     if let Err(err) = paths.ensure_dirs() {
-        snug_win::elevation::show_error_dialog(&format!(
+        snug_win::elevation::show_error_dialog(&trf!(
             "无法创建数据目录 {}：{err}",
+            "Couldn't create the data folder {}: {err}",
+            "データフォルダー {} を作成できませんでした：{err}",
             paths.data_dir().display(),
         ));
     }
@@ -167,6 +178,7 @@ fn main() -> eframe::Result<()> {
     crate::debug!("数据目录 {}", paths.data_dir().display());
 
     let mut config = startup::load_config(&paths, launch_mode == ui::LaunchMode::Normal);
+    snug_core::i18n::activate(config.language, system_language);
     if arguments.iter().any(|arg| arg == "--uu-super-screen") {
         config.use_uu_super_screen = true;
         config.windows_primary_screen = None;
@@ -195,7 +207,7 @@ fn main() -> eframe::Result<()> {
     let logical = fit.size(fit.base_width());
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title(ui::WINDOW_TITLE)
+        .with_title(ui::window_title())
         .with_decorations(false)
         // 不进任务栏：手机屏界面不是"应用程序窗口"，和 C# 的 HomeBar/PhoneHome 一样。
         .with_taskbar(false)
@@ -281,7 +293,10 @@ fn main() -> eframe::Result<()> {
 
     if let Err(err) = &result {
         crate::error!("界面异常退出：{err}");
-        snug_win::elevation::show_error_dialog(&format!("Snug 无法正常启动或运行：\n{err}\n\n请查看日志了解详情。"));
+        snug_win::elevation::show_error_dialog(&trf!(
+            "Snug 无法正常启动或运行：\n{err}\n\n请查看日志了解详情。",
+            "Snug couldn't run:\n{err}\n\nCheck the log for details.",
+            "Snug を実行できませんでした：\n{err}\n\n詳しくはログをご確認ください。"));
     } else {
         crate::info!("事件循环已退出");
     }

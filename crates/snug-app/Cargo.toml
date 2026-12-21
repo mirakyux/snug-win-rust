@@ -16,7 +16,8 @@ bundled-driver = []
 [dependencies]
 serde.workspace = true
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "glow", "wayland", "web_screen_reader", "x11"] }
-egui-phosphor = { version = "0.15.0", default-features = false, features = ["regular"] }
+# UI 只引用 embedded_fonts::icons 导出的子集，避免直接导入未打包的字形。
+phosphor-source = { package = "egui-phosphor", version = "0.15.0", default-features = false, features = ["subset"] }
 snug-core = { path = "../snug-core" }
 snug-win = { path = "../snug-win" }
 tray-icon = "0.28.0"

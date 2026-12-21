@@ -3,6 +3,8 @@
 //! 这一层刻意不依赖任何 Win32 API，所有平台副作用都在 `snug-win`。
 //! 移植自 `nicocart/snug-win`（MIT）的 `SnugWin.Core`，行为以 C# 版为准。
 
+#[macro_use]
+pub mod i18n;
 pub mod apps;
 pub mod config;
 pub mod crop;
