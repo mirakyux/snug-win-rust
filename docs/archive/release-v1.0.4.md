@@ -1,8 +1,8 @@
 # v1.0.4 发布记录
 
-2026-11-22 18:22（Asia/Shanghai）公开 [Snug v1.0.4](https://github.com/mirakyux/snug-win-rust/releases/tag/v1.0.4)。
+Snug v1.0.4 于 2026-11-22 18:22（Asia/Shanghai）公开。
 
-源码提交与标签 `v1.0.4` 均指向 `1121324351335ce56d3c3493ff229b7a794311e5`。后续文档提交只补充本记录与准确字节数，没有更改运行代码或发布附件。
+[v1.0.4 源码标签](https://github.com/mirakyux/snug-win-rust/tree/v1.0.4)指向提交 `1121324351335ce56d3c3493ff229b7a794311e5`。后续文档提交只补充本记录与准确字节数，没有更改运行代码或发布附件。
 
 ## 变化与简化
 
