@@ -41,7 +41,7 @@ Rust 与候选中的 `settings.rs`、`desktop.rs`、`desktop/screens.rs` 文件�
 
 ## 当前阻断
 
-1. **横屏 owner 隔离尚未完成实机通过，根因仍未知。** `docs/acceptance.md` 所记录的失配是驱动目标 `1920×1080`、桌面/source 仍为 `1080×1920`、identity rotation；runner 原始产物当前缺失，不能重核正式 CCD hold。静态审查确认 owned 模式路径只做 owner 保护的 VDD 更新和 Windows 模式读回，没有 source-mode 原生写入；模拟器测试只能证明“驱动目标接受但桌面不收敛”时会失败关闭。记录称应用未启动，因此不能归因于应用内方向逻辑；独立 runner 的路径也无法核实。新增只读 PATH/MODE 快照尚未在该实机运行，不能证明真实 CCD/驱动收敛。
+1. **横屏 owner 隔离尚未完成实机通过，根因仍未知。** `docs/development/end-to-end.md` 所记录的失配是驱动目标 `1920×1080`、桌面/source 仍为 `1080×1920`、identity rotation；runner 原始产物当前缺失，不能重核正式 CCD hold。静态审查确认 owned 模式路径只做 owner 保护的 VDD 更新和 Windows 模式读回，没有 source-mode 原生写入；模拟器测试只能证明“驱动目标接受但桌面不收敛”时会失败关闭。记录称应用未启动，因此不能归因于应用内方向逻辑；独立 runner 的路径也无法核实。新增只读 PATH/MODE 快照尚未在该实机运行，不能证明真实 CCD/驱动收敛。
 
    补充静态路径检查：owned `SnugReplace` 的 mode-list 变化会令驱动执行 monitor Departure/Arrival；Arrival 重新生成以请求 mode list 第一项为 preferred timing 的 EDID，`monitor_query_modes` 又枚举当前 mode list。结合实机已观察到 landscape target timing，可排除“候选代码没有发布 landscape target mode”这一简单解释，但不能推出 Windows 应同步改写 desktop source mode。此前 `adapter_commit_modes` 只返回成功且不记录路径信息；单凭这一点不能定因。本轮快照增加了只读 IPC request/result、monitor generation/Departure/Arrival、Arrival 的 OS LUID/target ID 以及有界 commit path/target timing 日志，保留原回调成功返回与锁边界；驱动尚未编译、签名、装载验证。`IDDCX_PATH` 不提供 source desktop、rotation 或 scaling，这些必须与 harness 同时段 CCD/desktop 事件关联。`configured_by_request` 只标识 monitor 创建请求，不证明后续异步 commit 的请求因果。下一次实机在 replacement 前、重到达后和至少 5 秒 hold 中采集两侧日志，才能区分未 commit、仅 target 更新、source 更新后回退等情形；未采到日志不能单独证明没有回调。
 2. **手机稳定性和异常恢复没有足够证据。** 30.05 分钟资源采样虽通过，但没有手机画面和每 5 分钟点击/滚动观察。UU 同进程导航、面板跳页/虚拟屏意外消失现场、受控故障恢复、正常退出和重启、强杀残留恢复，以及手机交互长稳均未完成。

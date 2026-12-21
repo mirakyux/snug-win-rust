@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     这不是验收，是**发版门禁**。真机行为（建屏、撤屏、托盘、主题…）仍然要照
-    docs/acceptance.md 手点一遍；这里只保证发出去的那个 exe 是发布形态：
+    docs/development/end-to-end.md 手点一遍；这里只保证发出去的那个 exe 是发布形态：
 
       0. PE 子系统为 Windows GUI，启动不分配控制台；
       1. 版本：exe 资源里的 FileVersion/ProductVersion 与根 Cargo.toml 的
@@ -160,12 +160,12 @@ if ([string]::IsNullOrWhiteSpace($fileVersion)) {
 
 Head '== 体积 =='
 if ($exeInfo.Length -gt $MaxBytes) {
-    Fail ("{0:N0} B 超过预算 {1:N0} B（文档 docs/size-budget.md）" -f $exeInfo.Length, $MaxBytes)
+    Fail ("{0:N0} B 超过预算 {1:N0} B（文档 docs/development/size-budget.md）" -f $exeInfo.Length, $MaxBytes)
 } else {
     $percent = [math]::Round($exeInfo.Length * 100.0 / $MaxBytes, 1)
     Pass ("{0:N0} B，占预算 {1}%" -f $exeInfo.Length, $percent)
     if ($exeInfo.Length -gt 10MB) {
-        Write-Warning 'EXE 超过 10 MiB。请对照 docs/size-budget.md 检查新增依赖和内嵌资源。'
+        Write-Warning 'EXE 超过 10 MiB。请对照 docs/development/size-budget.md 检查新增依赖和内嵌资源。'
     }
 }
 
@@ -387,7 +387,7 @@ if ($failures.Count -eq 0) {
     Write-Host ("  {0} 项通过" -f $passes) -ForegroundColor Green
     if ($skips.Count -gt 0) { Write-Host ("  另有 {0} 项跳过（见上）" -f $skips.Count) -ForegroundColor Yellow }
     Write-Host ''
-    Write-Host '静态门禁通过。真机行为仍要照 docs/acceptance.md 手工验收。' -ForegroundColor Green
+    Write-Host '静态门禁通过。真机行为仍要照 docs/development/end-to-end.md 手工验收。' -ForegroundColor Green
     exit 0
 }
 Write-Host ("  失败 {0} 项：" -f $failures.Count) -ForegroundColor Red

@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    照 docs/acceptance.md 核对日志：每组验收该出现的行有没有出现。
+    照 docs/development/end-to-end.md 核对日志：每组验收该出现的行有没有出现。
 
 .DESCRIPTION
     真机验收时人眼要在几屏日志里找关键字；这个脚本把八组的关键文案列成规则，

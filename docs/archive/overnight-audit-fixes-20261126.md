@@ -45,7 +45,7 @@
 - 驱动所有写入共用现有修改锁；回归脚本复用生产源码提取器，不复制一套修复实现。
 - `crates/snug-win/src/driver_health.rs` 同步处理未知结果；驱动版本与资源统一为 `0.4.0.5`。
 
-新增及更新的回归位于 `driver/tests/`、`scripts/tests/` 和对应 Rust 测试模块。协议定义见[归属预留协议](../driver/atomic-update.md)，构建方式见[驱动说明](../driver/README.md)。
+新增及更新的回归位于 `driver/tests/`、`scripts/tests/` 和对应 Rust 测试模块。协议定义见[归属预留协议](../../driver/atomic-update.md)，构建方式见[驱动说明](../../driver/README.md)。
 
 ## 验证结果
 

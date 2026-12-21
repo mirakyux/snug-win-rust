@@ -2,7 +2,7 @@ name: Release
 
 # **手动触发**：Actions → Release → Run workflow。
 # 参考项目（nicocart/snug-win）是「推 tag 自动发 + 手动兜底」两路，这里只留手动那一路：
-# 发版前要跑真机验收（docs/acceptance.md），验收没过就不该让一次 push 直接把包发出去。
+# 发版前要跑真机验收（docs/development/end-to-end.md），验收没过就不该让一次 push 直接把包发出去。
 on:
   workflow_dispatch:
     inputs:
@@ -74,7 +74,7 @@ jobs:
         run: pwsh -File scripts/tests/application-version.tests.ps1
 
       - name: Test
-        # 全仓单测是发版门禁的一部分：真机行为另照 docs/acceptance.md 手验。
+        # 全仓单测是发版门禁的一部分：真机行为另照 docs/development/end-to-end.md 手验。
         # 新清单为 asInvoker；RunAsInvoker 仅兼容旧缓存的测试 harness，不会赋予管理员权限。
         env:
           __COMPAT_LAYER: RunAsInvoker

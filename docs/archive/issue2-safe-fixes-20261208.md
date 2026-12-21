@@ -14,7 +14,7 @@
 
 Hyper-V 的 Win10 21H2 实验机使用原版 v1.5.0，成功建屏后采样 180 次。约 180 秒内 source 独立，未复现报告机故障。该实验不证明渲染、推流、长期稳定性或新代码已通过实机验收。
 
-完整对照见[虚拟机调查报告](E:/virtual-machines/snug-issue2-win10-21h2/evidence/vm-issue2-investigation-20261207.md)。报告保留原始附件、快照、事件和二进制身份边界。
+完整对照见虚拟机调查报告（本地文件 `vm-issue2-investigation-20261207.md`）。报告保留原始附件、快照、事件和二进制身份边界。
 
 ## 行为变更
 
@@ -37,27 +37,27 @@ Hyper-V 的 Win10 21H2 实验机使用原版 v1.5.0，成功建屏后采样 180 
 
 | 文件 | 目的 |
 | --- | --- |
-| [display.rs](../crates/snug-win/src/display.rs) | 身份唯一性、最终拓扑校验、错误分类、撤屏保护调用和启动清理重试 |
-| [display/primary.rs](../crates/snug-win/src/display/primary.rs) | 基于活动 CCD 的主桌面撤屏保护 |
-| [display_diagnostics.rs](../crates/snug-win/src/display_diagnostics.rs) | 共享源纯判定与同快照诊断证据 |
-| [controller.rs](../crates/snug-app/src/controller.rs) | 授权与主屏恢复条件满足后的启动清理调度 |
-| [settings.rs](../crates/snug-app/src/settings.rs) | 共享源提示和手动重试入口的界面回归 |
-| [ui.rs](../crates/snug-app/src/ui.rs) | 共享源错误触发现有自动诊断 |
-| [services.rs](../crates/snug-core/src/desk/services.rs) | 新增错误类型和默认说明 |
-| [test_support.rs](../crates/snug-core/src/desk/test_support.rs) | 允许测试注入具体上线后错误 |
-| [engine.rs](../crates/snug-core/src/desk/engine.rs) | 扩展共享源错误的重试预算与手动恢复回归，生产逻辑未改 |
+| [display.rs](../../crates/snug-win/src/display.rs) | 身份唯一性、最终拓扑校验、错误分类、撤屏保护调用和启动清理重试 |
+| [display/primary.rs](../../crates/snug-win/src/display/primary.rs) | 基于活动 CCD 的主桌面撤屏保护 |
+| [display_diagnostics.rs](../../crates/snug-win/src/display_diagnostics.rs) | 共享源纯判定与同快照诊断证据 |
+| [controller.rs](../../crates/snug-app/src/controller.rs) | 授权与主屏恢复条件满足后的启动清理调度 |
+| [settings.rs](../../crates/snug-app/src/settings.rs) | 共享源提示和手动重试入口的界面回归 |
+| [ui.rs](../../crates/snug-app/src/ui.rs) | 共享源错误触发现有自动诊断 |
+| [services.rs](../../crates/snug-core/src/desk/services.rs) | 新增错误类型和默认说明 |
+| [test_support.rs](../../crates/snug-core/src/desk/test_support.rs) | 允许测试注入具体上线后错误 |
+| [engine.rs](../../crates/snug-core/src/desk/engine.rs) | 扩展共享源错误的重试预算与手动恢复回归，生产逻辑未改 |
 
 ## 验证结果
 
 | 检查 | 结果与证据 |
 | --- | --- |
-| 最新显示模块定向测试 | 132 项通过；[display-tests.log](../target/issue2-code-fix-20261208/display-tests.log) |
-| 最新代码完整 Debug 测试 | 1,042 项通过、4 项忽略，rustc 零警告；[debug-tests-final.log](../target/issue2-code-fix-20261208/debug-tests-final.log) |
-| 完整 Release 测试 | 1,042 项通过、4 项忽略，rustc 零警告；[release-tests.log](../target/issue2-code-fix-20261208/release-tests.log) |
-| 驱动包一致性测试 | 9 项通过；[driver-package-tests.log](../target/issue2-code-fix-20261208/driver-package-tests.log) |
-| Clippy 正确性与可疑用法门禁 | 通过；仍有非阻断的风格建议；[clippy.log](../target/issue2-code-fix-20261208/clippy.log) |
-| Release 应用构建 | 通过，rustc 零警告；[release-build.log](../target/issue2-code-fix-20261208/release-build.log) |
-| 格式与 diff 检查 | 9 个源码文件均可由 rustfmt 解析，`git diff --check` 通过；8 个文件与 HEAD 均有整文件格式差异，未整仓重排；[格式对照](../target/issue2-code-fix-20261208/format/summary.json) |
+| 最新显示模块定向测试 | 132 项通过；`display-tests.log` |
+| 最新代码完整 Debug 测试 | 1,042 项通过、4 项忽略，rustc 零警告；`debug-tests-final.log` |
+| 完整 Release 测试 | 1,042 项通过、4 项忽略，rustc 零警告；`release-tests.log` |
+| 驱动包一致性测试 | 9 项通过；`driver-package-tests.log` |
+| Clippy 正确性与可疑用法门禁 | 通过；仍有非阻断的风格建议；`clippy.log` |
+| Release 应用构建 | 通过，rustc 零警告；`release-build.log` |
+| 格式与 diff 检查 | 9 个源码文件均可由 rustfmt 解析，`git diff --check` 通过；8 个文件与 HEAD 均有整文件格式差异，未整仓重排；格式对照（本地文件 `summary.json`） |
 
 两种 profile 的 4 项忽略测试相同，分别要求交互桌面、管理员令牌、ETW 会话权限或本地独立 Snug 副屏。本轮未运行这些环境测试。内部子进程单测的输出未重复计入总数。
 
@@ -71,9 +71,9 @@ pwsh -NoProfile -File scripts/tests/driver-package-consistency.tests.ps1
 cargo build --release -p snug-app --locked --offline
 ```
 
-已保留[本地测试版 EXE](../target/issue2-code-fix-20261208/snug-issue2-test.exe)和[SHA-256 校验和](../target/issue2-code-fix-20261208/checksums.txt)。EXE 大小为 7,239,680 字节，资源版本仍为 `1.5.0`，应使用文件哈希区分官方原版与本候选。文件仅完成构建，尚未启动或安装。
+当时的本地测试包为 `snug-issue2-test.exe`，校验和存放在 `checksums.txt`。EXE 大小为 7,239,680 字节，资源版本仍为 `1.5.0`，应使用文件哈希区分官方原版与本候选。文件仅完成构建，尚未启动或安装。
 
-完整命令结果、源码哈希与测试版身份见[机器可读验收记录](../target/issue2-code-fix-20261208/verification.json)。[源码补丁](../target/issue2-code-fix-20261208/source-changes.patch)便于独立审查，包含上述 9 个源码文件的改动。
+完整命令结果、源码哈希与测试版身份见机器可读验收记录（本地文件 `verification.json`）。源码补丁（本地文件 `source-changes.patch`）便于独立审查，包含上述 9 个源码文件的改动。
 
 回归覆盖目标丢失、共享源、尺寸改变、30 Hz 或未知刷新率、原主屏改变和短暂枚举缺口。清理回归覆盖隐藏的 foreign ID、主屏阻断、原 owner 重试和编号复用。错误流程回归覆盖自动诊断去重、预算耗尽后延迟清理不得重启建屏，以及手动重试清除错误。
 
