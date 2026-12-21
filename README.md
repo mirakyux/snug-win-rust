@@ -23,7 +23,7 @@
 
 <picture>
   <source media="(max-width: 560px)" srcset="docs/images/window-to-phone-mobile.png">
-  <img src="docs/images/window-to-phone.png" width="92%" alt="从 Windows 应用资源库选中 Chrome 里的「周末徒步清单」，在手机上继续查看。">
+  <img src="docs/images/window-to-phone.png" width="92%" alt="在 Snug 的「运行中」点选 Chrome 窗口「周末徒步清单」，在手机上继续查看清单。">
 </picture>
 
 </div>
@@ -131,9 +131,8 @@ UU 默认启用。其他客户端需先在「桌面设置 → 通用 → 偏好�
 ## ✋ 触摸模式
 
 <p align="center">
-  <img src="docs/images/library-dev-2026.12.13-running-card.png" width="40%" alt="运行中的应用卡片，列出已打开的窗口和置顶、新窗口、退出操作。" valign="top">
-  <img src="docs/images/library-dev-2026.12.13-all.png" width="40%" alt="全部应用按图标排列，已置顶的应用显示在最上方。" valign="top"><br>
-  <sub>运行中 · 全部应用</sub>
+  <img src="docs/images/library-running-zh.png" width="330" alt="「运行中」的 Chrome 卡片列出「周末徒步清单」窗口和置顶、新窗口、退出操作。" valign="top">
+  <img src="docs/images/library-all-zh.png" width="330" alt="「全部」顶部显示已置顶的 Excel、PowerPoint、Word 和 Access。" valign="top">
 </p>
 
 - **找窗口。** 在「运行中」点窗口标题，或用应用名、窗口标题、拼音和首字母搜索。点「置顶」后，在「全部」顶部就能找到它。

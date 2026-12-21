@@ -22,8 +22,8 @@
 [画面](#screens) · [モード](#modes) · [タッチ](#touch) · [デスクトップ](#desktop) · [切断と復元](#isolation) · [制限事項](#limits) · [開発](#development)
 
 <picture>
-  <source media="(max-width: 560px)" srcset="docs/images/window-to-phone-mobile.png">
-  <img src="docs/images/window-to-phone.png" width="92%" alt="Windows のアプリ一覧から Chrome で開いていた週末のハイキングの持ち物リストを選び、スマホで続きを確認する様子">
+  <source media="(max-width: 560px)" srcset="docs/images/window-to-phone-mobile-ja.png">
+  <img src="docs/images/window-to-phone-ja.png" width="92%" alt="Snug の「起動中」で Chrome の「週末ハイクの準備」をタップし、スマホでチェックリストの続きを確認する様子">
 </picture>
 
 </div>
@@ -131,9 +131,8 @@ UU Remote の接続検出は初期設定で有効です。それ以外のアプ�
 ## ✋ タッチモード
 
 <p align="center">
-  <img src="docs/images/library-dev-2026.12.13-running-card.png" width="40%" alt="起動中のアプリのカード。開いているウィンドウの一覧と、ピン留め、新規ウィンドウ、終了の操作が並ぶ。" valign="top">
-  <img src="docs/images/library-dev-2026.12.13-all.png" width="40%" alt="すべてのアプリをアイコンで表示。ピン留めしたアプリは一番上に並ぶ。" valign="top"><br>
-  <sub>起動中 · すべて</sub>
+  <img src="docs/images/library-running-ja.png" width="330" alt="「起動中」の Chrome カードに「週末ハイクの準備」と「ピン」「新規ウィンドウ」「終了」のボタンが並ぶ。" valign="top">
+  <img src="docs/images/library-all-ja.png" width="330" alt="「すべて」の先頭にピン留めした Excel、PowerPoint、Word、Access。" valign="top">
 </p>
 
 - **ウィンドウを探す。** 「起動中」でタイトルをタップします。アプリ名やウィンドウのタイトルのほか、中国語のピンインやその頭文字でも検索できます。「ピン」を押すと「すべて」の先頭に固定されます。

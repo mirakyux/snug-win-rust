@@ -22,8 +22,8 @@ Touch and Desktop modes · App library · Window restoration
 [Screens](#screens) · [Modes](#modes) · [Touch](#touch) · [Desktop](#desktop) · [Restore windows](#isolation) · [Limitations](#limits) · [Development](#development)
 
 <picture>
-  <source media="(max-width: 560px)" srcset="docs/images/window-to-phone-mobile.png">
-  <img src="docs/images/window-to-phone.png" width="92%" alt="Select a Chrome window in the app library and continue reading a weekend hiking checklist on a phone.">
+  <source media="(max-width: 560px)" srcset="docs/images/window-to-phone-mobile-en.png">
+  <img src="docs/images/window-to-phone-en.png" width="92%" alt="Tap the Chrome window titled “Weekend hike checklist” under Running in Snug to continue reading it on your phone.">
 </picture>
 
 </div>
@@ -131,9 +131,8 @@ In the screen's details, set **Screen mode** to **Auto**, **Touch** or **Desktop
 ## ✋ Touch mode
 
 <p align="center">
-  <img src="docs/images/library-dev-2026.12.13-running-card.png" width="40%" alt="A running app with open windows and actions to pin it, open a new window or quit." valign="top">
-  <img src="docs/images/library-dev-2026.12.13-all.png" width="40%" alt="The grid of all apps with pinned apps at the top." valign="top"><br>
-  <sub>Running · All</sub>
+  <img src="docs/images/library-running-en.png" width="330" alt="The Chrome card under Running shows the Weekend hike checklist window and the Pin, New window and Quit buttons." valign="top">
+  <img src="docs/images/library-all-en.png" width="330" alt="Excel, PowerPoint, Word and Access pinned at the top of the All tab." valign="top">
 </p>
 
 - **Find a window.** Tap a title in **Running** or search by app name, window title, pinyin or initials. Tap **Pin** to keep an app at the top of **All**.
