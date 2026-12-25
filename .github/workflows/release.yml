@@ -85,6 +85,10 @@ jobs:
             throw '最新公开 Release 没有 Snug-Self-Signed.cer，不能生成自签发布草稿'
           }
           Invoke-WebRequest -Headers $headers -Uri $certificate.browser_download_url -OutFile 'driver/release/Snug-Self-Signed.cer'
+          foreach ($store in 'Cert:\CurrentUser\Root', 'Cert:\CurrentUser\TrustedPublisher') {
+            Import-Certificate -FilePath 'driver/release/Snug-Self-Signed.cer' -CertStoreLocation $store | Out-Null
+          }
+          Write-Host '已将公开自签证书导入当前 runner 的临时信任存储，供签名校验使用'
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
