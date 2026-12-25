@@ -44,7 +44,7 @@
 将归档放到以下路径，或将 `-ArchivePath` 改为归档实际位置。
 
 ```powershell
-pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/release/virtual-desktop-driver-installer-x64.zip
+pwsh -File scripts/prepare-driver.ps1 -ArchivePath driver/virtual-desktop-driver-installer-x64.zip
 ```
 
 校验通过后，脚本将归档和 `driver-package.json` 放入 `driver/`。此时可运行[带驱动的发行检查](quality.md#带驱动的发行检查)。
@@ -95,7 +95,7 @@ pwsh -File scripts/preflight.ps1 -Exe $exe -DistDir dist
 
 **项目自签发行**时，在本地完成签名、打包和预检，手动创建草稿并上传[发布资产](#发布资产)。
 
-使用 [Release 工作流](../../.github/workflows/release.yml)创建草稿时，构建机需要能读取 `driver/release/virtual-desktop-driver-installer-x64.zip` 并验证归档签名。托管 runner 不自动信任项目证书，工作流也不签署 EXE。从 `main` 手动运行时，留空 `tag` 即按 Cargo 公开版本生成标签。
+使用 [Release 工作流](../../.github/workflows/release.yml)创建草稿时，工作流会从最新公开 Release 下载与 `driver/source.lock.json` 匹配的自签驱动包和证书，再验证驱动归档签名。托管 runner 不自动信任项目证书，工作流也不签署 EXE。从 `main` 手动运行时，留空 `tag` 即按 Cargo 公开版本生成标签。
 
 1. 下载草稿里的 `snug.exe`，按[真机验收单](end-to-end.md)核对首次安装、旧驱动升级、实际加载的驱动、UU 建屏和撤屏。记录验收文件的 SHA-256。
 2. 运行 [Publish verified draft](../../.github/workflows/publish.yml)，填写草稿标签 `tag` 和实测文件的 `exe_sha256`。工作流核对 EXE、更新 ZIP、包内 EXE、校验和及已有的分块索引，再直接公开草稿。手动发布时也沿用验收过的文件。

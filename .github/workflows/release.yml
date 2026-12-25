@@ -60,6 +60,32 @@ jobs:
           "SNUG_RELEASES_REPO=$repo" >> $env:GITHUB_ENV
           Write-Host "更新源 = $repo"
 
+      - name: Download the matching signed driver package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $lock = Get-Content -LiteralPath 'driver/source.lock.json' -Raw | ConvertFrom-Json
+          $driverAsset = "snug-virtual-display-$($lock.driverVersion)-x64-self-signed.zip"
+          $headers = @{
+            Accept = 'application/vnd.github+json'
+            Authorization = "Bearer $env:GH_TOKEN"
+          }
+          $latest = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/latest"
+          $asset = @($latest.assets | Where-Object { $_.name -eq $driverAsset }) | Select-Object -First 1
+          if (-not $asset) {
+            throw "最新公开 Release 没有与 source.lock.json 匹配的驱动资产：$driverAsset"
+          }
+          New-Item -ItemType Directory -Force -Path 'driver/release' | Out-Null
+          Invoke-WebRequest -Headers $headers -Uri $asset.browser_download_url -OutFile 'driver/release/virtual-desktop-driver-installer-x64.zip'
+          Write-Host "驱动输入 = $driverAsset（$($asset.browser_download_url)）"
+
+          $certificate = @($latest.assets | Where-Object { $_.name -eq 'Snug-Self-Signed.cer' }) | Select-Object -First 1
+          if (-not $certificate) {
+            throw '最新公开 Release 没有 Snug-Self-Signed.cer，不能生成自签发布草稿'
+          }
+          Invoke-WebRequest -Headers $headers -Uri $certificate.browser_download_url -OutFile 'driver/release/Snug-Self-Signed.cer'
+
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -106,6 +132,10 @@ jobs:
         run: |
           pwsh -File scripts\build-release.ps1 -Exe target\release\snug.exe -ReleasesRepo $env:SNUG_RELEASES_REPO
           if ($LASTEXITCODE -ne 0) { throw "打包失败 ($LASTEXITCODE)" }
+          $lock = Get-Content -LiteralPath 'driver/source.lock.json' -Raw | ConvertFrom-Json
+          $driverAsset = "snug-virtual-display-$($lock.driverVersion)-x64-self-signed.zip"
+          Copy-Item -LiteralPath 'driver/release/Snug-Self-Signed.cer' -Destination 'dist/Snug-Self-Signed.cer'
+          Copy-Item -LiteralPath 'driver/release/virtual-desktop-driver-installer-x64.zip' -Destination "dist/$driverAsset"
           Get-ChildItem dist | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Preflight (version / size / manifest / deps / package)
@@ -197,3 +227,5 @@ jobs:
             dist/snug.blocks.json
             dist/Snug-v${{ needs.build.outputs.version }}-win-x64-selfcontained.zip
             dist/checksums.txt
+            dist/Snug-Self-Signed.cer
+            dist/snug-virtual-display-*.zip
