@@ -90,13 +90,13 @@ jobs:
         shell: pwsh
         run: |
           Write-Host '导入自签证书：Root'
-          foreach ($store in 'Root', 'TrustedPublisher') {
-            & certutil.exe -addstore -f -silent -user $store 'driver/release/Snug-Self-Signed.cer' | Out-Host
-            if ($LASTEXITCODE -ne 0) {
-              throw "无法将公开证书导入当前 runner 的 $store 存储（certutil 退出码 $LASTEXITCODE）"
-            }
-            Write-Host "已完成 $store"
+          $certutilOutput = & certutil.exe -addstore -f -user Root 'driver/release/Snug-Self-Signed.cer' 2>&1
+          $certutilExitCode = $LASTEXITCODE
+          $certutilOutput | Out-Host
+          if ($certutilExitCode -ne 0) {
+            throw "无法将公开证书导入当前 runner 的 Root 存储（certutil 退出码 $certutilExitCode）"
           }
+          Write-Host '已完成 Root'
           Write-Host '已将公开自签证书导入当前 runner 的临时信任存储，供签名校验使用'
 
       - name: Set up Rust
