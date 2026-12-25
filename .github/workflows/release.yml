@@ -85,11 +85,17 @@ jobs:
             throw '最新公开 Release 没有 Snug-Self-Signed.cer，不能生成自签发布草稿'
           }
           Invoke-WebRequest -Headers $headers -Uri $certificate.browser_download_url -OutFile 'driver/release/Snug-Self-Signed.cer'
+
+      - name: Trust the signing certificate on the runner
+        shell: pwsh
+        run: |
+          Write-Host '导入自签证书：Root'
           foreach ($store in 'Root', 'TrustedPublisher') {
             & certutil.exe -addstore -f -user $store 'driver/release/Snug-Self-Signed.cer' | Out-Host
             if ($LASTEXITCODE -ne 0) {
               throw "无法将公开证书导入当前 runner 的 $store 存储（certutil 退出码 $LASTEXITCODE）"
             }
+            Write-Host "已完成 $store"
           }
           Write-Host '已将公开自签证书导入当前 runner 的临时信任存储，供签名校验使用'
 
