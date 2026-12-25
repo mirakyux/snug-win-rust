@@ -1356,21 +1356,26 @@ mod tests {
             height: 1600,
         };
         config.screens.as_mut().unwrap()[0].resolution = Some(pixels);
-        config.screens.as_mut().unwrap()[0].fit_remote = Some(FitRemote::RustDesk);
         config.rustdesk_enabled = true;
-        let restored = AppConfig::from_json_or_default(&config.to_json());
-        assert!(restored.rustdesk_enabled);
-        assert_eq!(
-            restored.effective_screens()[0].fit_remote,
-            Some(FitRemote::RustDesk)
-        );
-        assert_eq!(restored.effective_screens()[0].applied_resolution(), pixels);
-        assert_eq!(
-            crate::ScreenPlan::fit_of(&restored.effective_screens()[0]).pixel_size(
-                crate::ScreenPlan::fit_of(&restored.effective_screens()[0]).base_width()
-            ),
-            (900, 1600)
-        );
+        for (remote, stored) in [
+            (FitRemote::Uu, "UU远程"),
+            (FitRemote::CrossDesk, "CrossDesk"),
+            (FitRemote::RustDesk, "RustDesk"),
+            (FitRemote::AskLink, "连连控"),
+            (FitRemote::ToDesk, "ToDesk"),
+            (FitRemote::FullScreen, "full-screen"),
+        ] {
+            config.screens.as_mut().unwrap()[0].fit_remote = Some(remote);
+            assert_eq!(config.to_value()["Screens"][0]["fitRemote"], stored);
+            let restored = AppConfig::from_json_or_default(&config.to_json());
+            assert!(restored.rustdesk_enabled);
+            let screen = &restored.effective_screens()[0];
+            assert_eq!(screen.fit_remote, Some(remote));
+            assert_eq!(screen.applied_resolution(), pixels);
+            let fit = crate::ScreenPlan::fit_of(screen);
+            assert_eq!(fit.pixel_size(fit.base_width()), (900, 1600));
+            assert_eq!(fit.registration_order().len(), 1);
+        }
         let mut json = config.to_value();
         json["Screens"][0]["fitRemote"] = serde_json::json!(42);
         let malformed = AppConfig::from_json_or_default(&json.to_string());

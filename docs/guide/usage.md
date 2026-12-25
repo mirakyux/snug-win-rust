@@ -1,20 +1,20 @@
 # Snug for Windows 使用指南
 
-这份指南适用于 [v2026.12.21](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.21)。在被控 Windows 电脑上安装 Snug。手机、平板或另一台电脑只需运行远控客户端。
+这份指南适用于 [v2026.12.25](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25)。在被控 Windows 电脑上安装 Snug。手机、平板或另一台电脑只需运行远控客户端。
 
 [下载与启动](#下载与启动) · [切换语言](#切换界面语言) · [第一次连接](#用-uu-远程连接) · [设置屏幕](#设置屏幕) · [缩放和字号](#缩放和字号) · [其他远控](#其他远控客户端) · [已知限制与排障](limitations.md)
 
 ## 下载与启动
 
-1. 下载 [Windows x64 单文件 EXE](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.21/snug.exe)，保存在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。若目录里已有旧版，先从托盘退出 Snug。
-2. 在下载目录打开 PowerShell，运行 `Get-FileHash .\snug.exe -Algorithm SHA256`。核对结果与[同版校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.21/checksums.txt)中 `snug.exe` 一行是否一致。
+1. 下载 [Windows x64 单文件 EXE](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/snug.exe)，保存在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。若目录里已有旧版，先从托盘退出 Snug。
+2. 在下载目录打开 PowerShell，运行 `Get-FileHash .\snug.exe -Algorithm SHA256`。核对结果与[同版校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/checksums.txt)中 `snug.exe` 一行是否一致。
 3. 双击 `snug.exe`，确认 Windows 管理员授权提示。Snug 会检查并按需安装或升级内嵌驱动。双击托盘里的 Snug 图标，打开桌面设置。
 
 ### 证书与驱动
 
-v2026.12.21 内嵌虚拟显示驱动 `0.4.0.15`，沿用 v1.5.0 的项目自签证书。驱动能否加载取决于本机证书信任和驱动签名策略。
+v2026.12.25 内嵌虚拟显示驱动 `0.4.0.15`，沿用 v1.5.0 的项目自签证书。驱动能否加载取决于本机证书信任和驱动签名策略。
 
-若需要建立信任，从[同一发布页](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.21)获取 `Snug-Self-Signed.cer`，核对发布说明中的证书 SHA-256。确认信任该发布者后，按 [Microsoft 测试证书说明](https://learn.microsoft.com/windows-hardware/drivers/install/installing-test-certificates)将证书导入本地计算机的「受信任的根证书颁发机构」和「受信任的发布者」。这会影响整台电脑的证书信任。
+若需要建立信任，从[同一发布页](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25)获取 `Snug-Self-Signed.cer`，核对发布说明中的证书 SHA-256。确认信任该发布者后，按 [Microsoft 测试证书说明](https://learn.microsoft.com/windows-hardware/drivers/install/installing-test-certificates)将证书导入本地计算机的「受信任的根证书颁发机构」和「受信任的发布者」。这会影响整台电脑的证书信任。
 
 ## 切换界面语言
 
@@ -52,10 +52,10 @@ v2026.12.21 内嵌虚拟显示驱动 `0.4.0.15`，沿用 v1.5.0 的项目自签�
 ### 调整已有屏幕的分辨率
 
 1. 点屏幕名称进入详情。在「调整清晰度」中选择方向，再选预设或输入自定义宽高。手机和平板的横竖屏分别保留草稿。
-2. 若画面有黑边，可在「适配远控」选择 UU、CrossDesk、RustDesk 或连连控，点「按远控比例填入」。Snug 会根据机型和工具栏尺寸给出建议，保留短边清晰度。
+2. 若画面有黑边，可在「适配远控」选择 UU、CrossDesk、RustDesk、连连控或 ToDesk，点「按远控比例填入」。Snug 会根据机型和工具栏尺寸给出建议，保留短边清晰度。远控工具栏已隐藏时，可选择「铺满整屏」，按机型原生比例填满画面。
 3. 核对「待应用」的宽高，点「应用分辨率」。若 Windows 未确认目标尺寸，在这块屏的详情中点「重新应用」。控制端仍显示旧画面时，在远控客户端重新选屏。
 
-**手机竖屏上下仍有黑边？** 如果远控工具栏会自动隐藏，可以改用手机的原生尺寸。例如 iPhone 17 Pro Max，选「自定义」，填宽 `1320`、高 `2868`，直接点「应用分辨率」。自定义尺寸可以超过 2:1。若再点「按远控比例填入」，草稿就会换成预留工具栏的尺寸。最终显示范围还取决于远控客户端。
+**手机竖屏上下仍有黑边？** 如果远控工具栏会自动隐藏，可在「适配远控」选择「铺满整屏」。例如 iPhone 17 Pro Max 会建议原生比例；也可以选「自定义」，填宽 `1320`、高 `2868`，直接点「应用分辨率」。竖屏比例最长支持 3:1。若再选择具体远控并点「按远控比例填入」，草稿会换成预留工具栏和传感器区域的尺寸。最终显示范围还取决于远控客户端。
 
 打开应用或切换窗口时，Snug 保持已应用的尺寸。若 RustDesk 扩展提供有效画布，还可点「使用当前 RustDesk 画布」填写草稿。
 

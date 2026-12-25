@@ -4,11 +4,11 @@
 
 ## 参考版本
 
-截至 2026-12-20，macOS 主库已核对至 v2.16.4，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
+截至 2026-12-25，macOS 主库已核对至 v2.16.5，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
 
 | 仓库 | 核对版本与提交 | 对 Windows 实现的影响 |
 | --- | --- | --- |
-| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.16.4](https://github.com/zephyr4123/snug/releases/tag/v2.16.4)（2026-12-19），主线 `afafa18af3` | 逐屏操作模式、字号、资源库交互、远控比例建议、窗口归还和多屏指针通路。 |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.16.5](https://github.com/zephyr4123/snug/releases/tag/v2.16.5)（2026-12-24），主线 `969b978041` | 逐屏操作模式、字号、资源库交互、远控比例建议（含铺满整屏）、窗口归还和多屏指针通路。 |
 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | v0.2.52 · `4d133ac340` | Windows 逐屏模式切换、设置窗口重开、应用字号跟随与窗口归还。 |
 | [nicocart/snug-win](https://github.com/nicocart/snug-win) | v1.10.0 · `562102b0a0` | 显示器身份核验、CrossDesk 1.7.8 重新枚举屏幕、断线时重置输入和 ToDesk 视频会话识别。 |
 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | v2.7.5 · `be7d7c1e9c` | 向日葵实验选项按被控桌面会话建屏和撤屏。单凭日志增长无法确认新连接。 |
@@ -16,11 +16,17 @@
 
 [2026-12-08 的五库整合记录](../archive/upstream-integration-20261208.md)保留了此前 v2.15.0 基线、各分支当时的提交和分项测试结果。
 
+## v2.16.5：手机竖屏铺满整屏
+
+[v2.16.5](https://github.com/zephyr4123/snug/releases/tag/v2.16.5) 新增「铺满整屏」适配项：按机型原生比例建议分辨率，不为远控工具栏留边；使用前应先隐藏会遮住画面的工具栏。竖屏比例上限从 2:1 放宽到 3:1，更长的手机可以减少上下黑边。
+
+Windows 端已接入同一编辑器行为。选择「铺满整屏」或具体远控后只更新当前分辨率草稿，仍需点击「应用分辨率」才写入配置和显示器。CrossDesk、RustDesk、连连控和 ToDesk 的竖屏建议会在超过 2:1 的部分扣除最多 62 点传感器区域；UU 远程继续使用原有工具栏占位。已保存的显式分辨率不会因上游版本变化自动改写。
+
 ## v2.16.4：外接屏在线，鼠标却移不过去
 
 [从上次核对的 `ee144779f1` 到 `afafa18af3` 的 6 个提交](https://github.com/zephyr4123/snug/compare/ee144779f142861ff6f9da0a12435627512dfb9b...afafa18af3194334f79b394e36cf2a64a8913f40)中，唯一影响运行行为的是 yupeng 的 [PR #94](https://github.com/zephyr4123/snug/pull/94)。在报告的三屏 Mac 上，新手机屏占了右屏的位置，右屏被挤到只与左屏碰角的位置。撤屏后系统已接通右屏，旧逻辑却把它移回了角落。
 
-Windows v2026.12.21 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
+Windows v2026.12.25 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
 
 ## 2026-12-16 的 PR 与 Issue
 

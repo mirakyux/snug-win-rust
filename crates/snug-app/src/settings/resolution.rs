@@ -34,11 +34,19 @@ pub(super) fn remote_controls(
         {
             draft.fill_size(size);
         }
-        ui.weak(tr!(
-            "按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。",
-            "Leave room for the toolbar while keeping the same short-edge resolution. Select Apply to use this size.",
-            "機種に合わせてツールバーの領域を確保し、短辺の解像度を維持します。「適用」で反映します。",
-        ));
+        if draft.fit_remote == Some(FitRemote::FullScreen) {
+            ui.weak(tr!(
+                "按机型原生比例铺满整屏，不为远控工具栏留边。请先隐藏工具栏，再点击应用分辨率。",
+                "Fill the full screen at the device's native aspect ratio. Hide the remote toolbar first, then select Apply.",
+                "機種本来の比率で画面全体に合わせ、リモートのツールバー分は空けません。ツールバーを隠してから「適用」を押してください。",
+            ));
+        } else {
+            ui.weak(tr!(
+                "按所选机型避让远控工具栏，保持短边清晰度。点击应用分辨率后生效。",
+                "Leave room for the toolbar while keeping the same short-edge resolution. Select Apply to use this size.",
+                "機種に合わせてツールバーの領域を確保し、短辺の解像度を維持します。「適用」で反映します。",
+            ));
+        }
         if draft.fit_remote == Some(FitRemote::RustDesk) {
             let canvas = rustdesk_viewport.and_then(|(width, height)| {
                 let size = ScreenResolution {

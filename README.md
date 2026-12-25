@@ -32,6 +32,7 @@ Snug 装在**被控的 Windows 电脑**上，按设备比例创建虚拟屏，�
 
 | 日期 | 公告 |
 | :--- | :--- |
+| **2026‑12‑25** | 跟进上游 v2.16.5：隐藏远控工具栏后可选择[铺满整屏](docs/guide/usage.md#设置屏幕)，并加入 ToDesk 适配；手机竖屏建议最长支持 3:1。 |
 | **2026‑12‑21** | 支持[切换界面语言](#language)。加撤虚拟屏后，若鼠标无法移到原先可达的实体屏，Snug 会核对布局并尝试[恢复鼠标通路](docs/guide/multi-screen.md#多屏之间移动鼠标)。 |
 | **2026‑12‑15** | 新增[手机屏缩放](docs/guide/usage.md#缩放和字号)和托盘[重建设置窗口](docs/guide/limitations.md#排查桌面设置白屏)功能。 |
 | **2026‑12‑10** | 给虚拟屏[设置短名](docs/guide/multi-screen.md#配置屏幕)，在远控列表里区分手机和平板。 |
@@ -45,12 +46,12 @@ Snug 装在**被控的 Windows 电脑**上，按设备比例创建虚拟屏，�
 | Windows x64 | 用途 |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | 推荐。单文件运行，内嵌虚拟显示驱动。 |
-| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.21/Snug-v2026.12.21-win-x64-selfcontained.zip) | v2026.12.21 的完整更新包，解压后得到同一份 EXE。 |
-| [发布说明和校验文件](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.21) | 包含 SHA-256 校验文件、公开证书与驱动包。 |
+| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/Snug-v2026.12.25-win-x64-selfcontained.zip) | v2026.12.25 的完整更新包，解压后得到同一份 EXE。 |
+| [发布说明和校验文件](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25) | 包含 SHA-256 校验文件、公开证书与驱动包。 |
 
 将 `snug.exe` 放在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。手动升级时，先从托盘退出旧版，再替换文件。
 
-**驱动与证书。** v2026.12.21 内嵌驱动 `0.4.0.15`。程序与驱动使用项目自签证书，驱动能否加载取决于 Windows 的证书信任和签名策略。运行前请用 `checksums.txt` 核对下载文件。信任证书会影响整台电脑，请先核对发布说明中的证书 SHA-256。
+**驱动与证书。** v2026.12.25 内嵌驱动 `0.4.0.15`。程序与驱动使用项目自签证书，驱动能否加载取决于 Windows 的证书信任和签名策略。运行前请用 `checksums.txt` 核对下载文件。信任证书会影响整台电脑，请先核对发布说明中的证书 SHA-256。
 
 双击运行并确认管理员授权，Snug 会按需安装驱动。[首次安装与证书核对](docs/guide/usage.md#下载与启动) · [旧版升级](docs/guide/usage.md#登录自启与更新)
 
@@ -107,7 +108,7 @@ UU 默认启用。其他客户端需先在「桌面设置 → 通用 → 偏好�
 
 ### 分辨率
 
-在屏幕详情中选预设、输入宽高，或点「按远控比例填入」。核对「待应用」的尺寸，再点**「应用分辨率」**。横竖屏分别保留设置。切换应用时分辨率保持不变。[按机型或远控比例调整](docs/guide/usage.md#设置屏幕)
+在屏幕详情中选预设、输入宽高，或点「按远控比例填入」；远控工具栏已隐藏时也可选「铺满整屏」。核对「待应用」的尺寸，再点**「应用分辨率」**。横竖屏分别保留设置。切换应用时分辨率保持不变。[按机型或远控比例调整](docs/guide/usage.md#设置屏幕)
 
 ### 设为主屏
 

@@ -32,6 +32,7 @@ Install Snug on the **Windows PC you want to control**. It creates a virtual dis
 
 | Date | What's new |
 | :--- | :--- |
+| **2026‑12‑25** | Follow upstream v2.16.5: choose [Full screen](docs/guide/usage.md#设置屏幕) after hiding the remote toolbar, use ToDesk adaptation, and get portrait suggestions up to 3:1. |
 | **2026‑12‑21** | [Choose English, Japanese or Simplified Chinese](#language). If adding or removing a Snug screen leaves a physical monitor out of reach of the mouse, Snug can [reconnect it](docs/architecture/display-parity.md#加撤屏后恢复鼠标通路) after verifying the layout and checking that other monitors will stay reachable. |
 | **2026‑12‑15** | [Scale the phone display](docs/guide/usage.md#缩放和字号) independently. If Settings opens blank, use [Recreate settings window](docs/guide/limitations.md#排查桌面设置白屏) in the tray menu. |
 | **2026‑12‑10** | Give each screen a [display alias](docs/guide/multi-screen.md#配置屏幕) so you can tell your phone and tablet apart in the remote app. |
@@ -45,12 +46,12 @@ Install Snug on the **Windows PC you want to control**. It creates a virtual dis
 | Windows x64 | What to download |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | Recommended. A single executable with the virtual display driver built in. |
-| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.21/Snug-v2026.12.21-win-x64-selfcontained.zip) | The full v2026.12.21 update package. Extract it to get the same executable. |
-| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.21) | SHA-256 checksums, the public certificate and the standalone driver package. |
+| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/Snug-v2026.12.25-win-x64-selfcontained.zip) | The full v2026.12.25 update package. Extract it to get the same executable. |
+| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25) | SHA-256 checksums, the public certificate and the standalone driver package. |
 
 Save `snug.exe` in a permanent folder you can write to, such as `%LOCALAPPDATA%\Programs\Snug`. For a manual upgrade, quit Snug from the system tray before replacing the file.
 
-**Driver trust.** v2026.12.21 bundles driver `0.4.0.15`, signed with the project's self-signed certificate. Whether Windows loads it depends on your PC's trust and driver signing policies. Check the download against `checksums.txt`. If you need to trust the certificate, verify its SHA-256 against the release notes first. [Installing a certificate](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates) changes trust for the whole PC.
+**Driver trust.** v2026.12.25 bundles driver `0.4.0.15`, signed with the project's self-signed certificate. Whether Windows loads it depends on your PC's trust and driver signing policies. Check the download against `checksums.txt`. If you need to trust the certificate, verify its SHA-256 against the release notes first. [Installing a certificate](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates) changes trust for the whole PC.
 
 Double-click `snug.exe` and approve the administrator prompt. Snug installs the driver if needed. [First run](docs/guide/usage.md#下载与启动) · [Upgrading](docs/guide/usage.md#登录自启与更新)
 
@@ -107,7 +108,7 @@ In **Desktop settings → Screens**, select **＋**, choose a device type and re
 
 ### Set the resolution
 
-Open the screen's details. Pick a preset, enter a width and height, or select **Use remote aspect ratio**. Review the **Pending** dimensions and select **Apply**. Snug remembers portrait and landscape settings separately. Switching apps doesn't change the resolution. [Resolution options](docs/guide/usage.md#设置屏幕)
+Open the screen's details. Pick a preset, enter a width and height, or select **Use remote aspect ratio**. When the remote toolbar is hidden, you can also choose **Full screen**. Review the **Pending** dimensions and select **Apply**. Snug remembers portrait and landscape settings separately. Switching apps doesn't change the resolution. [Resolution options](docs/guide/usage.md#设置屏幕)
 
 ### Make a virtual screen the main display
 

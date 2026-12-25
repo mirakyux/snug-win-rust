@@ -6,7 +6,7 @@ exclude = ["vendor/virtual-display-rs"]
 [workspace.package]
 # 唯一版本来源：年.月.日[+小版本]，小版本从 0 开始，0 省略。
 # 当天首版为 2026.12.8，后续依次为 2026.12.8+1、2026.12.8+2。
-version = "2026.12.21"
+version = "2026.12.25"
 edition = "2024"
 # `File::try_lock` 要求 Rust 1.89；eframe 0.38 的 MSRV 是 1.95。
 rust-version = "1.95"
