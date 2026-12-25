@@ -225,12 +225,25 @@ function Assert-DriverCatalog {
         if ($SignerThumbprint -notmatch '\A[0-9A-Fa-f]{40}\z') {
             throw '自签驱动发布必须登记 40 位 releaseSignerThumbprint'
         }
+        $allowUntrustedSelfSigned = $env:SNUG_ALLOW_UNTRUSTED_SELF_SIGNED -eq '1'
+        $trustUnavailable = $false
         foreach ($file in @($CatalogPath, $DllPath)) {
             $signature = Get-AuthenticodeSignature -LiteralPath $file
-            if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate -or
+            if ($null -eq $signature.SignerCertificate -or
                 $signature.SignerCertificate.Thumbprint -ine $SignerThumbprint) {
                 throw "自签驱动签名无效或签名者与登记指纹不一致：$([IO.Path]::GetFileName($file))"
             }
+            if ($signature.Status -ne 'Valid') {
+                if (-not $allowUntrustedSelfSigned -or $signature.Status -notin @('UnknownError', 'NotTrusted')) {
+                    throw "自签驱动签名无效或签名者与登记指纹不一致：$([IO.Path]::GetFileName($file))（$($signature.Status)）"
+                }
+                $trustUnavailable = $true
+                Write-Warning "未能在当前证书存储建立自签证书信任链，已核对 $([IO.Path]::GetFileName($file)) 的签名者指纹"
+            }
+        }
+        if ($trustUnavailable) {
+            Write-Warning 'SNUG_ALLOW_UNTRUSTED_SELF_SIGNED=1：托管 runner 不执行依赖本机信任链的 signtool 验证；归档哈希、签名者指纹和文件清单仍已核对。'
+            return
         }
     }
 

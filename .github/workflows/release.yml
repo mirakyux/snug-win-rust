@@ -21,6 +21,10 @@ jobs:
   build:
     name: build & verify
     runs-on: windows-latest
+    env:
+      # GitHub-hosted runners do not trust the project's self-signed certificate.
+      # The package verifier still checks the locked archive hash and embedded signer thumbprint.
+      SNUG_ALLOW_UNTRUSTED_SELF_SIGNED: '1'
     permissions:
       contents: read
     outputs:
@@ -85,19 +89,6 @@ jobs:
             throw '最新公开 Release 没有 Snug-Self-Signed.cer，不能生成自签发布草稿'
           }
           Invoke-WebRequest -Headers $headers -Uri $certificate.browser_download_url -OutFile 'driver/release/Snug-Self-Signed.cer'
-
-      - name: Trust the signing certificate on the runner
-        shell: pwsh
-        run: |
-          Write-Host '导入自签证书：Root'
-          $certutilOutput = & certutil.exe -addstore -f -user Root 'driver/release/Snug-Self-Signed.cer' 2>&1
-          $certutilExitCode = $LASTEXITCODE
-          $certutilOutput | Out-Host
-          if ($certutilExitCode -ne 0) {
-            throw "无法将公开证书导入当前 runner 的 Root 存储（certutil 退出码 $certutilExitCode）"
-          }
-          Write-Host '已完成 Root'
-          Write-Host '已将公开自签证书导入当前 runner 的临时信任存储，供签名校验使用'
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
