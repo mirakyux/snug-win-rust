@@ -91,7 +91,7 @@ jobs:
         run: |
           Write-Host '导入自签证书：Root'
           foreach ($store in 'Root', 'TrustedPublisher') {
-            & certutil.exe -addstore -f -user $store 'driver/release/Snug-Self-Signed.cer' | Out-Host
+            & certutil.exe -addstore -f -silent -user $store 'driver/release/Snug-Self-Signed.cer' | Out-Host
             if ($LASTEXITCODE -ne 0) {
               throw "无法将公开证书导入当前 runner 的 $store 存储（certutil 退出码 $LASTEXITCODE）"
             }
