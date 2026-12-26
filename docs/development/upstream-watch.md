@@ -4,17 +4,23 @@
 
 ## 参考版本
 
-截至 2026-12-25，macOS 主库已核对至 v2.16.5，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
+截至 2026-12-27，macOS 主库已核对至 v2.17.0，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
 
 | 仓库 | 核对版本与提交 | 对 Windows 实现的影响 |
 | --- | --- | --- |
-| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.16.5](https://github.com/zephyr4123/snug/releases/tag/v2.16.5)（2026-12-24），主线 `969b978041` | 逐屏操作模式、字号、资源库交互、远控比例建议（含铺满整屏）、窗口归还和多屏指针通路。 |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.17.0](https://github.com/zephyr4123/snug/releases/tag/v2.17.0)（2026-12-25），主线 `923227b43b` | 在 macOS 自己的实体屏上可选启用触控手势；此前的逐屏操作模式、字号、资源库交互、远控比例建议（含铺满整屏）、窗口归还和多屏指针通路仍在。Windows 不接管实体屏手势。 |
 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | v0.2.52 · `4d133ac340` | Windows 逐屏模式切换、设置窗口重开、应用字号跟随与窗口归还。 |
 | [nicocart/snug-win](https://github.com/nicocart/snug-win) | v1.10.0 · `562102b0a0` | 显示器身份核验、CrossDesk 1.7.8 重新枚举屏幕、断线时重置输入和 ToDesk 视频会话识别。 |
 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | v2.7.5 · `be7d7c1e9c` | 向日葵实验选项按被控桌面会话建屏和撤屏。单凭日志增长无法确认新连接。 |
 | [TangSY/rustdesk-snug](https://github.com/TangSY/rustdesk-snug) | v2.13.1 · `cb98202617` | 普通 RustDesk 提供只读会话检测，扩展版还可提供视口。该版本主要调整 macOS CI、合盖撤屏和文件面板。 |
 
 [2026-12-08 的五库整合记录](../archive/upstream-integration-20261208.md)保留了此前 v2.15.0 基线、各分支当时的提交和分项测试结果。
+
+## v2.17.0：Mac 自己的屏幕手势（Windows 不移植）
+
+[v2.17.0](https://github.com/zephyr4123/snug/releases/tag/v2.17.0) 的唯一运行功能是 [Issue #96](https://github.com/zephyr4123/snug/issues/96)：在不启用 Snug 虚拟屏时，也可以让远控输入在 Mac 自己的内建或外接显示器上翻译为单指滚动、长按拖动和长按松开右键。功能默认关闭，只有总手势开关、Mac 屏手势开关、辅助功能权限和远控在线四项同时满足时才接管实体屏；断连、重排或关闭监听时会补齐滚动结束并清理管线状态。
+
+Windows 端不直接移植这项功能。当前 `Controller::sync_touch` 只为已确认上线的 Snug 触控屏建立 `TouchPane` 区域，实体屏不会进入手势接管范围；这条边界保护本机鼠标、触控板和实体显示器布局。Windows 仍支持在 Snug 虚拟屏上使用现有触控手势，v2026.12.25 的远控比例与分辨率行为不变。上游其余提交只是原型、说明、测试和远控能力文案，没有新的 Windows 可复用运行逻辑。
 
 ## v2.16.5：手机竖屏铺满整屏
 
