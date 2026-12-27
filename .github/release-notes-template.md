@@ -11,8 +11,10 @@ Snug 是配合网易 UU 远程使用的 Windows 工具。它在电脑上创建�
 | `snug.exe` | 可直接运行的单文件 |
 | `Snug-v{{VERSION}}-win-x64-selfcontained.zip` | 应用内更新包，包含同一个 `snug.exe` |
 | `checksums.txt` | EXE 和 ZIP 的 SHA-256 校验和 |
+| `Snug-Self-Signed.cer` | 驱动公开证书；首次安装时由 Snug 在管理员授权后自动导入本机 `Root` 与 `TrustedPublisher` |
+| `snug-virtual-display-<版本>-x64-self-signed.zip` | 独立驱动包，供诊断和手动验收使用 |
 
-手动启动时，Windows 会先请求管理员权限。Snug 会在后台安装或升级虚拟显示组件。需要查看组件状态或进行修复时，打开「通用 → 驱动与日志」。
+手动启动时，Windows 会先请求管理员权限。自签驱动首次安装时，Snug 会核对固定证书指纹，将公开证书导入本机「受信任的根证书颁发机构」和「受信任的发布者」，再安装或升级虚拟显示组件。需要查看组件状态或进行修复时，打开「通用 → 驱动与日志」。
 
 需要登录后自动运行时，在「桌面设置 → 通用 → 偏好」开启「登录后以管理员身份启动」。之后登录同一 Windows 管理员账户，Snug 会在后台启动，无需再次确认 UAC。
 
