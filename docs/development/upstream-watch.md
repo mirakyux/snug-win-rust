@@ -20,7 +20,7 @@
 
 [v2.17.0](https://github.com/zephyr4123/snug/releases/tag/v2.17.0) 的唯一运行功能是 [Issue #96](https://github.com/zephyr4123/snug/issues/96)：在不启用 Snug 虚拟屏时，也可以让远控输入在 Mac 自己的内建或外接显示器上翻译为单指滚动、长按拖动和长按松开右键。功能默认关闭，只有总手势开关、Mac 屏手势开关、辅助功能权限和远控在线四项同时满足时才接管实体屏；断连、重排或关闭监听时会补齐滚动结束并清理管线状态。
 
-Windows 端不直接移植这项功能。当前 `Controller::sync_touch` 只为已确认上线的 Snug 触控屏建立 `TouchPane` 区域，实体屏不会进入手势接管范围；这条边界保护本机鼠标、触控板和实体显示器布局。Windows 仍支持在 Snug 虚拟屏上使用现有触控手势，v2026.12.25 的远控比例与分辨率行为不变。上游其余提交只是原型、说明、测试和远控能力文案，没有新的 Windows 可复用运行逻辑。
+Windows 端不直接移植这项功能。当前 `Controller::sync_touch` 只为已确认上线的 Snug 触控屏建立 `TouchPane` 区域，实体屏不会进入手势接管范围；这条边界保护本机鼠标、触控板和实体显示器布局。Windows 仍支持在 Snug 虚拟屏上使用现有触控手势，v2026.12.27 的远控比例与分辨率行为不变。上游其余提交只是原型、说明、测试和远控能力文案，没有新的 Windows 可复用运行逻辑。
 
 ## v2.16.5：手机竖屏铺满整屏
 
@@ -32,7 +32,7 @@ Windows 端已接入同一编辑器行为。选择「铺满整屏」或具体远
 
 [从上次核对的 `ee144779f1` 到 `afafa18af3` 的 6 个提交](https://github.com/zephyr4123/snug/compare/ee144779f142861ff6f9da0a12435627512dfb9b...afafa18af3194334f79b394e36cf2a64a8913f40)中，唯一影响运行行为的是 yupeng 的 [PR #94](https://github.com/zephyr4123/snug/pull/94)。在报告的三屏 Mac 上，新手机屏占了右屏的位置，右屏被挤到只与左屏碰角的位置。撤屏后系统已接通右屏，旧逻辑却把它移回了角落。
 
-Windows v2026.12.25 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
+Windows v2026.12.27 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
 
 ## 2026-12-16 的 PR 与 Issue
 

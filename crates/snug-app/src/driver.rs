@@ -4,9 +4,9 @@
 //! 这种东西。GUI 通过同一 EXE 的一次性管理员入口完成安装：
 //!
 //! 1. 手动启动时检查 PnP 绑定版本是否达到内嵌包版本；
-//! 2. 缺少设备或版本过旧时，在后台释放内嵌包并运行安装脚本；
-//! 3. 安装脚本核对发布清单和 PnP 安装结果，随后检查驱动是否响应归属协议。
-//! 4. 子进程结束后清理临时脚本、压缩包和解压目录，exe 旁无需 `driver\`。
+//! 2. 缺少设备或版本过旧时，在后台释放内嵌包、公开证书并运行安装脚本；
+//! 3. 安装脚本核对发布清单、将已固定指纹的证书导入本机信任存储，再完成 PnP 安装；
+//! 4. 子进程结束后清理临时脚本、压缩包、证书和解压目录，exe 旁无需 `driver\`。
 //!
 //! 全程在后台线程，避免安装驱动时卡住界面。
 //! 失败了也不拦着程序启动——建屏的重试阶梯还在，设置页里也能手动再来一次。
@@ -21,16 +21,18 @@ use snug_win::system_paths::{create_protected_directory, powershell, system_dire
 const PIPE_WAIT: Duration = Duration::from_secs(40);
 
 #[cfg(feature = "bundled-driver")]
-const DRIVER_PAYLOAD: Option<(&[u8], &[u8])> = Some((
+const DRIVER_PAYLOAD: Option<(&[u8], &[u8], &[u8])> = Some((
     include_bytes!("../../../driver/virtual-desktop-driver-installer-x64.zip"),
     include_bytes!("../../../driver/driver-package.json"),
+    include_bytes!("../../../driver/Snug-Self-Signed.cer"),
 ));
 #[cfg(not(feature = "bundled-driver"))]
-const DRIVER_PAYLOAD: Option<(&[u8], &[u8])> = None;
+const DRIVER_PAYLOAD: Option<(&[u8], &[u8], &[u8])> = None;
 
 const DRIVER_SCRIPT: &[u8] = include_bytes!("../../../driver/Install-SnugDriver.ps1");
 const DRIVER_ARCHIVE_NAME: &str = "virtual-desktop-driver-installer-x64.zip";
 const DRIVER_MANIFEST_NAME: &str = "driver-package.json";
+const DRIVER_CERT_NAME: &str = "Snug-Self-Signed.cer";
 const DRIVER_SCRIPT_NAME: &str = "Install-SnugDriver.ps1";
 fn driver_not_bundled() -> &'static str {
     tr!(
@@ -48,7 +50,7 @@ struct BundledDriver {
 
 impl BundledDriver {
     fn prepare() -> std::io::Result<Self> {
-        let (archive, manifest) = DRIVER_PAYLOAD.ok_or_else(|| {
+        let (archive, manifest, certificate) = DRIVER_PAYLOAD.ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, driver_not_bundled())
         })?;
         let nonce = std::time::SystemTime::now()
@@ -59,14 +61,20 @@ impl BundledDriver {
         // 创建/删除子项。直接放在受系统 ACL 保护的 System32 下，避免父级 DELETE_CHILD 竞态。
         let directory = system_directory()?.join(format!("snug-driver-{}-{nonce}", std::process::id()));
         create_protected_directory(&directory)?;
-        Self::write_contents(directory, archive, manifest)
+        Self::write_contents(directory, archive, manifest, certificate)
     }
 
-    fn write_contents(directory: PathBuf, archive: &[u8], manifest: &[u8]) -> std::io::Result<Self> {
+    fn write_contents(
+        directory: PathBuf,
+        archive: &[u8],
+        manifest: &[u8],
+        certificate: &[u8],
+    ) -> std::io::Result<Self> {
         let bundle = Self { directory };
         std::fs::write(bundle.script(), DRIVER_SCRIPT)?;
         std::fs::write(bundle.directory.join(DRIVER_ARCHIVE_NAME), archive)?;
         std::fs::write(bundle.directory.join(DRIVER_MANIFEST_NAME), manifest)?;
+        std::fs::write(bundle.directory.join(DRIVER_CERT_NAME), certificate)?;
         Ok(bundle)
     }
 
@@ -111,7 +119,7 @@ fn should_install_at_launch(installed: bool, bound: Option<[u16; 4]>, bundled: [
 
 /// Manual elevated startup installs a missing or older driver before accepting its pipe.
 fn ensure_installed() -> Result<(), String> {
-    let Some((_, manifest)) = DRIVER_PAYLOAD else {
+    let Some((_, manifest, _)) = DRIVER_PAYLOAD else {
         return if driver_installed() { Ok(()) } else { Err(driver_not_bundled().into()) };
     };
     let (bundled_version, bundled) =
@@ -417,19 +425,30 @@ mod tests {
         let script = std::str::from_utf8(DRIVER_SCRIPT).unwrap();
         assert!(script.contains(DRIVER_ARCHIVE_NAME));
         assert!(script.contains(DRIVER_MANIFEST_NAME));
+        assert!(script.contains(DRIVER_CERT_NAME));
+    }
+
+    #[test]
+    fn bundled_certificate_is_a_nonempty_der_resource() {
+        let Some((_, _, certificate)) = DRIVER_PAYLOAD else { return };
+        assert!(certificate.len() > 256);
+        assert_eq!(certificate[0], 0x30, "X.509 DER certificate must start with a SEQUENCE");
     }
 
     #[test]
     fn standalone_driver_extracts_without_sidecar_files_and_cleans_up() {
         let directory = isolated_driver_dir("standalone");
-        let (archive, manifest) = DRIVER_PAYLOAD.unwrap_or((b"test archive", b"test manifest"));
+        let (archive, manifest, certificate) =
+            DRIVER_PAYLOAD.unwrap_or((b"test archive", b"test manifest", b"test certificate"));
         {
             std::fs::create_dir(&directory).unwrap();
-            let bundle = BundledDriver::write_contents(directory.clone(), archive, manifest).unwrap();
+            let bundle =
+                BundledDriver::write_contents(directory.clone(), archive, manifest, certificate).unwrap();
             assert_eq!(bundle.script(), directory.join(DRIVER_SCRIPT_NAME));
             assert_eq!(std::fs::read(bundle.script()).unwrap(), DRIVER_SCRIPT);
             assert_eq!(std::fs::read(directory.join(DRIVER_ARCHIVE_NAME)).unwrap(), archive);
             assert_eq!(std::fs::read(directory.join(DRIVER_MANIFEST_NAME)).unwrap(), manifest);
+            assert_eq!(std::fs::read(directory.join(DRIVER_CERT_NAME)).unwrap(), certificate);
             let installer = directory.join("installer");
             std::fs::create_dir(&installer).unwrap();
             std::fs::write(installer.join("VirtualDisplayDriver.inf"), b"test INF").unwrap();

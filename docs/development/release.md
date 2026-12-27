@@ -76,7 +76,7 @@ pwsh -File scripts/preflight.ps1 -Exe $exe -DistDir dist
 
 两种策略都校验归档、源码、文件哈希和版本。核验失败时不会自动切换策略。
 
-当前锁文件采用 `self-signed`，证书指纹为 `BCCCC3AE6F561ED813B9BAE387CB50C5A5890B31`。v2026.12.9 沿用 v1.5.0 的这张项目证书，历史 `/kp` 校验因内核不信任该证书而失败。自签核验确认归档完整性和签名者身份，实际能否加载驱动取决于目标电脑的证书信任与驱动签名策略。[Microsoft 测试证书说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates)
+当前锁文件采用 `self-signed`，证书指纹为 `BCCCC3AE6F561ED813B9BAE387CB50C5A5890B31`。v2026.12.9 沿用 v1.5.0 的这张项目证书，历史 `/kp` 校验因内核不信任该证书而失败。应用现在会在已获管理员授权的驱动安装路径中核对该指纹并自动导入公开证书；Windows 策略仍可能拒绝自签驱动，因此必须保留真实 Windows 安装验收。[Microsoft 测试证书说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates)
 
 ## 发布资产
 

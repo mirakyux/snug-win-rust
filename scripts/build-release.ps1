@@ -9,6 +9,7 @@
       Snug-v<版本>-win-x64-selfcontained.zip   —— 更新器兼容包，只有根目录 snug.exe
       checksums.txt                            —— 裸 exe 与 zip 的 SHA-256
       snug.blocks.json                          —— 裸 exe 的长度和每 64 KiB 的 SHA-256
+      Snug-Self-Signed.cer                      —— 自签驱动公开证书（不含私钥）
 
     版本号只认 exe 的版本资源（VersionInfo.FileVersion），不从 Cargo.toml 再解析一遍：
     发出去的是 exe，exe 里的那个数才是真版本。
@@ -97,6 +98,7 @@ $version = ConvertTo-SnugPublicVersion -Version $rawVersion
 
 $assetName = "Snug-v$version-win-x64-selfcontained.zip"
 $distExePath = Join-Path $outPath 'snug.exe'
+$distCertificatePath = Join-Path $outPath 'Snug-Self-Signed.cer'
 $zipPath = Join-Path $outPath $assetName
 $checksumsPath = Join-Path $outPath 'checksums.txt'
 
@@ -107,8 +109,24 @@ $checksumsPath = Join-Path $outPath 'checksums.txt'
 
 $driverDir = Join-Path $repoRoot 'driver'
 $driverScript = Join-Path $driverDir 'Install-SnugDriver.ps1'
+$driverCertificate = Join-Path $driverDir 'Snug-Self-Signed.cer'
 if (-not (Test-Path -LiteralPath $driverScript)) {
     throw "缺少 driver\Install-SnugDriver.ps1（编译时需要内嵌完整安装脚本）。"
+}
+if (-not (Test-Path -LiteralPath $driverCertificate)) {
+    throw "缺少 driver\Snug-Self-Signed.cer（自签驱动安装需要内嵌公开证书）。"
+}
+$driverManifest = Get-Content -LiteralPath (Join-Path $driverDir 'driver-package.json') -Raw | ConvertFrom-Json
+$driverSignaturePolicy = if ($driverManifest.PSObject.Properties['signaturePolicy']) {
+    [string]$driverManifest.signaturePolicy
+} else {
+    'kernel'
+}
+if ($driverSignaturePolicy -ceq 'self-signed') {
+    $certificate = Get-PfxCertificate -FilePath $driverCertificate
+    if ($certificate.Thumbprint -ine [string]$driverManifest.signerThumbprint) {
+        throw "driver\Snug-Self-Signed.cer 的指纹与 driver-package.json 不一致：$($certificate.Thumbprint)"
+    }
 }
 # 必须是 **UTF-8 带 BOM**：脚本里有中文，而程序是用 `powershell.exe`（5.1）拉它的，
 # 5.1 对没有 BOM 的文件按系统 ANSI 代码页读，中文注释会把语法读崩——真机上第一次
@@ -121,7 +139,7 @@ if (-not $hasBom) {
 
 $encoding = [Text.Encoding]::Latin1
 $exeBytes = $encoding.GetString([IO.File]::ReadAllBytes($exePath))
-foreach ($name in @('virtual-desktop-driver-installer-x64.zip', 'driver-package.json', 'Install-SnugDriver.ps1')) {
+foreach ($name in @('virtual-desktop-driver-installer-x64.zip', 'driver-package.json', 'Snug-Self-Signed.cer', 'Install-SnugDriver.ps1')) {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $driverDir $name))
     if ($bytes.Length -eq 0 -or -not $exeBytes.Contains($encoding.GetString($bytes), [StringComparison]::Ordinal)) {
         throw "EXE 未内嵌已校验的 driver/$name。请用 --features bundled-driver 重新构建。"
@@ -131,6 +149,7 @@ foreach ($name in @('virtual-desktop-driver-installer-x64.zip', 'driver-package.
 if ($exePath -ne $distExePath) {
     Copy-Item -LiteralPath $exePath -Destination $distExePath -Force
 }
+Copy-Item -LiteralPath $driverCertificate -Destination $distCertificatePath -Force
 
 # 已有的同名 zip 必须先删：Compress-Archive 对已存在的包会往里追加，而不是替换。
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }

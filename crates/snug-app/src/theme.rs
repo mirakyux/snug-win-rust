@@ -43,6 +43,10 @@ pub struct Palette {
     pub warn: egui::Color32,
     /// 底部指示条的底色。
     pub home_bar: egui::Color32,
+    /// 底部指示条中承载主要操作的深色导航带。
+    pub home_nav: egui::Color32,
+    /// 底部导航带上的正文色。
+    pub home_nav_text: egui::Color32,
     /// 是否深色（界面里少数几处要按这个分支）。
     pub dark: bool,
 }
@@ -63,6 +67,8 @@ impl Palette {
         accent: egui::Color32::from_rgb(151, 198, 255),
         warn: egui::Color32::from_rgb(255, 196, 120),
         home_bar: egui::Color32::BLACK,
+        home_nav: egui::Color32::from_rgb(10, 10, 11),
+        home_nav_text: egui::Color32::from_rgb(245, 245, 247),
         dark: true,
     };
 
@@ -81,6 +87,8 @@ impl Palette {
         accent: egui::Color32::from_rgb(0, 96, 184),
         warn: egui::Color32::from_rgb(145, 80, 0),
         home_bar: egui::Color32::from_rgb(242, 242, 247),
+        home_nav: egui::Color32::from_rgb(18, 18, 20),
+        home_nav_text: egui::Color32::from_rgb(245, 245, 247),
         dark: false,
     };
 }

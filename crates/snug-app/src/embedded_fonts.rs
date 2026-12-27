@@ -28,9 +28,9 @@ macro_rules! phosphor_icons {
 
 // 新增 Regular 图标时在这里加入名称，调用方使用 crate::embedded_fonts::icons::名称。
 phosphor_icons! {
-    APP_WINDOW, ARROW_COUNTER_CLOCKWISE, ARROW_LEFT, ARROW_RIGHT, ARROW_UP,
-    ARROW_U_UP_LEFT, CHECK, DEVICE_MOBILE, EYE, GEAR, MAGNIFYING_GLASS,
-    MINUS, PLUS, PUSH_PIN_SIMPLE, X, X_CIRCLE,
+    APP_WINDOW, ARROW_COUNTER_CLOCKWISE, ARROW_LEFT, ARROW_RIGHT, CAMERA, CARET_UP,
+    ARROW_U_UP_LEFT, CHECK, DEVICE_MOBILE, EYE, MAGNIFYING_GLASS,
+    MINUS, PLUS, PUSH_PIN_SIMPLE, TEXT_T, X, X_CIRCLE,
 }
 
 /// Register the shared texture hook only once, not on every language change.

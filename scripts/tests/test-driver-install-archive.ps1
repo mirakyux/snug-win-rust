@@ -39,6 +39,19 @@ $parseErrors = $null
 $scriptAst = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
 
+$scriptText = Get-Content -LiteralPath $Installer -Raw
+foreach ($needle in @(
+    "`$certificateName = 'Snug-Self-Signed.cer'",
+    'function Ensure-SigningCertificateTrusted',
+    'StoreName]::Root',
+    'StoreName]::TrustedPublisher',
+    "Ensure-SigningCertificateTrusted `$manifest"
+)) {
+    if ($scriptText.IndexOf($needle, [StringComparison]::Ordinal) -lt 0) {
+        throw "Installer certificate trust path is missing: $needle"
+    }
+}
+
 # Evaluate only the archive and hashing functions. The device commands are never loaded.
 foreach ($name in @('Get-StreamSha256', 'Get-Sha256', 'Expand-VerifiedPackage')) {
     $definition = $scriptAst.Find({

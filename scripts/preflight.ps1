@@ -192,13 +192,16 @@ Head '== 内嵌驱动 =='
 $driverDir = Join-Path $repoRoot 'driver'
 $driverZipName = 'virtual-desktop-driver-installer-x64.zip'
 $driverZipPath = Join-Path $driverDir $driverZipName
+$driverCertificateName = 'Snug-Self-Signed.cer'
+$driverManifest = $null
+$driverSignaturePolicy = 'kernel'
 $driverPackageIssues = @(Get-DriverPackageConsistencyIssues -RepositoryRoot $repoRoot -ArchivePath $driverZipPath -CheckProtocolSource)
 if ($driverPackageIssues.Count -eq 0) {
     Pass '驱动源码、最低协议版本、归档内容、安装脚本与 source.lock.json 一致'
 } else {
     foreach ($issue in $driverPackageIssues) { Fail "驱动包一致性：$issue" }
 }
-foreach ($name in @($driverZipName, 'driver-package.json', 'Install-SnugDriver.ps1')) {
+foreach ($name in @($driverZipName, 'driver-package.json', $driverCertificateName, 'Install-SnugDriver.ps1')) {
     $source = Join-Path $driverDir $name
     if (-not (Test-Path -LiteralPath $source)) {
         Fail "缺少内嵌内容的比对源 driver/$name（先运行 scripts/prepare-driver.ps1）"
@@ -217,6 +220,24 @@ foreach ($name in @($driverZipName, 'driver-package.json', 'Install-SnugDriver.p
         Pass ("exe 完整内嵌 {0}（{1:N0} B，逐字节相同）" -f $name, $sourceBytes.Length)
     } else {
         Fail "exe 未完整内嵌 driver/$name（不是含驱动的单文件产物，或源文件已改变）"
+    }
+}
+$manifestPath = Join-Path $driverDir 'driver-package.json'
+if ((Test-Path -LiteralPath $manifestPath -PathType Leaf) -and
+    (Test-Path -LiteralPath (Join-Path $driverDir $driverCertificateName) -PathType Leaf)) {
+    $driverManifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $driverSignaturePolicy = if ($driverManifest.PSObject.Properties['signaturePolicy']) {
+        [string]$driverManifest.signaturePolicy
+    } else {
+        'kernel'
+    }
+    if ($driverSignaturePolicy -ceq 'self-signed') {
+        $certificate = Get-PfxCertificate -FilePath (Join-Path $driverDir $driverCertificateName)
+        if ($certificate.Thumbprint -ieq [string]$driverManifest.signerThumbprint) {
+            Pass "内嵌证书指纹与驱动清单一致（$($certificate.Thumbprint)）"
+        } else {
+            Fail "driver/$driverCertificateName 的指纹与驱动清单不一致：$($certificate.Thumbprint)"
+        }
     }
 }
 
@@ -303,12 +324,26 @@ $assetName = "Snug-v$($workspaceVersion)-win-x64-selfcontained.zip"
 $zipPath = Join-Path $DistDir $assetName
 $checksumsPath = Join-Path $DistDir 'checksums.txt'
 $distExePath = Join-Path $DistDir 'snug.exe'
+$distCertificatePath = Join-Path $DistDir $driverCertificateName
 if (-not (Test-Path -LiteralPath $distExePath)) {
     Fail 'dist 里没有可直接交付的 snug.exe'
 } elseif ((Get-FileHash -LiteralPath $distExePath -Algorithm SHA256).Hash.ToLowerInvariant() -eq $exeHash) {
     Pass 'dist/snug.exe 与输入 exe 的 SHA-256 一致'
 } else {
     Fail 'dist/snug.exe 与输入 exe 的 SHA-256 不一致（打包产物过期？）'
+}
+
+if ($driverSignaturePolicy -ceq 'self-signed') {
+    if (-not (Test-Path -LiteralPath $distCertificatePath -PathType Leaf)) {
+        Fail 'dist 里没有 Snug-Self-Signed.cer'
+    } else {
+        $distCertificate = Get-PfxCertificate -FilePath $distCertificatePath
+        if ($distCertificate.Thumbprint -ieq [string]$driverManifest.signerThumbprint) {
+            Pass "dist/Snug-Self-Signed.cer 指纹与驱动清单一致（$($distCertificate.Thumbprint)）"
+        } else {
+            Fail "dist/Snug-Self-Signed.cer 的指纹与驱动清单不一致：$($distCertificate.Thumbprint)"
+        }
+    }
 }
 
 if (-not (Test-Path -LiteralPath $zipPath)) {

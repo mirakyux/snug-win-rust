@@ -46,12 +46,12 @@ Snug は**リモートで操作したい Windows パソコン**にインスト�
 | Windows x64 | 内容 |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | 推奨。仮想ディスプレイドライバーを内蔵し、このファイルだけで起動できます。 |
-| [ZIP 版](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/Snug-v2026.12.25-win-x64-selfcontained.zip) | v2026.12.25 の更新用パッケージです。展開すると同じ `snug.exe` が入っています。 |
-| [リリースノートと検証用ファイル](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25) | SHA-256 チェックサム、公開証明書、ドライバー単体の ZIP を入手できます。 |
+| [ZIP 版](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/Snug-v2026.12.27-win-x64-selfcontained.zip) | v2026.12.27 の更新用パッケージです。展開すると同じ `snug.exe` が入っています。 |
+| [リリースノートと検証用ファイル](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) | SHA-256 チェックサム、公開証明書、ドライバー単体の ZIP を入手できます。 |
 
 `snug.exe` は、`%LOCALAPPDATA%\Programs\Snug` など、現在のユーザーが書き込める場所に保存してください。手動で更新する場合は、通知領域のメニューから Snug を終了してからファイルを置き換えます。
 
-**ドライバーと証明書。** v2026.12.25 には、プロジェクトの自己署名証明書で署名したドライバー `0.4.0.15` が含まれています。ドライバーを読み込めるかどうかは、パソコンの証明書の信頼設定と署名ポリシーによって異なります。ダウンロードしたファイルの SHA-256 を `checksums.txt` と照合してください。[証明書を信頼する設定](https://learn.microsoft.com/ja-jp/windows-hardware/drivers/install/installing-test-certificates)はパソコン全体に影響するため、事前に証明書の SHA-256 もリリースノートと照合してください。
+**ドライバーと証明書。** v2026.12.27 には、ドライバー `0.4.0.15` とプロジェクトの公開証明書が含まれています。ダウンロードしたファイルの SHA-256 を `checksums.txt` と照合してください。初回のドライバーインストールでは、管理者権限を許可した後、Snug が固定された証明書指紋を確認し、証明書をローカルコンピューターの「信頼されたルート証明機関」と「信頼された発行元」に登録してからドライバーをインストールします。この操作はパソコン全体の信頼設定を変更します。リリースページの証明書は手動修復や個別検証にも使えます。
 
 `snug.exe` をダブルクリックし、Windows の管理者権限の確認画面で許可すると、必要に応じてドライバーがインストールされます。[初回インストールと証明書の確認](docs/guide/usage.md#下载与启动) · [旧版からの更新](docs/guide/usage.md#登录自启与更新)
 

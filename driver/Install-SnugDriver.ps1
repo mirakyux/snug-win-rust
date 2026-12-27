@@ -11,6 +11,7 @@ $ProgressPreference = 'SilentlyContinue'
 $hardwareId = 'Root\VirtualDisplayDriver'
 $expectedFiles = @('VirtualDisplayDriver.inf', 'VirtualDisplayDriver.cat', 'VirtualDisplayDriver.dll',
     'LICENSE.txt', 'DRIVER-LOGGER-LICENSE.txt')
+$certificateName = 'Snug-Self-Signed.cer'
 
 function Get-TargetDevice([switch]$PresentOnly) {
     $parameters = @{ ErrorAction = 'Stop' }
@@ -58,6 +59,63 @@ function Get-Sha256([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
     try { Get-StreamSha256 $stream }
     finally { $stream.Dispose() }
+}
+
+function Ensure-SigningCertificateTrusted($Manifest) {
+    $signaturePolicy = if ($Manifest.PSObject.Properties['signaturePolicy']) {
+        [string]$Manifest.signaturePolicy
+    } else {
+        'kernel'
+    }
+    if ($signaturePolicy -cne 'self-signed') { return }
+
+    $expectedThumbprint = [string]$Manifest.signerThumbprint
+    if ($expectedThumbprint -notmatch '\A[0-9A-Fa-f]{40}\z') {
+        throw '自签驱动清单缺少有效的签名证书指纹。'
+    }
+    $certificatePath = Join-Path $PSScriptRoot $certificateName
+    if (-not (Test-Path -LiteralPath $certificatePath -PathType Leaf)) {
+        throw "缺少内嵌签名证书：$certificateName"
+    }
+
+    $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
+    try {
+        if ($certificate.Thumbprint -ine $expectedThumbprint) {
+            throw "内嵌签名证书指纹与驱动清单不一致：$($certificate.Thumbprint)"
+        }
+
+        $stores = @(
+            [pscustomobject]@{
+                Name = [Security.Cryptography.X509Certificates.StoreName]::Root
+                Label = 'LocalMachine\\Root'
+            }
+            [pscustomobject]@{
+                Name = [Security.Cryptography.X509Certificates.StoreName]::TrustedPublisher
+                Label = 'LocalMachine\\TrustedPublisher'
+            }
+        )
+        foreach ($entry in $stores) {
+            $store = [Security.Cryptography.X509Certificates.X509Store]::new(
+                $entry.Name,
+                [Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine
+            )
+            try {
+                $store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                $matches = @($store.Certificates | Where-Object { $_.Thumbprint -ieq $expectedThumbprint })
+                if ($matches.Count -eq 0) {
+                    $store.Add($certificate)
+                    Write-Host "已将 Snug 驱动证书导入 $($entry.Label)（指纹 $expectedThumbprint）。"
+                } else {
+                    Write-Host "Snug 驱动证书已在 $($entry.Label) 中（指纹 $expectedThumbprint）。"
+                }
+            } finally {
+                $store.Close()
+                $store.Dispose()
+            }
+        }
+    } finally {
+        $certificate.Dispose()
+    }
 }
 
 function Expand-VerifiedPackage($Manifest, [string]$Zip, [string]$Destination) {
@@ -402,7 +460,9 @@ function Install-BundledPackage {
     }
 
     Initialize-PnpApi
-    # 先按 Windows 签名和驱动存储策略导入，再验证它实际对应相同的 INF、CAT 和 DLL。
+    # 自签发行先导入已固定指纹的公开证书，再按 Windows 签名和驱动存储策略导入，
+    # 最后验证它实际对应相同的 INF、CAT 和 DLL。
+    Ensure-SigningCertificateTrusted $manifest
     $publishedInf = [SnugPnpInstaller]::PublishPackage($inf)
     $publishedName = [IO.Path]::GetFileName($publishedInf)
     $systemInf = Join-Path ([IO.Directory]::GetParent([Environment]::SystemDirectory).FullName) 'INF'

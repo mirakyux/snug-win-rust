@@ -56,6 +56,13 @@ impl Shots {
     pub fn show(&mut self, ctx: &egui::Context) {
         let Some(overlay) = self.inner.overlay().cloned() else { return };
 
+        // Successful captures stay as a compact affordance above the home bar;
+        // entering crop is explicit instead of immediately taking over the screen.
+        if let ScreenshotOverlay::Preview(image) = &overlay {
+            self.show_preview_card(ctx, image);
+            return;
+        }
+
         egui::Area::new(egui::Id::unique("snug-screenshot-overlay"))
             .order(egui::Order::Foreground)
             .interactable(true)
@@ -66,24 +73,7 @@ impl Shots {
                     .show(ui, |ui| {
                         ui.set_min_size(screen.size());
                         ui.vertical_centered(|ui| match overlay {
-                            ScreenshotOverlay::Preview(image) => {
-                                ui.label(
-                                    egui::RichText::new(tr!(
-                                        "已复制到剪贴板",
-                                        "Copied to clipboard",
-                                        "クリップボードにコピーしました",
-                                    )).color(egui::Color32::LIGHT_GREEN),
-                                );
-                                self.show_image(ctx, ui, &image, screen);
-                                ui.horizontal(|ui| {
-                                    if ui.button(tr!("裁剪", "Crop", "切り抜き")).clicked() {
-                                        self.inner.open_crop();
-                                    }
-                                    if ui.button(tr!("关闭", "Close", "閉じる")).clicked() {
-                                        self.inner.dismiss();
-                                    }
-                                });
-                            }
+                            ScreenshotOverlay::Preview(_) => unreachable!("preview is rendered as a thumbnail card"),
                             ScreenshotOverlay::Cropping(image) => {
                                 ui.label(tr!(
                                     "拖动框选要裁剪的区域",
@@ -143,6 +133,138 @@ impl Shots {
             });
     }
 
+    fn show_preview_card(&mut self, ctx: &egui::Context, image: &snug_core::CapturedImage) {
+        let screen = ctx.viewport_rect();
+        let texture = self.texture_for(ctx, image);
+        let position = egui::pos2(
+            screen.left() + 12.0,
+            // Leave the home bar's gesture area unobstructed.  The card is a
+            // transient confirmation, not a second navigation surface.
+            (screen.bottom() - 116.0).max(screen.top() + 12.0),
+        );
+        egui::Area::new(egui::Id::unique("snug-screenshot-thumbnail"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(position)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_black_alpha(232))
+                    .corner_radius(16)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (thumb, _) = ui.allocate_exact_size(
+                                egui::vec2(48.0, 48.0),
+                                egui::Sense::click(),
+                            );
+                            if let Some(texture) = &texture {
+                                ui.painter().image(
+                                    texture.id(),
+                                    thumb,
+                                    egui::Rect::from_min_max(
+                                        egui::Pos2::ZERO,
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    thumb,
+                                    10.0,
+                                    egui::Color32::from_gray(64),
+                                );
+                                ui.painter().text(
+                                    thumb.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    crate::embedded_fonts::icons::CAMERA,
+                                    egui::FontId::proportional(22.0),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            ui.painter().rect_stroke(
+                                thumb,
+                                10.0,
+                                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(48)),
+                                egui::StrokeKind::Inside,
+                            );
+                            let thumb_response = ui.interact(
+                                thumb,
+                                ui.make_persistent_id("snug-screenshot-thumbnail-open"),
+                                egui::Sense::click(),
+                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(tr!(
+                                        "已复制截图",
+                                        "Screenshot copied",
+                                        "スクリーンショットをコピーしました",
+                                    ))
+                                    .color(egui::Color32::WHITE)
+                                    .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(tr!(
+                                        "点击缩略图可裁剪",
+                                        "Tap the thumbnail to crop",
+                                        "サムネイルをタップして切り抜き",
+                                    ))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_white_alpha(170)),
+                                );
+                                ui.horizontal(|ui| {
+                                    if shot_action(
+                                        ui,
+                                        "snug-screenshot-crop",
+                                        tr!("裁剪", "Crop", "切り抜き"),
+                                    )
+                                    .clicked()
+                                        || thumb_response.clicked()
+                                    {
+                                        self.inner.open_crop();
+                                    }
+                                    if shot_action(
+                                        ui,
+                                        "snug-screenshot-close",
+                                        tr!("关闭", "Close", "閉じる"),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.inner.dismiss();
+                                    }
+                                });
+                            });
+                        });
+                    });
+            });
+    }
+
+    fn texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        image: &snug_core::CapturedImage,
+    ) -> Option<egui::TextureHandle> {
+        match &self.texture {
+            Some((cached, texture)) if cached == image => Some(texture.clone()),
+            _ => {
+                let pixels = snug_win::screenshot::decode_png(&image.png)?;
+                let size = [pixels.width.max(1) as usize, pixels.height.max(1) as usize];
+                let color = pixels
+                    .rgba
+                    .chunks_exact(4)
+                    .map(|px| egui::Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
+                    .collect();
+                let texture = ctx.load_texture(
+                    "snug-shot-preview",
+                    egui::ColorImage::new(size, color)
+                        .with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.texture = Some((image.clone(), texture.clone()));
+                Some(texture)
+            }
+        }
+    }
+
     /// 把预览图画出来，返回它占的屏幕矩形（裁剪要用这个矩形换算单位坐标）。
     fn show_image(
         &mut self,
@@ -151,34 +273,9 @@ impl Shots {
         image: &snug_core::CapturedImage,
         screen: egui::Rect,
     ) -> egui::Rect {
-        let texture = match &self.texture {
-            Some((cached, texture)) if cached == image => texture.clone(),
-            _ => {
-                let loaded = snug_win::screenshot::decode_png(&image.png).and_then(|pixels| {
-                    let size = [pixels.width.max(1) as usize, pixels.height.max(1) as usize];
-                    let color = pixels
-                        .rgba
-                        .chunks_exact(4)
-                        .map(|px| egui::Color32::from_rgba_unmultiplied(px[0], px[1], px[2], px[3]))
-                        .collect();
-                    Some(ctx.load_texture(
-                        "snug-shot-preview",
-                        egui::ColorImage::new(size, color)
-                            .with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
-                        egui::TextureOptions::LINEAR,
-                    ))
-                });
-                match loaded {
-                    Some(texture) => {
-                        self.texture = Some((image.clone(), texture.clone()));
-                        texture
-                    }
-                    None => {
-                        crate::warn!("截图：PNG 解码失败，无法预览");
-                        return egui::Rect::NOTHING;
-                    }
-                }
-            }
+        let Some(texture) = self.texture_for(ctx, image) else {
+            crate::warn!("截图：PNG 解码失败，无法预览");
+            return egui::Rect::NOTHING;
         };
 
         // 等比缩放到屏幕里（留出按钮的位置）。
@@ -195,6 +292,30 @@ impl Shots {
         );
         rect
     }
+}
+
+fn shot_action(ui: &mut egui::Ui, salt: &'static str, label: &str) -> egui::Response {
+    let (_, rect) = ui.allocate_space(egui::vec2(56.0, 28.0));
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(salt),
+        egui::Sense::click(),
+    );
+    let fill = if response.hovered() || response.is_pointer_button_down_on() {
+        egui::Color32::from_white_alpha(48)
+    } else {
+        egui::Color32::from_white_alpha(24)
+    };
+    ui.painter().rect_filled(rect, 14.0, fill);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        egui::Color32::WHITE,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
 }
 
 /// 屏幕上的选区 → 图片内的单位矩形（0..1），按显示矩形换算。

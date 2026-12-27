@@ -67,7 +67,7 @@ pwsh -File driver/tests/run-input-regressions.ps1
 
 ## 真机验收
 
-安装入口从 Snug 内嵌包暂存驱动文件，由 Windows 安装。首次安装创建 `Root\VirtualDisplayDriver` 根设备，升级复用已有设备。验收时分别确认驱动包入库、设备绑定和实际加载的 DLL。见 [微软驱动安装文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-the-devcon-tool-to-install-a-driver-package)。
+安装入口从 Snug 内嵌包暂存驱动文件，由 Windows 安装。自签发布中，Snug 会在获得管理员授权后先核对并导入固定指纹的公开证书到本机 `Root` 与 `TrustedPublisher`，再调用 Windows 安装驱动。首次安装创建 `Root\VirtualDisplayDriver` 根设备，升级复用已有设备。验收时分别确认证书存储、驱动包入库、设备绑定和实际加载的 DLL。见 [微软驱动安装文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/using-the-devcon-tool-to-install-a-driver-package)。
 
 用已签名的包在测试 Windows 上加载驱动。记录实际驱动版本、载入的 DLL 哈希和管道协议。用相同的配置与远控负载对比旧版和补丁版，覆盖竖屏、横屏、分辨率应用、反复建撤屏、睡眠唤醒和 UU 断开。每组记录撤屏后空闲时的资源变化，确认其他显示器保持原有状态。
 

@@ -552,7 +552,7 @@ impl PhoneHomeApp {
         // 而指示条状态下窗口只有 1080×56，把它塞进去只会剩一条灰边（真机反馈）。
         let showing_bar =
             state.placed.is_some() && !state.list_visible && !self.settings.is_open()
-                && !self.shots.is_open() && self.mobile_sheet.is_none()
+                && self.mobile_sheet.is_none()
                 && state.screen_phase == PhoneScreenPhase::Ready;
         // 手机屏起来了就把预览让掉：我们只有一个窗口，C# 那边预览窗和手机屏窗是两个。
         if ready && let Some(preview) = self.preview.take() {
@@ -1538,7 +1538,9 @@ impl eframe::App for PhoneHomeApp {
         self.computer_library.hide();
         let bar_state = self.state();
         if bar_state.placed.is_some() && !bar_state.list_visible && !self.settings.is_open() && self.mobile_sheet.is_none() {
-            self.library_ui.hide(); if !self.shots.is_open() { self.draw_home_bar(ui); } return;
+            self.library_ui.hide();
+            self.draw_home_bar(ui);
+            return;
         }
         self.draw_mobile_home(ui);
     }
@@ -1956,13 +1958,104 @@ fn return_bar(
 ) -> Option<ReturnBarAction> {
     let mut action = None;
     let height = ui.available_height().max(1.0);
+    // Keep the relationship visible instead of rendering one undifferentiated
+    // strip: the light safe area owns the gesture handle and the dark rail
+    // gives the destination a stable visual anchor.
+    let safe_height = (height * 0.52).clamp(32.0, 44.0).min(height);
+    let full_rect = ui.max_rect();
+    let nav_rect = egui::Rect::from_min_max(
+        egui::pos2(full_rect.left(), full_rect.bottom() - (height - safe_height)),
+        full_rect.right_bottom(),
+    );
+    ui.painter().rect_filled(nav_rect, 0.0, palette.home_nav);
+    ui.painter().line_segment(
+        [nav_rect.left_top(), nav_rect.right_top()],
+        egui::Stroke::new(1.0, palette.separator),
+    );
+    // Four compact, real actions live in the dark rail.  They mirror the
+    // controls that already exist in the light gesture area instead of adding
+    // decorative Mac-only destinations: library, capture, previous window,
+    // and text-size editing.
+    let nav_items = [
+        (
+            crate::embedded_fonts::icons::APP_WINDOW,
+            tr!("App", "Apps", "App"),
+            true,
+        ),
+        (
+            crate::embedded_fonts::icons::CAMERA,
+            tr!("截图", "Capture", "撮影"),
+            screenshot,
+        ),
+        (
+            crate::embedded_fonts::icons::ARROW_LEFT,
+            tr!("上一个", "Previous", "前へ"),
+            placed.is_some(),
+        ),
+        (
+            crate::embedded_fonts::icons::TEXT_T,
+            tr!("字号", "Text", "文字"),
+            placed.is_some_and(|window| window.zoomable()),
+        ),
+    ];
+    let nav_width = nav_rect.width() / nav_items.len() as f32;
+    let compact_nav = nav_rect.height() < 32.0;
+    let icon_offset = if compact_nav { -4.0 } else { -8.0 };
+    let label_offset = if compact_nav { 7.0 } else { 11.0 };
+    let icon_size = if compact_nav { 13.0 } else { 16.0 };
+    let label_size = if compact_nav { 8.0 } else { 9.0 };
+    let mut nav_clicked = [false; 4];
+    for (index, (icon, label, enabled)) in nav_items.into_iter().enumerate() {
+        let cell = egui::Rect::from_min_max(
+            egui::pos2(nav_rect.left() + nav_width * index as f32, nav_rect.top()),
+            egui::pos2(nav_rect.left() + nav_width * (index + 1) as f32, nav_rect.bottom()),
+        );
+        let response = ui.interact(
+            cell,
+            ui.make_persistent_id(("home-nav", index, ui.ctx().viewport_id())),
+            egui::Sense::click(),
+        );
+        nav_clicked[index] = response.clicked() && enabled;
+        if response.hovered() && enabled {
+            ui.painter().rect_filled(
+                cell.shrink2(egui::vec2(4.0, 3.0)),
+                10.0,
+                palette.card_hover,
+            );
+        }
+        let color = if enabled {
+            palette.home_nav_text
+        } else {
+            palette.home_nav_text.gamma_multiply(0.42)
+        };
+        ui.painter().text(
+            egui::pos2(cell.center().x, cell.center().y + icon_offset),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::proportional(icon_size),
+            color,
+        );
+        ui.painter().text(
+            egui::pos2(cell.center().x, cell.center().y + label_offset),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(label_size),
+            color,
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+        });
+    }
     ui.spacing_mut().item_spacing.x = 0.0;
-    ui.horizontal(|ui| {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), safe_height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
         if let Some(placed) = placed.filter(|placed| placed.zoomable()) {
             let id = ui.make_persistent_id(("bar-zoom", ui.ctx().viewport_id(), placed.window.key));
             let draft = ui.data(|data| data.get_temp::<i32>(id));
             if let Some(mut steps) = draft {
-                if ui.add_sized([48.0, height], egui::Button::new(tr!("原级", "Reset", "標準")))
+                if ui.add_sized([48.0, safe_height], egui::Button::new(tr!("原级", "Reset", "標準")))
                     .on_hover_text(tr!("恢复放入窗口时的字号", "Restore original text size", "元の文字サイズに戻す")).clicked() {
                     steps = 0;
                     action = Some(ReturnBarAction::Zoom(0));
@@ -1973,37 +2066,54 @@ fn return_bar(
                 if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
                     action = Some(ReturnBarAction::Zoom(steps));
                 }
-                if ui.add_sized([48.0, height], egui::Button::new(tr!("完成", "Done", "完了"))).clicked() {
+                if ui.add_sized([48.0, safe_height], egui::Button::new(tr!("完成", "Done", "完了"))).clicked() {
                     ui.data_mut(|data| data.remove::<i32>(id));
                 } else {
                     ui.data_mut(|data| data.insert_temp(id, steps));
                 }
                 return;
-            } else if ui.add_sized([48.0, height], egui::Button::new(tr!("字号", "Text", "文字"))).clicked() {
+            } else if ui.add_sized([48.0, safe_height], egui::Button::new(tr!("字号", "Text", "文字"))).clicked() {
                 ui.data_mut(|data| data.insert_temp(id, placed.zoom));
             }
         }
         if screenshot {
             let capture = tr!("截图当前窗口", "Capture this window", "このウィンドウを撮影");
             let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(48.0, height), egui::Sense::click());
+                ui.allocate_exact_size(egui::vec2(56.0, safe_height), egui::Sense::click());
             response.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), capture)
             });
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, tr!("截图", "Snap", "撮影"),
-                egui::FontId::proportional(14.0), palette.text);
+            let surface = egui::Rect::from_center_size(rect.center(), egui::vec2(44.0, 32.0));
+            if response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
+                ui.painter().rect_filled(surface, 16.0, palette.card_hover);
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    surface,
+                    16.0,
+                    crate::theme::focus_stroke(palette),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.painter().text(
+                surface.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::embedded_fonts::icons::CAMERA,
+                egui::FontId::proportional(22.0),
+                if response.hovered() { palette.accent } else { palette.text },
+            );
             if response.on_hover_text(capture).clicked() {
                 action = Some(ReturnBarAction::Capture);
             }
         }
         let (rect, response) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width().max(1.0), height),
+            egui::vec2(ui.available_width().max(1.0), safe_height),
             egui::Sense::click_and_drag(),
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("返回 App 资源库", "Back to app library", "アプリ一覧に戻る"))
         });
-        let center = rect.center();
+        let center = egui::pos2(rect.center().x, rect.top() + safe_height * 0.5);
         let start_id = response.id.with("swipe-start");
         if response.drag_started() && let Some(start) = ui.input(|i| i.pointer.press_origin()) {
             ui.data_mut(|data| data.insert_temp(start_id, start));
@@ -2039,8 +2149,8 @@ fn return_bar(
         ui.painter().text(
             handle.center(),
             egui::Align2::CENTER_CENTER,
-            crate::embedded_fonts::icons::ARROW_UP,
-            egui::FontId::proportional(20.0),
+            crate::embedded_fonts::icons::CARET_UP,
+            egui::FontId::proportional(19.0),
             if handle_offset < 0.0 {
                 palette.accent
             } else {
@@ -2082,7 +2192,20 @@ fn return_bar(
         } else if activated {
             action = Some(ReturnBarAction::Library);
         }
-    });
+        if nav_clicked[0] {
+            action = Some(ReturnBarAction::Library);
+        } else if nav_clicked[1] {
+            action = Some(ReturnBarAction::Capture);
+        } else if nav_clicked[2] {
+            action = Some(ReturnBarAction::Previous);
+        } else if nav_clicked[3]
+            && let Some(placed) = placed.filter(|placed| placed.zoomable())
+        {
+            let id = ui.make_persistent_id(("bar-zoom", ui.ctx().viewport_id(), placed.window.key));
+            ui.data_mut(|data| data.insert_temp(id, placed.zoom));
+        }
+    },
+    );
     action
 }
 

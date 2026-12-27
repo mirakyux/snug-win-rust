@@ -56,7 +56,6 @@ pub(crate) enum Glyph {
     Clear,
     Restore,
     Undo,
-    Settings,
     Pin,
     Minus,
     Plus,
@@ -82,7 +81,6 @@ pub(crate) fn paint_glyph(
         Glyph::Clear => icons::X,
         Glyph::Restore => icons::ARROW_COUNTER_CLOCKWISE,
         Glyph::Undo => icons::ARROW_U_UP_LEFT,
-        Glyph::Settings => icons::GEAR,
         Glyph::Pin => icons::PUSH_PIN_SIMPLE,
         Glyph::Minus => icons::MINUS,
         Glyph::Plus => icons::PLUS,
@@ -360,6 +358,53 @@ fn action_pill(
     destructive: bool,
     palette: Palette,
 ) -> egui::Response {
+    action_pill_inner(
+        ui, id, label, glyph, width, selected, destructive, palette, None, None, None,
+    )
+}
+
+/// Draw a pill whose surface is intentionally distinct from the surrounding
+/// page.  The library actions sit on cards and can use the page background as
+/// their resting surface; the two navigation actions sit directly on the page
+/// and need the same visible capsule treatment as the reference UI.
+fn action_pill_surface(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    glyph: Option<Glyph>,
+    width: f32,
+    surface: egui::Color32,
+    text_color: egui::Color32,
+    palette: Palette,
+) -> egui::Response {
+    action_pill_inner(
+        ui,
+        id,
+        label,
+        glyph,
+        width,
+        false,
+        false,
+        palette,
+        Some(surface),
+        Some(text_color),
+        Some(theme::tokens::FONT_LABEL),
+    )
+}
+
+fn action_pill_inner(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    label: &str,
+    glyph: Option<Glyph>,
+    width: f32,
+    selected: bool,
+    destructive: bool,
+    palette: Palette,
+    resting_surface: Option<egui::Color32>,
+    resting_text: Option<egui::Color32>,
+    font_size: Option<f32>,
+) -> egui::Response {
     let (_, rect) = ui.allocate_space(egui::vec2(width, TARGET));
     let response = ui.interact(rect, id, egui::Sense::click());
     response.widget_info(|| {
@@ -376,14 +421,14 @@ fn action_pill(
     } else if response.is_pointer_button_down_on() || response.hovered() {
         palette.card_hover
     } else {
-        palette.bg
+        resting_surface.unwrap_or(palette.bg)
     };
     let color = if destructive {
         egui::Color32::WHITE
     } else if selected {
         palette.accent
     } else {
-        palette.text
+        resting_text.unwrap_or(palette.text)
     };
     ui.painter()
         .rect_filled(capsule, theme::tokens::PILL_RADIUS, fill);
@@ -395,7 +440,7 @@ fn action_pill(
             egui::StrokeKind::Inside,
         );
     }
-    let font = egui::FontId::proportional(theme::tokens::FONT_BODY);
+    let font = egui::FontId::proportional(font_size.unwrap_or(theme::tokens::FONT_BODY));
     let galley = ui.painter().layout_no_wrap(
         label.to_owned(),
         font.clone(),
@@ -417,7 +462,7 @@ fn action_pill(
         let icon_color = if selected {
             palette.accent
         } else {
-            palette.text_weak
+            resting_text.unwrap_or(palette.text_weak)
         };
         paint_glyph(
             ui.painter(),
@@ -433,6 +478,16 @@ fn action_pill(
         color,
     );
     response
+}
+
+fn compact_action_label(label: &str, max_chars: usize) -> String {
+    let mut chars = label.chars();
+    let compact: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{compact}…")
+    } else {
+        compact
+    }
 }
 
 struct AppActionContext<'a> {
@@ -1636,6 +1691,7 @@ impl MobileLibraryUi {
                 ui.set_max_width(ui.available_width());
                 egui::ScrollArea::vertical()
                     .id_salt(("library-window-detail", self.selected))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if let Some(app) = self
@@ -1708,19 +1764,67 @@ impl MobileLibraryUi {
                             ui.horizontal(|ui| {
                                 let preview_width = if preview { TARGET } else { 0.0 };
                                 let placed = state.placed.as_ref().filter(|_| !preview);
-                                let return_width = if placed.is_some() { TARGET } else { 0.0 };
+                                let full_settings_label =
+                                    tr!("屏幕设置", "Display settings", "画面設定");
+                                let compact_settings_label = tr!("设置", "Settings", "設定");
+                                let settings_font =
+                                    egui::FontId::proportional(theme::tokens::FONT_LABEL);
+                                let pill_width = |label: &str, has_icon: bool| {
+                                    ui.painter()
+                                        .layout_no_wrap(
+                                            label.to_owned(),
+                                            settings_font.clone(),
+                                            palette.text,
+                                        )
+                                        .size()
+                                        .x
+                                        + if has_icon { PIN_ACTION_ICON_SIZE } else { 0.0 }
+                                        + if has_icon { theme::tokens::SPACE_XS } else { 0.0 }
+                                        + APP_ACTION_PADDING * 2.0
+                                };
+                                let full_settings_width = pill_width(full_settings_label, true).max(104.0);
+                                let compact_settings_width = pill_width(compact_settings_label, true).max(104.0);
+                                let return_label = placed
+                                    .map(|window| window.window.app_name.as_str())
+                                    .filter(|label| !label.trim().is_empty())
+                                    .map(|label| compact_action_label(label, 12))
+                                    .unwrap_or_else(|| tr!("返回", "Back", "戻る").to_owned());
+                                let return_width = placed.map_or(0.0, |_| {
+                                    pill_width(&return_label, true).clamp(116.0, 188.0)
+                                });
+                                // Preserve a readable screen title before opting
+                                // into the longer label on a wide pane.
+                                const MIN_SCREEN_LABEL_WIDTH: f32 = 132.0;
+                                let labeled_settings = ui.available_width()
+                                    >= return_width
+                                        + preview_width
+                                        + full_settings_width
+                                        + MIN_SCREEN_LABEL_WIDTH;
+                                let settings_width = if labeled_settings {
+                                    full_settings_width
+                                } else {
+                                    compact_settings_width
+                                };
+                                let settings_label = if labeled_settings {
+                                    full_settings_label
+                                } else {
+                                    compact_settings_label
+                                };
                                 let width =
-                                    (ui.available_width() - TARGET - preview_width - return_width)
+                                    (ui.available_width() - settings_width - preview_width - return_width)
                                         .max(0.0);
-                                if let Some(placed) = placed {
-                                    if icon_button(
+                                if placed.is_some() {
+                                    if action_pill_surface(
                                         ui,
                                         control_id("return-placed", ()),
-                                        tr!("返回当前应用", "Back to app", "アプリに戻る"),
-                                        Glyph::ArrowLeft,
+                                        &return_label,
+                                        Some(Glyph::ArrowLeft),
+                                        return_width,
+                                        palette.selected_fill,
+                                        palette.accent,
                                         palette,
                                     )
-                                    .on_hover_text(&placed.window.app_name)
+                                    .on_hover_text(tr!("返回当前应用", "Back to app", "アプリに戻る"))
                                     .clicked()
                                     {
                                         action = Some(LibraryAction::ReturnPlaced);
@@ -1770,39 +1874,46 @@ impl MobileLibraryUi {
                                         egui::StrokeKind::Inside,
                                     );
                                 }
-                                ui.painter().circle_filled(
-                                    rect.left_center() + egui::vec2(7.0, 0.0),
-                                    4.0,
-                                    palette.tint,
-                                );
-                                let mut name_rect = egui::Rect::from_min_max(
-                                    rect.min + egui::vec2(20.0, 0.0),
-                                    rect.max - egui::vec2(if preview { 28.0 } else { 8.0 }, 0.0),
-                                );
-                                if preview {
-                                    let grip_center = rect.right_center() + egui::vec2(-15.0, 0.0);
-                                    theme::preview_grip(ui.painter(), grip_center, palette);
-                                    name_rect.max.y = rect.center().y + 4.0;
-                                    let mut note = name_rect;
-                                    note.min.y = rect.center().y;
-                                    note.max.y = rect.bottom() - 4.0;
-                                    text(ui, tr!(
-                                        "只读预览",
-                                        "Read-only preview",
-                                        "プレビュー（閲覧のみ）",
-                                    ), note, theme::tokens::FONT_CAPTION, palette.accent);
+                                // Once an app is placed, the left pill names the
+                                // destination app and the center becomes a quiet
+                                // breathing space.  Keeping the display switch
+                                // response here preserves the multi-screen path
+                                // without competing with the app action.
+                                if placed.is_none() {
+                                    ui.painter().circle_filled(
+                                        rect.left_center() + egui::vec2(7.0, 0.0),
+                                        4.0,
+                                        palette.tint,
+                                    );
+                                    let mut name_rect = egui::Rect::from_min_max(
+                                        rect.min + egui::vec2(20.0, 0.0),
+                                        rect.max - egui::vec2(if preview { 28.0 } else { 8.0 }, 0.0),
+                                    );
+                                    if preview {
+                                        let grip_center = rect.right_center() + egui::vec2(-15.0, 0.0);
+                                        theme::preview_grip(ui.painter(), grip_center, palette);
+                                        name_rect.max.y = rect.center().y + 4.0;
+                                        let mut note = name_rect;
+                                        note.min.y = rect.center().y;
+                                        note.max.y = rect.bottom() - 4.0;
+                                        text(ui, tr!(
+                                            "只读预览",
+                                            "Read-only preview",
+                                            "プレビュー（閲覧のみ）",
+                                        ), note, theme::tokens::FONT_CAPTION, palette.accent);
+                                    }
+                                    text(
+                                        ui,
+                                        if screen_label.is_empty() {
+                                            "Windows PC"
+                                        } else {
+                                            screen_label
+                                        },
+                                        name_rect,
+                                        14.0,
+                                        palette.text,
+                                    );
                                 }
-                                text(
-                                    ui,
-                                    if screen_label.is_empty() {
-                                        "Windows PC"
-                                    } else {
-                                        screen_label
-                                    },
-                                    name_rect,
-                                    14.0,
-                                    palette.text,
-                                );
                                 if preview && response.drag_started() {
                                     action = Some(LibraryAction::MovePreview);
                                 }
@@ -1833,13 +1944,17 @@ impl MobileLibraryUi {
                                         action = Some(LibraryAction::ClosePreview);
                                     }
                                 }
-                                if icon_button(
+                                if action_pill_surface(
                                     ui,
                                     control_id("settings", ()),
-                                    tr!("屏幕设置", "Display settings", "画面設定"),
-                                    Glyph::Settings,
+                                    settings_label,
+                                    Some(Glyph::Phone),
+                                    settings_width,
+                                    palette.selected_fill,
+                                    palette.accent,
                                     palette,
                                 )
+                                .on_hover_text(tr!("屏幕设置", "Display settings", "画面設定"))
                                 .clicked()
                                 {
                                     action = Some(LibraryAction::Settings);
@@ -1995,6 +2110,7 @@ impl MobileLibraryUi {
                         });
                         let mut results = egui::ScrollArea::vertical()
                             .id_salt("library-search")
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                             .auto_shrink([false, false]);
                         if reset_scroll {
                             results = results.vertical_scroll_offset(0.0);
@@ -2011,11 +2127,9 @@ impl MobileLibraryUi {
                         let mut pin_tabs = false;
                         let notice = state.notice.as_ref().filter(|_| !preview);
                         // Keep long notices scrollable without losing the original list position.
-                        let mut content = egui::ScrollArea::vertical().id_salt((
-                            "library-content",
-                            self.tab == Tab::All,
-                            notice.is_some(),
-                        ));
+                        let mut content = egui::ScrollArea::vertical()
+                            .id_salt(("library-content", self.tab == Tab::All, notice.is_some()))
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
                         if notice != self.portrait_notice.as_ref() {
                             self.portrait_notice.clone_from(&state.notice);
                             content = content.vertical_scroll_offset(0.0);

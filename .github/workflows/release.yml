@@ -89,6 +89,12 @@ jobs:
             throw '最新公开 Release 没有 Snug-Self-Signed.cer，不能生成自签发布草稿'
           }
           Invoke-WebRequest -Headers $headers -Uri $certificate.browser_download_url -OutFile 'driver/release/Snug-Self-Signed.cer'
+          $certificateInfo = Get-PfxCertificate -FilePath 'driver/release/Snug-Self-Signed.cer'
+          if ($certificateInfo.Thumbprint -ine [string]$lock.releaseSignerThumbprint) {
+            throw "公开证书指纹与 source.lock.json 不一致：$($certificateInfo.Thumbprint)"
+          }
+          # The application embeds the public certificate next to the verified driver inputs.
+          Copy-Item -LiteralPath 'driver/release/Snug-Self-Signed.cer' -Destination 'driver/Snug-Self-Signed.cer' -Force
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable

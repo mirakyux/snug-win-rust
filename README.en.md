@@ -46,12 +46,12 @@ Install Snug on the **Windows PC you want to control**. It creates a virtual dis
 | Windows x64 | What to download |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | Recommended. A single executable with the virtual display driver built in. |
-| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.25/Snug-v2026.12.25-win-x64-selfcontained.zip) | The full v2026.12.25 update package. Extract it to get the same executable. |
-| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25) | SHA-256 checksums, the public certificate and the standalone driver package. |
+| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/Snug-v2026.12.27-win-x64-selfcontained.zip) | The full v2026.12.27 update package. Extract it to get the same executable. |
+| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) | SHA-256 checksums, the public certificate and the standalone driver package. |
 
 Save `snug.exe` in a permanent folder you can write to, such as `%LOCALAPPDATA%\Programs\Snug`. For a manual upgrade, quit Snug from the system tray before replacing the file.
 
-**Driver trust.** v2026.12.25 bundles driver `0.4.0.15`, signed with the project's self-signed certificate. Whether Windows loads it depends on your PC's trust and driver signing policies. Check the download against `checksums.txt`. If you need to trust the certificate, verify its SHA-256 against the release notes first. [Installing a certificate](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/installing-test-certificates) changes trust for the whole PC.
+**Driver trust.** v2026.12.27 bundles driver `0.4.0.15` and the project's public certificate. Check the download against `checksums.txt`. On the first driver install, after you approve the administrator prompt, Snug verifies the pinned certificate thumbprint and imports that certificate into the local machine's **Trusted Root Certification Authorities** and **Trusted Publishers** stores before installing the driver. This changes trust for the whole PC. The release page still provides the certificate for manual repair or independent verification.
 
 Double-click `snug.exe` and approve the administrator prompt. Snug installs the driver if needed. [First run](docs/guide/usage.md#下载与启动) · [Upgrading](docs/guide/usage.md#登录自启与更新)
 
