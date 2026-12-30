@@ -1,6 +1,6 @@
 # Windows 功能与兼容范围
 
-以下以 [Windows v2026.12.27](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) 为准。安装与设置见[使用指南](../guide/usage.md)，各项功能的参考版本见[上游版本与取舍](upstream-watch.md)。
+以下以 [Windows v2026.12.30](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30) 为准。安装与设置见[使用指南](../guide/usage.md)，各项功能的参考版本见[上游版本与取舍](upstream-watch.md)。
 
 Snug 支持[简体中文、英语和日语](../guide/usage.md#切换界面语言)。切换语言会更新界面和远控自检报告，不会更改屏幕配置、应用名或已有日志。机型选择器在窄屏上会将长名称折行显示。
 

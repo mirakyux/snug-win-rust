@@ -4,6 +4,7 @@
 
 | 日期 | 版本 | 使用上的变化 |
 | :--- | :--- | :--- |
+| 2026-12-30 | [v2026.12.30](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30) | 统一 UI 设计令牌和 4/8pt 间距，压缩按钮、Tab、输入框与卡片比例，修正搜索文字垂直对齐，精简说明文案，并加入 `Ctrl/Cmd+K` 命令面板。 |
 | 2026-12-27 | [v2026.12.27](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) | 跟进上游 v2.17.0 的 Windows 边界说明，改进界面布局，并在首次驱动安装时自动导入已固定指纹的项目证书。 |
 | 2026-12-25 | [v2026.12.25](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.25) | 跟进上游 v2.16.5：可在隐藏远控工具栏后选择[铺满整屏](usage.md#设置屏幕)，并使用 ToDesk 适配；手机竖屏建议最长支持 3:1。 |
 | 2026-12-21 | [v2026.12.21](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.21) | 可在简体中文、English 和日本語之间[切换界面语言](usage.md#切换界面语言)。建屏或撤屏导致鼠标无法移到原先可达的实体屏时，Snug 会核对布局并尝试[恢复鼠标通路](multi-screen.md#多屏之间移动鼠标)。 |

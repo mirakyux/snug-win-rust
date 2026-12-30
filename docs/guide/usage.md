@@ -1,20 +1,20 @@
 # Snug for Windows 使用指南
 
-这份指南适用于 [v2026.12.27](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27)。在被控 Windows 电脑上安装 Snug。手机、平板或另一台电脑只需运行远控客户端。
+这份指南适用于 [v2026.12.30](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30)。在被控 Windows 电脑上安装 Snug。手机、平板或另一台电脑只需运行远控客户端。
 
 [下载与启动](#下载与启动) · [切换语言](#切换界面语言) · [第一次连接](#用-uu-远程连接) · [设置屏幕](#设置屏幕) · [缩放和字号](#缩放和字号) · [其他远控](#其他远控客户端) · [已知限制与排障](limitations.md)
 
 ## 下载与启动
 
-1. 下载 [Windows x64 单文件 EXE](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/snug.exe)，保存在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。若目录里已有旧版，先从托盘退出 Snug。
-2. 在下载目录打开 PowerShell，运行 `Get-FileHash .\snug.exe -Algorithm SHA256`。核对结果与[同版校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/checksums.txt)中 `snug.exe` 一行是否一致。
+1. 下载 [Windows x64 单文件 EXE](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.30/snug.exe)，保存在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。若目录里已有旧版，先从托盘退出 Snug。
+2. 在下载目录打开 PowerShell，运行 `Get-FileHash .\snug.exe -Algorithm SHA256`。核对结果与[同版校验文件](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.30/checksums.txt)中 `snug.exe` 一行是否一致。
 3. 双击 `snug.exe`，确认 Windows 管理员授权提示。Snug 会检查并按需安装或升级内嵌驱动。双击托盘里的 Snug 图标，打开桌面设置。
 
 ### 证书与驱动
 
-v2026.12.27 内嵌虚拟显示驱动 `0.4.0.15` 和项目公开证书。首次安装驱动时，Snug 会在你确认管理员授权后核对清单中的固定证书指纹，并自动将证书导入本地计算机的「受信任的根证书颁发机构」和「受信任的发布者」，再调用 Windows 安装驱动。这会影响整台电脑的证书信任；只有在你确认使用该项目证书后才应继续授权。
+v2026.12.30 内嵌虚拟显示驱动 `0.4.0.15` 和项目公开证书。首次安装驱动时，Snug 会在你确认管理员授权后核对清单中的固定证书指纹，并自动将证书导入本地计算机的「受信任的根证书颁发机构」和「受信任的发布者」，再调用 Windows 安装驱动。这会影响整台电脑的证书信任；只有在你确认使用该项目证书后才应继续授权。
 
-如果自动导入失败或需要手动修复，从[同一发布页](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27)获取 `Snug-Self-Signed.cer`，核对发布说明中的证书 SHA-256，再按 [Microsoft 测试证书说明](https://learn.microsoft.com/windows-hardware/drivers/install/installing-test-certificates)将证书导入上述两个存储区。导入完成后重启 Snug，再点「安装或修复驱动」。
+如果自动导入失败或需要手动修复，从[同一发布页](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30)获取 `Snug-Self-Signed.cer`，核对发布说明中的证书 SHA-256，再按 [Microsoft 测试证书说明](https://learn.microsoft.com/windows-hardware/drivers/install/installing-test-certificates)将证书导入上述两个存储区。导入完成后重启 Snug，再点「安装或修复驱动」。
 
 ## 切换界面语言
 

@@ -284,7 +284,9 @@ fn other_display_modes_are_restored_after_topology_change() {
 fn layout_repair_runs_after_modes_and_before_windows_on_add_and_remove() {
     let harness = Harness::new();
     let original = harness.displays.push_other_display(3003, "主屏");
-    harness.displays.drift_others_on_create(3003, 1280, 720, 60.0);
+    harness
+        .displays
+        .drift_others_on_create(3003, 1280, 720, 60.0);
     let observations = Arc::new(Mutex::new(Vec::new()));
     let observe_next = || {
         let observations = observations.clone();
@@ -312,7 +314,10 @@ fn layout_repair_runs_after_modes_and_before_windows_on_add_and_remove() {
     let removed_at = ready_at.max(MINIMUM_LIFETIME);
     assert_eq!(
         *observations.lock().unwrap(),
-        [(original, 0, 2.0 * TOPOLOGY_SETTLE), (original, 1, removed_at + TOPOLOGY_SETTLE)]
+        [
+            (original, 0, 2.0 * TOPOLOGY_SETTLE),
+            (original, 1, removed_at + TOPOLOGY_SETTLE)
+        ]
     );
     assert_eq!(harness.timeline.now(), removed_at + 2.0 * TOPOLOGY_SETTLE);
     assert_eq!(harness.windows.restore_calls().len(), 2);
@@ -559,8 +564,13 @@ fn follow_skips_old_hidden_and_unrelated_windows_and_inactive_sessions() {
     verify_foreground(&h, other.key);
     assert_eq!(h.desk.state().placed.unwrap().window.key, main.key);
     for (pid, id) in [(42, 3), (41, 4), (41, 5)] {
-        if id == 4 { h.desk.show_list(); }
-        if id == 5 { h.desk.return_to_placed(); h.desk.set_remote(false); }
+        if id == 4 {
+            h.desk.show_list();
+        }
+        if id == 5 {
+            h.desk.return_to_placed();
+            h.desk.set_remote(false);
+        }
         verify_foreground(&h, main.key);
         let new = window(WindowKey::new(pid, id), Some("Chat.exe"), "new");
         h.windows.insert_window(new.clone(), home);
@@ -2912,6 +2922,46 @@ fn close_placed_puts_the_window_back_before_closing() {
 }
 
 #[test]
+fn canceling_an_asking_dialog_restores_close_button_interception() {
+    let harness = Harness::new();
+    let key = WindowKey::new(65, 0x401);
+    let info = window(key, Some("Code.exe"), "a.rs");
+    harness
+        .windows
+        .insert_window(info.clone(), Rect::new(7.0, 8.0, 900.0, 600.0));
+    harness
+        .windows
+        .on_close_button(|_| Some(Rect::new(7.0, 8.0, 32.0, 32.0)));
+    ready_screen(&harness);
+    harness.desk.pull(info.clone());
+    harness.desk.idle();
+
+    let shared = Arc::clone(&harness.desk.inner.shared);
+    let watch = WatchContext {
+        shared: Arc::clone(&shared),
+        lane: harness.desk.inner.slot.clone(),
+        token: CancelToken::new(),
+    };
+    harness
+        .windows
+        .set_asking(Some(window(key, Some("Code.exe"), "Save changes?")));
+    watch.place_asking(window(key, Some("Code.exe"), "Save changes?"));
+    harness.desk.idle();
+
+    // The dialog was canceled. The watch's reconciliation must clear the
+    // temporary `asking` placement and issue a fresh close-button query.
+    harness.windows.set_asking(None);
+    watch.verify_placement();
+    harness.desk.idle();
+    let button = harness
+        .desk
+        .state()
+        .close_button
+        .expect("canceling the dialog must restore close-button interception");
+    assert_eq!(button.window_handle, key.handle);
+}
+
+#[test]
 fn open_waits_for_the_window_then_places_it() {
     let harness = Harness::new();
     let pid = 777;
@@ -2986,7 +3036,11 @@ fn new_window_follows_the_selected_window_across_processes_without_reusing_old_w
     let mut source = window(WindowKey::new(41, 0x610), Some("Code.exe"), "selected");
     source.minimized = true;
     let other = window(WindowKey::new(42, 0x611), Some("Code.exe"), "old");
-    let unseen = window(WindowKey::new(44, 0x613), Some("Code.exe"), "since last scan");
+    let unseen = window(
+        WindowKey::new(44, 0x613),
+        Some("Code.exe"),
+        "since last scan",
+    );
     let fresh = window(WindowKey::new(43, 0x612), Some("Code.exe"), "new");
     let frame = Rect::new(20.0, 30.0, 800.0, 600.0);
     let source_key = source.key;
@@ -2994,9 +3048,16 @@ fn new_window_follows_the_selected_window_across_processes_without_reusing_old_w
     harness.windows.insert(source_key, frame);
     harness.windows.insert_window(other.clone(), frame);
     harness.windows.insert_window(unseen.clone(), frame);
-    harness.apps.set_app_windows("Code.exe", vec![other.clone(), unseen.clone()]);
+    harness
+        .apps
+        .set_app_windows("Code.exe", vec![other.clone(), unseen.clone()]);
     harness.apps.set_new_window_result(true);
-    let group = running(other.key.pid, "VS Code", "Code.exe", vec![source.clone(), other.clone()]);
+    let group = running(
+        other.key.pid,
+        "VS Code",
+        "Code.exe",
+        vec![source.clone(), other.clone()],
+    );
     let windows = Arc::clone(&harness.windows);
     let apps = Arc::downgrade(&harness.apps);
     source.minimized = false;
@@ -3004,7 +3065,8 @@ fn new_window_follows_the_selected_window_across_processes_without_reusing_old_w
         windows.insert_window(source.clone(), frame);
         windows.insert_window(fresh.clone(), frame);
         apps.upgrade().unwrap().set_app_windows(
-            "Code.exe", vec![unseen.clone(), other.clone(), source.clone(), fresh.clone()],
+            "Code.exe",
+            vec![unseen.clone(), other.clone(), source.clone(), fresh.clone()],
         );
     });
     ready_screen(&harness);
@@ -3013,8 +3075,14 @@ fn new_window_follows_the_selected_window_across_processes_without_reusing_old_w
     harness.desk.idle();
 
     let state = harness.desk.state();
-    assert_eq!(*harness.apps.new_window_source.lock().unwrap(), Some(source_key));
-    assert_eq!(state.placed.map(|placed| placed.window.key), Some(fresh_key));
+    assert_eq!(
+        *harness.apps.new_window_source.lock().unwrap(),
+        Some(source_key)
+    );
+    assert_eq!(
+        state.placed.map(|placed| placed.window.key),
+        Some(fresh_key)
+    );
     assert!(state.notice.is_none());
     assert_eq!(harness.windows.frame_of(source_key), Some(frame));
 }

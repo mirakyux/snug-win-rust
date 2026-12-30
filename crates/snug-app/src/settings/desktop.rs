@@ -38,9 +38,9 @@ impl SettingsWindow {
                 ui.heading(self.tab.page_title());
                 if self.read_only {
                     ui.label(egui::RichText::new(tr!(
-                        "只读预览 · 正常启动后可修改设置",
-                        "Read-only preview · Start Snug normally to edit settings.",
-                        "読み取り専用プレビュー · 設定を変更するには通常起動してください。",
+                        "只读预览",
+                        "Read-only preview",
+                        "読み取り専用プレビュー",
                     )).color(palette.accent));
                 } else {
                     self.show_config_save_error(ui);

@@ -79,7 +79,10 @@ impl Palette {
         selected_fill: egui::Color32::from_rgb(215, 232, 255),
         tint: egui::Color32::from_rgb(0, 122, 255),
         field: egui::Color32::from_rgb(227, 227, 233),
-        separator: egui::Color32::from_rgb(242, 242, 247),
+        // A divider must read against the white card surface as well as the
+        // page background; the old value matched the background and vanished
+        // between app rows on light themes.
+        separator: egui::Color32::from_rgb(210, 210, 218),
         touch_fill: egui::Color32::from_rgb(227, 227, 233),
         segment: egui::Color32::WHITE,
         text: egui::Color32::from_rgb(28, 28, 30),
@@ -96,41 +99,71 @@ impl Palette {
 /// Shared sizing and shape tokens for Snug's touch surfaces. Desktop-only controls
 /// keep a denser target; screen-side touch controls follow the upstream 56 pt target.
 pub(crate) mod tokens {
+    // Use this finite scale for all component gaps. Platform geometry (such
+    // as a 56pt touch target) is named separately rather than re-created as a
+    // magic number at each call site.
     pub const SPACE_XS: f32 = 4.0;
     pub const SPACE_S: f32 = 8.0;
     pub const SPACE_M: f32 = 12.0;
     pub const SPACE_L: f32 = 16.0;
-    pub const PAGE_MARGIN: f32 = 20.0;
+    pub const PAGE_MARGIN: f32 = 16.0;
     pub const SPACE_XL: f32 = 24.0;
-    pub const CARD_PADDING: f32 = 12.0;
+    pub const GRID_GAP: f32 = 8.0;
+    pub const GRID_MIN_COLUMN: f32 = 80.0;
+    pub const GRID_MIN_TILE: f32 = 92.0;
+    pub const GRID_ICON_INSET: f32 = 4.0;
+    pub const GRID_STATUS_OFFSET: f32 = 4.0;
+    pub const STATUS_DOT_RADIUS: f32 = 2.0;
+    pub const CARD_PADDING: f32 = 16.0;
     pub const HOME_BAR_PADDING_Y: f32 = 2.0;
-    pub const CARD_RADIUS: u8 = 12;
+    pub const CARD_RADIUS: u8 = 16;
     pub const CONTROL_RADIUS: u8 = 12;
-    pub const PILL_RADIUS: u8 = 28;
-    pub const DESKTOP_CONTROL_RADIUS: u8 = 6;
-    pub const ICON_RADIUS: u8 = 13;
+    pub const PILL_RADIUS: u8 = 18;
+    pub const DESKTOP_CONTROL_RADIUS: u8 = 8;
+    pub const ICON_RADIUS: u8 = 12;
     pub const FOCUS_RING_WIDTH: f32 = 1.5;
     pub const TOUCH_TARGET: f32 = 56.0;
     pub const ICON_CONTROL_TARGET: f32 = TOUCH_TARGET;
     pub const SEGMENTED_HEIGHT: f32 = TOUCH_TARGET;
-    pub const FIELD_HEIGHT: f32 = 48.0;
+    // Touch controls keep a generous invisible hit area, while their painted
+    // surface follows the denser visual rhythm of the rest of the page.
+    pub const BUTTON_HEIGHT: f32 = 44.0;
+    pub const FIELD_HEIGHT: f32 = 44.0;
     pub const SETTINGS_ROW_TARGET: f32 = 48.0;
     pub const DESKTOP_TARGET: f32 = 44.0;
-    pub const FONT_BODY: f32 = 18.0;
-    pub const FONT_LABEL: f32 = 15.0;
-    pub const FONT_CAPTION: f32 = 12.0;
+    pub const DESKTOP_ROW_ICON: f32 = 32.0;
+    pub const DESKTOP_GRID_TILE: f32 = 96.0;
+    pub const DESKTOP_GRID_ICON: f32 = 40.0;
+    pub const DESKTOP_HEADER_HEIGHT: f32 = 32.0;
+    // Touch typography is intentionally one step below the old v1 scale.  The
+    // previous 18/15 body-label pair made controls read like headings in the
+    // 340pt phone viewport, while the desktop surface already has its own
+    // compact scale below.
+    pub const FONT_BODY: f32 = 16.0;
+    pub const FONT_LABEL: f32 = 14.0;
+    pub const FONT_CAPTION: f32 = 13.0;
     pub const FONT_SMALL: f32 = 12.0;
-    pub const FONT_SECTION: f32 = 17.0;
-    pub const FONT_TITLE_LARGE: f32 = 40.0;
+    pub const FONT_SECTION: f32 = 18.0;
+    pub const FONT_TITLE_LARGE: f32 = 28.0;
     pub const FONT_TITLE_COMPACT: f32 = 22.0;
     // Match the original touch hierarchy: large title, app headline, body and label.
-    pub const FONT_TOUCH_APP_TITLE: f32 = 22.0;
-    pub const FONT_TOUCH_APP_SUBTITLE: f32 = 18.0;
-    pub const FONT_TOUCH_WINDOW: f32 = 18.0;
-    pub const FONT_TOUCH_LABEL: f32 = 15.0;
-    pub const TOUCH_ACTION_ICON: f32 = 24.0;
-    pub const TOUCH_ACTION_SURFACE: f32 = 44.0;
-    pub const TOUCH_APP_ICON: f32 = 40.0;
+    pub const FONT_TOUCH_APP_TITLE: f32 = 20.0;
+    pub const FONT_TOUCH_APP_SUBTITLE: f32 = 16.0;
+    pub const FONT_TOUCH_WINDOW: f32 = 16.0;
+    pub const FONT_TOUCH_LABEL: f32 = 14.0;
+    pub const TOUCH_ACTION_ICON: f32 = 20.0;
+    // Keep a 56pt hit target, but make the visible glyph surface proportionate
+    // to a label instead of presenting a second oversized button beside it.
+    pub const TOUCH_ACTION_SURFACE: f32 = 36.0;
+    pub const TOUCH_APP_ICON: f32 = 36.0;
+    pub const SWITCH_TRACK_WIDTH: f32 = 48.0;
+    pub const SWITCH_TRACK_HEIGHT: f32 = 24.0;
+    pub const SWITCH_KNOB: f32 = 16.0;
+    pub const SWITCH_KNOB_OFFSET: f32 = 12.0;
+    pub const SEGMENTED_VISUAL_HEIGHT: f32 = 40.0;
+    pub const FIELD_VISUAL_HEIGHT: f32 = 40.0;
+    pub const MOBILE_GRID_ICON: f32 = 56.0;
+    pub const MOBILE_GRID_TILE: f32 = 100.0;
     pub const FONT_DESKTOP: f32 = 14.0;
     pub const FONT_DESKTOP_SMALL: f32 = 12.0;
 }
@@ -139,6 +172,7 @@ pub(crate) mod tokens {
 pub(crate) fn card_frame(palette: Palette, padding: f32) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.card)
+        .stroke(egui::Stroke::new(1.0, palette.separator))
         .corner_radius(tokens::CARD_RADIUS)
         .inner_margin(padding)
 }
@@ -190,7 +224,11 @@ pub(crate) fn segmented_control(
         ui.available_width()
     };
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
-    let visual_height = if compact { 32.0 } else { 40.0 };
+    let visual_height = if compact {
+        32.0
+    } else {
+        tokens::SEGMENTED_VISUAL_HEIGHT
+    };
     let track =
         egui::Rect::from_center_size(rect.center(), egui::vec2(rect.width(), visual_height));
     let radius = if compact {
@@ -271,6 +309,17 @@ pub(crate) fn segmented_control(
 /// Visible focus treatment shared by custom-drawn controls.
 pub(crate) fn focus_stroke(palette: Palette) -> egui::Stroke {
     egui::Stroke::new(tokens::FOCUS_RING_WIDTH, palette.accent)
+}
+
+/// Keep 56pt targets for custom/icon controls, but let ordinary text buttons
+/// use the denser 44pt height. The scope lowers egui's minimum interaction
+/// height so `Button` does not silently expand back to the touch target.
+pub(crate) fn dense_controls<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = tokens::BUTTON_HEIGHT;
+        add(ui)
+    })
+    .inner
 }
 
 pub(crate) fn preview_grip(painter: &egui::Painter, center: egui::Pos2, palette: Palette) {
@@ -364,10 +413,10 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     // 控件沿用原版 12 点圆角，避免卡片和按钮各自一套形状。
     let mut style = (*ctx.style_of(theme)).clone();
     style.spacing.interact_size = egui::vec2(tokens::TOUCH_TARGET, tokens::TOUCH_TARGET);
-    style.spacing.button_padding = egui::vec2(tokens::SPACE_M, 10.0);
+    style.spacing.button_padding = egui::vec2(tokens::SPACE_M, tokens::SPACE_S);
     style.spacing.item_spacing = egui::vec2(tokens::SPACE_S, tokens::SPACE_S);
-    style.spacing.icon_width = 22.0;
-    style.spacing.icon_width_inner = 14.0;
+    style.spacing.icon_width = tokens::TOUCH_ACTION_ICON;
+    style.spacing.icon_width_inner = tokens::SPACE_M;
     style.text_styles.insert(
         egui::TextStyle::Body,
         egui::FontId::proportional(tokens::FONT_BODY),
@@ -443,36 +492,51 @@ mod tests {
         assert_eq!(tokens::TOUCH_TARGET, 56.0);
         assert_eq!(tokens::ICON_CONTROL_TARGET, 56.0);
         assert_eq!(tokens::SEGMENTED_HEIGHT, 56.0);
-        assert_eq!(tokens::PAGE_MARGIN, 20.0);
-        assert_eq!(tokens::CARD_PADDING, 12.0);
-        assert_eq!(tokens::CARD_RADIUS, 12);
+        assert_eq!(tokens::BUTTON_HEIGHT, 44.0);
+        assert_eq!(tokens::PAGE_MARGIN, 16.0);
+        assert_eq!(tokens::CARD_PADDING, 16.0);
+        assert_eq!(tokens::CARD_RADIUS, 16);
         assert_eq!(tokens::CONTROL_RADIUS, 12);
-        assert_eq!(tokens::PILL_RADIUS, 28);
-        assert_eq!(tokens::DESKTOP_CONTROL_RADIUS, 6);
-        assert_eq!(tokens::ICON_RADIUS, 13);
-        assert_eq!(tokens::FIELD_HEIGHT, 48.0);
+        assert_eq!(tokens::PILL_RADIUS, 18);
+        assert_eq!(tokens::DESKTOP_CONTROL_RADIUS, 8);
+        assert_eq!(tokens::ICON_RADIUS, 12);
+        assert_eq!(tokens::GRID_GAP, 8.0);
+        assert_eq!(tokens::GRID_MIN_COLUMN, 80.0);
+        assert_eq!(tokens::GRID_MIN_TILE, 92.0);
+        assert_eq!(tokens::GRID_ICON_INSET, 4.0);
+        assert_eq!(tokens::GRID_STATUS_OFFSET, 4.0);
+        assert_eq!(tokens::STATUS_DOT_RADIUS, 2.0);
+        assert_eq!(tokens::FIELD_HEIGHT, 44.0);
         assert_eq!(tokens::SETTINGS_ROW_TARGET, 48.0);
-        assert_eq!(tokens::FONT_BODY, 18.0);
-        assert_eq!(tokens::FONT_LABEL, 15.0);
-        assert_eq!(tokens::FONT_CAPTION, 12.0);
+        assert_eq!(tokens::FONT_BODY, 16.0);
+        assert_eq!(tokens::FONT_LABEL, 14.0);
+        assert_eq!(tokens::FONT_CAPTION, 13.0);
         assert_eq!(tokens::FONT_SMALL, 12.0);
-        assert_eq!(tokens::FONT_SECTION, 17.0);
-        assert_eq!(tokens::FONT_TITLE_LARGE, 40.0);
+        assert_eq!(tokens::FONT_SECTION, 18.0);
+        assert_eq!(tokens::FONT_TITLE_LARGE, 28.0);
         assert_eq!(tokens::FONT_TITLE_COMPACT, 22.0);
-        assert_eq!(tokens::FONT_TOUCH_APP_TITLE, 22.0);
-        assert_eq!(tokens::FONT_TOUCH_APP_SUBTITLE, 18.0);
-        assert_eq!(tokens::FONT_TOUCH_WINDOW, 18.0);
-        assert_eq!(tokens::FONT_TOUCH_LABEL, 15.0);
-        assert_eq!(tokens::TOUCH_ACTION_ICON, 24.0);
-        assert_eq!(tokens::TOUCH_ACTION_SURFACE, 44.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_TITLE, 20.0);
+        assert_eq!(tokens::FONT_TOUCH_APP_SUBTITLE, 16.0);
+        assert_eq!(tokens::FONT_TOUCH_WINDOW, 16.0);
+        assert_eq!(tokens::FONT_TOUCH_LABEL, 14.0);
         assert!(
-            (tokens::FONT_TITLE_LARGE / tokens::FONT_TOUCH_APP_TITLE - 40.0 / 22.0).abs() < 0.01
+            (tokens::FONT_TITLE_LARGE / tokens::FONT_TOUCH_APP_TITLE - 28.0 / 20.0).abs() < 0.01
         );
         assert!(
-            (tokens::FONT_TOUCH_APP_TITLE / tokens::FONT_TOUCH_APP_SUBTITLE - 22.0 / 18.0).abs()
+            (tokens::FONT_TOUCH_APP_TITLE / tokens::FONT_TOUCH_APP_SUBTITLE - 20.0 / 16.0).abs()
                 < 0.01
         );
-        assert_eq!(tokens::TOUCH_APP_ICON, 40.0);
+        assert_eq!(tokens::TOUCH_ACTION_ICON, 20.0);
+        assert_eq!(tokens::TOUCH_ACTION_SURFACE, 36.0);
+        assert_eq!(tokens::TOUCH_APP_ICON, 36.0);
+        assert_eq!(tokens::SWITCH_TRACK_WIDTH, 48.0);
+        assert_eq!(tokens::SWITCH_TRACK_HEIGHT, 24.0);
+        assert_eq!(tokens::SWITCH_KNOB, 16.0);
+        assert_eq!(tokens::SWITCH_KNOB_OFFSET, 12.0);
+        assert_eq!(tokens::SEGMENTED_VISUAL_HEIGHT, 40.0);
+        assert_eq!(tokens::FIELD_VISUAL_HEIGHT, 40.0);
+        assert_eq!(tokens::MOBILE_GRID_ICON, 56.0);
+        assert_eq!(tokens::MOBILE_GRID_TILE, 100.0);
     }
 
     #[test]
@@ -596,7 +660,10 @@ mod tests {
         assert_eq!(Palette::DARK.touch_fill, Palette::DARK.card);
         assert_eq!(Palette::DARK.segment, egui::Color32::from_rgb(99, 99, 102));
         assert_eq!(Palette::DARK.separator, egui::Color32::from_rgb(74, 74, 78));
-        assert_eq!(Palette::LIGHT.separator, Palette::LIGHT.bg);
+        assert_eq!(
+            Palette::LIGHT.separator,
+            egui::Color32::from_rgb(210, 210, 218)
+        );
         assert_ne!(Palette::DARK.selected_fill, Palette::DARK.card_hover);
         assert_ne!(Palette::LIGHT.selected_fill, Palette::LIGHT.card_hover);
         assert_eq!(Palette::LIGHT.accent, egui::Color32::from_rgb(0, 96, 184));

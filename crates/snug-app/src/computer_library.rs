@@ -6,7 +6,8 @@ use snug_core::windows::{AppInfo, WindowInfo, WindowKey};
 use std::collections::HashSet;
 
 use crate::library::{
-    Library, LibraryView, not_open_label, other_apps_heading, pinned_heading, tab_labels, work_status,
+    Library, LibraryView, not_open_label, other_apps_heading, pinned_heading, tab_labels,
+    work_status,
 };
 use crate::mobile_library::{Glyph, LibraryAction, library_icon_control, notice_row};
 use crate::theme::{self, Palette, tokens};
@@ -190,13 +191,10 @@ impl<'a> Row<'a> {
                 &window.title
             };
             if !self.here {
-                detail.push(
-                    library
-                        .location(window.key)
-                        .map_or(tr!("屏幕未知", "Unknown display", "画面不明"), |(_, name)| {
-                            snug_core::i18n::screen_name(name)
-                        }),
-                );
+                detail.push(library.location(window.key).map_or(
+                    tr!("屏幕未知", "Unknown display", "画面不明"),
+                    |(_, name)| snug_core::i18n::screen_name(name),
+                ));
             }
             if window.minimized {
                 detail.push(tr!("已最小化", "Minimized", "最小化"));
@@ -374,8 +372,8 @@ impl DesktopContent<'_> {
                 response.scroll_to_me(None);
             }
             let icon = egui::Rect::from_center_size(
-                rect.left_center() + egui::vec2(23.0, 0.0),
-                egui::Vec2::splat(30.0),
+                rect.left_center() + egui::vec2(tokens::SPACE_L + tokens::SPACE_S, 0.0),
+                egui::Vec2::splat(tokens::DESKTOP_ROW_ICON),
             );
             app_icon(ui, self.library, row.app, icon, palette);
             let verb = ui.painter().layout_no_wrap(
@@ -471,13 +469,14 @@ impl DesktopContent<'_> {
 
     fn grid(&mut self, ui: &mut egui::Ui, apps: &[AppInfo]) {
         let gap = ui.spacing().item_spacing.x;
-        let columns = (((ui.available_width() + gap) / (96.0 + gap)) as usize).max(1);
+        let columns =
+            (((ui.available_width() + gap) / (tokens::DESKTOP_GRID_TILE + gap)) as usize).max(1);
         let width = (ui.available_width() + gap) / columns as f32 - gap;
         let palette = self.palette;
         for chunk in apps.chunks(columns) {
             ui.horizontal(|ui| {
                 for app in chunk {
-                    let (_, rect) = ui.allocate_space(egui::vec2(width, 90.0));
+                    let (_, rect) = ui.allocate_space(egui::vec2(width, tokens::DESKTOP_GRID_TILE));
                     let id = egui::Id::unique(("desktop-app", &app.app_id));
                     let response = ui.interact(rect, id, egui::Sense::click());
                     let running = self
@@ -489,7 +488,15 @@ impl DesktopContent<'_> {
                         egui::WidgetInfo::labeled(
                             egui::Role::Button,
                             ui.is_enabled() && !self.preview,
-                            format!("{}{}", app.name, if running { tr!("，运行中", ", running", "、起動中") } else { "" }),
+                            format!(
+                                "{}{}",
+                                app.name,
+                                if running {
+                                    tr!("，运行中", ", running", "、起動中")
+                                } else {
+                                    ""
+                                }
+                            ),
                         )
                     });
                     item_surface(ui, &response, false, palette);
@@ -497,10 +504,13 @@ impl DesktopContent<'_> {
                         rect.right_top() - egui::vec2(PIN_BUTTON_WIDTH, 0.0),
                         egui::Vec2::splat(PIN_BUTTON_WIDTH),
                     );
-                    let icon_x = rect.center().x.min(pin.left() - tokens::SPACE_XS - 22.0);
+                    let icon_x = rect
+                        .center()
+                        .x
+                        .min(pin.left() - tokens::SPACE_XS - tokens::DESKTOP_GRID_ICON / 2.0);
                     let icon = egui::Rect::from_center_size(
                         egui::pos2(icon_x, rect.top() + 32.0),
-                        egui::Vec2::splat(44.0),
+                        egui::Vec2::splat(tokens::DESKTOP_GRID_ICON),
                     );
                     app_icon(ui, self.library, app, icon, palette);
                     let text = line(
@@ -510,13 +520,15 @@ impl DesktopContent<'_> {
                         tokens::FONT_DESKTOP,
                         palette.text,
                     );
-                    let pos =
-                        egui::pos2(rect.center().x - text.size().x * 0.5, icon.bottom() + 5.0);
+                    let pos = egui::pos2(
+                        rect.center().x - text.size().x * 0.5,
+                        icon.bottom() + tokens::SPACE_XS,
+                    );
                     ui.painter().galley(pos, text, palette.text);
                     if running {
                         ui.painter().circle_filled(
-                            egui::pos2(rect.center().x, rect.bottom() - 6.0),
-                            2.5,
+                            egui::pos2(rect.center().x, rect.bottom() - tokens::SPACE_S),
+                            tokens::STATUS_DOT_RADIUS,
                             palette.accent,
                         );
                     }
@@ -919,11 +931,16 @@ mod pin_context_menu_tests {
         use snug_core::i18n::{Language, with_language};
 
         let (ctx, mut dock, mut library) = fixture_with_window();
-        for (language, verb) in [(Language::English, "Move here"), (Language::Japanese, "ここに移動")] {
+        for (language, verb) in [
+            (Language::English, "Move here"),
+            (Language::Japanese, "ここに移動"),
+        ] {
             with_language(language, || {
                 dock.expanded = true;
                 let (_, output) = frame_output(&ctx, &mut dock, &mut library, false, Vec::new());
-                let pos = text_rect(&output, verb).expect("localized move action").center();
+                let pos = text_rect(&output, verb)
+                    .expect("localized move action")
+                    .center();
                 let (request, _) = pointer_click(
                     &ctx,
                     &mut dock,
@@ -1778,7 +1795,11 @@ impl ComputerLibrary {
                         ui.available_size(),
                         egui::Button::new(tr!("应用\n资源库", "Apps", "ア\nプ\nリ")),
                     )
-                    .on_hover_text(tr!("打开电脑屏 App 资源库", "Open app library", "アプリライブラリを開く"))
+                    .on_hover_text(tr!(
+                        "打开电脑屏应用资源库",
+                        "Open app library",
+                        "アプリライブラリを開く"
+                    ))
                     .clicked()
                 {
                     self.expanded = true;
@@ -1799,35 +1820,44 @@ impl ComputerLibrary {
             }
             let enabled = !busy && !preview;
             let switch = |ui: &mut egui::Ui| {
-                ui.add_enabled(enabled, egui::Button::new(tr!("切换到触摸模式", "Touch mode", "タッチモードへ")))
-                    .on_hover_text(tr!(
-                        "先归还此屏上的窗口，再切换到触摸模式。",
-                        "Restore windows on this display, then switch to touch mode.",
-                        "この画面のウィンドウを元の位置に戻してから、タッチモードに切り替えます。",
-                    ))
-                    .clicked()
+                ui.add_enabled(
+                    enabled,
+                    egui::Button::new(tr!("切换到触摸模式", "Touch mode", "タッチモードへ")),
+                )
+                .on_hover_text(tr!(
+                    "先归还此屏上的窗口，再切换到触摸模式。",
+                    "Restore windows on this display, then switch to touch mode.",
+                    "この画面のウィンドウを元の位置に戻してから、タッチモードに切り替えます。",
+                ))
+                .clicked()
             };
             let wide = ui.available_width() >= 360.0;
             ui.horizontal(|ui| {
                 let available = ui.available_width() - if wide { 130.0 } else { 0.0 };
-                let heading = ui.allocate_ui(egui::vec2(available.max(0.0), 28.0), |ui| {
-                    if preview {
-                        let (grip_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(20.0, 28.0), egui::Sense::hover());
-                        theme::preview_grip(ui.painter(), grip_rect.center(), palette);
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(trf!(
-                                "{} · 桌面模式",
-                                "{} · Desktop",
-                                "{} · デスクトップ",
-                                self.screen_name
-                            )).strong(),
-                        )
-                        .truncate(),
-                    );
-                });
+                let heading = ui.allocate_ui(
+                    egui::vec2(available.max(0.0), tokens::DESKTOP_HEADER_HEIGHT),
+                    |ui| {
+                        if preview {
+                            let (grip_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(20.0, tokens::DESKTOP_HEADER_HEIGHT),
+                                egui::Sense::hover(),
+                            );
+                            theme::preview_grip(ui.painter(), grip_rect.center(), palette);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(trf!(
+                                    "{} · 桌面模式",
+                                    "{} · Desktop",
+                                    "{} · デスクトップ",
+                                    self.screen_name
+                                ))
+                                .strong(),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
                 if preview {
                     let response = ui.interact(
                         heading.response.rect,
@@ -1850,7 +1880,11 @@ impl ComputerLibrary {
                         action = Some(ComputerAction::Library(LibraryAction::MovePreview));
                     }
                     response
-                        .on_hover_text(tr!("拖动此处移动预览", "Drag to move the preview", "ドラッグしてプレビューを移動"))
+                        .on_hover_text(tr!(
+                            "拖动此处移动预览",
+                            "Drag to move the preview",
+                            "ドラッグしてプレビューを移動"
+                        ))
                         .on_hover_cursor(egui::CursorIcon::Grab);
                 }
                 if wide && switch(ui) {
@@ -1859,17 +1893,26 @@ impl ComputerLibrary {
             });
             ui.horizontal_wrapped(|ui| {
                 if preview {
-                    ui.colored_label(palette.warn, tr!("只读预览", "Read-only preview", "プレビュー（閲覧のみ）"));
+                    ui.colored_label(
+                        palette.warn,
+                        tr!("只读预览", "Read-only preview", "プレビュー（閲覧のみ）"),
+                    );
                 }
                 if !wide && switch(ui) {
                     action = Some(ComputerAction::Library(LibraryAction::SwitchToTouch));
                 }
-                if ui.button(tr!("切换屏幕", "Switch display", "画面切り替え")).clicked() {
+                if ui
+                    .button(tr!("切换屏幕", "Switch display", "画面切り替え"))
+                    .clicked()
+                {
                     action = Some(ComputerAction::Library(LibraryAction::Screens));
                 }
                 if !borrowed.is_empty()
                     && ui
-                        .add_enabled(enabled, egui::Button::new(tr!("全部还原", "Restore all", "すべて戻す")))
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(tr!("全部还原", "Restore all", "すべて戻す")),
+                        )
                         .clicked()
                 {
                     action = Some(ComputerAction::Library(LibraryAction::RestorePlaced));
@@ -1923,12 +1966,19 @@ impl ComputerLibrary {
                                 .hint_text(if width < 180.0 {
                                     tr!("搜索", "Search", "検索")
                                 } else {
-                                    tr!("搜索应用或窗口", "Search apps or windows", "アプリやウィンドウを検索")
+                                    tr!(
+                                        "搜索应用或窗口",
+                                        "Search apps or windows",
+                                        "アプリやウィンドウを検索"
+                                    )
                                 })
                                 .desired_width(width)
+                                .align(egui::Align2::LEFT_CENTER)
                                 .frame(egui::Frame::NONE),
                         );
-                        if !self.query.is_empty() && ui.button(tr!("清除", "Clear", "クリア")).clicked() {
+                        if !self.query.is_empty()
+                            && ui.button(tr!("清除", "Clear", "クリア")).clicked()
+                        {
                             self.query.clear();
                             self.focus_search = true;
                         }
@@ -2006,16 +2056,28 @@ impl ComputerLibrary {
                         }
                         content.grid(ui, &others);
                     } else if pinned.is_empty() {
-                        ui.label(tr!("没有可用的应用", "No apps available", "表示できるアプリはありません"));
+                        ui.label(tr!(
+                            "没有可用的应用",
+                            "No apps available",
+                            "表示できるアプリはありません"
+                        ));
                     }
                     return;
                 }
                 let groups = rows(content.library, &self.view, screen, &self.query);
                 if groups.iter().all(Vec::is_empty) {
                     ui.label(if searching {
-                        tr!("没有匹配的应用或窗口", "No matching apps or windows", "一致するアプリやウィンドウはありません")
+                        tr!(
+                            "没有匹配的应用或窗口",
+                            "No matching apps or windows",
+                            "一致するアプリやウィンドウはありません"
+                        )
                     } else {
-                        tr!("没有正在运行的应用", "No apps running", "起動中のアプリはありません")
+                        tr!(
+                            "没有正在运行的应用",
+                            "No apps running",
+                            "起動中のアプリはありません"
+                        )
                     });
                     return;
                 }
@@ -2032,8 +2094,8 @@ impl ComputerLibrary {
                     tr!("无窗口", "No windows", "ウィンドウなし"),
                     not_open_label(),
                 ]
-                    .into_iter()
-                    .zip(groups)
+                .into_iter()
+                .zip(groups)
                 {
                     if group.is_empty() {
                         continue;

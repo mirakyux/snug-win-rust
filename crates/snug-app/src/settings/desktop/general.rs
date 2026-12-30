@@ -65,12 +65,7 @@ impl SettingsWindow {
                             for value in 0..=4 {
                                 ui.selectable_value(steps, value, zoom_label(value));
                             }
-                        }).response.labelled_by(label_id)
-                        .on_hover_text(tr!(
-                            "终端与代码编辑器按应用记忆字号。电脑屏使用触摸模式时沿用平板字号。",
-                            "Terminals and code editors remember text size per app. Computers in Touch mode use the tablet setting.",
-                            "ターミナルとコードエディターはアプリごとに文字サイズを記憶します。パソコンのタッチモードにはタブレットの設定を使います。",
-                        ));
+                        }).response.labelled_by(label_id);
                     ui.end_row();
                 }
             });
@@ -83,7 +78,6 @@ impl SettingsWindow {
         {
             self.actions.push(SettingsAction::SetAutoStart(enabled));
         }
-        ui.weak(self.autostart_description());
         self.show_autostart_error(ui);
         ui.add_space(6.0);
         ui.checkbox(&mut cfg.uu_background_wait, tr!(
@@ -91,20 +85,10 @@ impl SettingsWindow {
             "Keep screens when UU is in the background",
             "UU がバックグラウンドでも画面を維持",
         ));
-        ui.weak(tr!(
-            "已连接的手机失去会话信号后，最多等待 10 分钟。可从托盘立即结束。",
-            "Wait up to 10 minutes if the phone signal drops. End the session sooner from the tray.",
-            "スマホとの接続が途切れても最大10分待ちます。トレイからすぐに終了できます。",
-        ));
         ui.checkbox(&mut cfg.crossdesk_enabled, tr!(
             "启用 CrossDesk（实验性）",
             "Enable CrossDesk (experimental)",
             "CrossDesk を有効にする（試験機能）",
-        ));
-        ui.weak(tr!(
-            "尚未经过真机远控测试。手机端请使用绝对鼠标。",
-            "Not yet tested on a live connection. Use absolute mouse mode on your phone.",
-            "実機での接続は未検証です。スマホではマウスの絶対座標モードをお使いください。",
         ));
         self.crossdesk_restart_controls(ui, cfg);
         ui.checkbox(&mut cfg.rustdesk_enabled, tr!(
@@ -112,40 +96,20 @@ impl SettingsWindow {
             "Enable RustDesk (experimental)",
             "RustDesk を有効にする（試験機能）",
         ));
-        ui.weak(tr!(
-            "检测当前 Windows 会话的受控桌面连接。画布适配需要支持 Snug 视口协议的客户端。",
-            "Detect incoming connections to this Windows session. Canvas sizing requires a client that supports the Snug viewport protocol.",
-            "この Windows セッションへの接続を検出します。キャンバスの調整には Snug のビューポートプロトコルに対応したクライアントが必要です。",
-        ));
         ui.checkbox(&mut cfg.asklink_enabled, tr!(
             "启用连连控（实验性）",
             "Enable AskLink (experimental)",
             "AskLink を有効にする（試験機能）",
-        ))
-            .on_hover_text(tr!(
-                "识别被控悬浮窗。建议提前建屏，连接后使用触控模式。",
-                "Detect the host overlay. Create the screen in advance and select Touch after connecting.",
-                "ホストのフローティングウィンドウを検出します。事前に画面を作成し、接続後にタッチモードを選んでください。",
-            ));
+        ));
         ui.checkbox(&mut cfg.sunlogin_enabled, tr!(
             "启用向日葵（实验性）",
             "Enable Sunlogin (experimental)",
             "Sunlogin を有効にする（試験機能）",
         ));
-        ui.weak(tr!(
-            "检测本机被控桌面会话，按手机屏设置建屏或收屏。",
-            "Detect incoming remote sessions and show or hide screens based on your settings.",
-            "リモート接続を検出し、スマホ画面の設定に合わせて画面を表示・非表示にします。",
-        ));
         ui.checkbox(&mut cfg.todesk_enabled, tr!(
             "启用 ToDesk（实验性）",
             "Enable ToDesk (experimental)",
             "ToDesk を有効にする（試験機能）",
-        ));
-        ui.weak(tr!(
-            "按 Windows 视频会话进程识别连接；真实连断、切屏和触摸仍待验证。",
-            "Detect sessions via the Windows video process. Live connections, screen switching and touch are untested.",
-            "Windows の映像セッション用プロセスから接続を検出します。実機での接続・切断、画面切り替え、タッチ操作は未検証です。",
         ));
     }
 
@@ -208,12 +172,7 @@ impl SettingsWindow {
         ui.scope(|ui| {
             self.editing_controls(ui);
             self.update_controls(ui);
-            ui.checkbox(&mut cfg.auto_check_updates, tr!("启动时自动检查新版本", "Check for updates at startup", "起動時に更新を自動で確認"))
-                .on_hover_text(tr!(
-                    "自动下载前校对 SHA-256 校验和。",
-                    "Verifies the SHA-256 checksum of the update package.",
-                    "更新パッケージの SHA-256 チェックサムを検証します。",
-                ));
+            ui.checkbox(&mut cfg.auto_check_updates, tr!("启动时自动检查新版本", "Check for updates at startup", "起動時に更新を自動で確認"));
         });
 
         ui.separator();

@@ -32,6 +32,7 @@ Install Snug on the **Windows PC you want to control**. It creates a virtual dis
 
 | Date | What's new |
 | :--- | :--- |
+| **2026‑12‑30** | Unified the UI design system: buttons, tabs, fields and cards now share one spacing and hierarchy scale; search text is aligned; redundant helper copy is removed; `Ctrl/Cmd+K` opens the command palette. |
 | **2026‑12‑25** | Follow upstream v2.16.5: choose [Full screen](docs/guide/usage.md#设置屏幕) after hiding the remote toolbar, use ToDesk adaptation, and get portrait suggestions up to 3:1. |
 | **2026‑12‑21** | [Choose English, Japanese or Simplified Chinese](#language). If adding or removing a Snug screen leaves a physical monitor out of reach of the mouse, Snug can [reconnect it](docs/architecture/display-parity.md#加撤屏后恢复鼠标通路) after verifying the layout and checking that other monitors will stay reachable. |
 | **2026‑12‑15** | [Scale the phone display](docs/guide/usage.md#缩放和字号) independently. If Settings opens blank, use [Recreate settings window](docs/guide/limitations.md#排查桌面设置白屏) in the tray menu. |
@@ -46,12 +47,12 @@ Install Snug on the **Windows PC you want to control**. It creates a virtual dis
 | Windows x64 | What to download |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | Recommended. A single executable with the virtual display driver built in. |
-| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/Snug-v2026.12.27-win-x64-selfcontained.zip) | The full v2026.12.27 update package. Extract it to get the same executable. |
-| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) | SHA-256 checksums, the public certificate and the standalone driver package. |
+| [Self-contained ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.30/Snug-v2026.12.30-win-x64-selfcontained.zip) | The full v2026.12.30 update package. Extract it to get the same executable. |
+| [Release notes and checksums](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30) | SHA-256 checksums, the public certificate and the standalone driver package. |
 
 Save `snug.exe` in a permanent folder you can write to, such as `%LOCALAPPDATA%\Programs\Snug`. For a manual upgrade, quit Snug from the system tray before replacing the file.
 
-**Driver trust.** v2026.12.27 bundles driver `0.4.0.15` and the project's public certificate. Check the download against `checksums.txt`. On the first driver install, after you approve the administrator prompt, Snug verifies the pinned certificate thumbprint and imports that certificate into the local machine's **Trusted Root Certification Authorities** and **Trusted Publishers** stores before installing the driver. This changes trust for the whole PC. The release page still provides the certificate for manual repair or independent verification.
+**Driver trust.** v2026.12.30 bundles driver `0.4.0.15` and the project's public certificate. Check the download against `checksums.txt`. On the first driver install, after you approve the administrator prompt, Snug verifies the pinned certificate thumbprint and imports that certificate into the local machine's **Trusted Root Certification Authorities** and **Trusted Publishers** stores before installing the driver. This changes trust for the whole PC. The release page still provides the certificate for manual repair or independent verification.
 
 Double-click `snug.exe` and approve the administrator prompt. Snug installs the driver if needed. [First run](docs/guide/usage.md#下载与启动) · [Upgrading](docs/guide/usage.md#登录自启与更新)
 

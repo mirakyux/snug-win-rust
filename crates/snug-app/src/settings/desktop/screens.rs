@@ -114,13 +114,6 @@ impl SettingsWindow {
                 }
             },
         );
-        if screens.is_empty() {
-            ui.label(tr!(
-                "还没有屏幕。添加一块虚拟屏后，可按屏幕设置方向、分辨率和远控适配方式。",
-                "Add a screen to set its orientation, resolution and remote display options.",
-                "画面を追加すると、画面ごとに向きや解像度、リモート表示を設定できます。",
-            ));
-        }
         for screen in &screens {
             let screen_id = screen.id.clone();
             let summary = format!(
@@ -207,14 +200,6 @@ impl SettingsWindow {
         ui.add_space(tokens::SPACE_S);
         ui.collapsing(tr!("Windows 专属显示行为", "Windows display options", "Windows の表示オプション"), |ui| {
             self.editing_controls(ui);
-            ui.label(egui::RichText::new(
-                tr!(
-                    "这些选项控制 Windows 虚拟屏、远控会话和系统显示，不改变各屏自己的方向与分辨率。",
-                    "These settings affect virtual displays, remote sessions and Windows display options. Each screen keeps its own orientation and resolution.",
-                    "仮想ディスプレイ、リモート接続、Windows の表示設定に適用します。画面ごとの向きと解像度は変わりません。",
-                )
-            ).small().weak());
-            ui.add_space(tokens::SPACE_S);
             self.windows_behavior_controls(ui, cfg);
         });
         self.show_windows_primary_status(ui);
@@ -246,9 +231,6 @@ impl SettingsWindow {
                         }
                     }
                 });
-                if !cfg.use_uu_super_screen && !self.status.pipe_available {
-                    ui.weak(tr!("虚拟显示器驱动未就绪。", "Virtual display driver not ready.", "仮想ディスプレイドライバーの準備ができていません。"));
-                }
                 if self.confirm_dismiss {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(tr!(
@@ -291,11 +273,7 @@ impl SettingsWindow {
 
         ui.add_space(tokens::SPACE_XS);
         if self.confirm_delete {
-            ui.label(tr!(
-                "删除这块屏？屏幕会撤除，应用窗口归位。",
-                "Remove this screen? Its windows will return to their original screens.",
-                "この画面を削除しますか？ウィンドウは元の位置に戻ります。",
-            ));
+            ui.label(tr!("删除这块屏？", "Remove this screen?", "この画面を削除しますか？"));
             ui.horizontal_wrapped(|ui| {
                 if ui.button(tr!("确认删除", "Remove", "削除する")).clicked() {
                     self.remove_screen(cfg, &id);
@@ -306,11 +284,6 @@ impl SettingsWindow {
             });
         } else if ui
             .button(egui::RichText::new(tr!("删除这块屏", "Remove screen", "この画面を削除")).color(ui.visuals().error_fg_color))
-            .on_hover_text(tr!(
-                "撤除这块虚拟屏并尝试归还屏幕上的窗口",
-                "Remove this virtual screen and try to restore its windows",
-                "仮想画面を削除してウィンドウを元に戻す",
-            ))
             .clicked()
         {
             self.confirm_delete = true;
@@ -336,6 +309,7 @@ impl SettingsWindow {
             ui.add(
                 egui::TextEdit::singleline(&mut self.new_screen_name)
                     .desired_width(180.0)
+                    .align(egui::Align2::LEFT_CENTER)
                     .hint_text(tr!("可选", "Optional", "任意")),
             );
         });
@@ -370,9 +344,17 @@ fn desktop_resolution(ui: &mut egui::Ui, draft: &mut ResolutionDraft) {
     if draft.custom {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("宽", "Width", "幅"));
-            ui.add(egui::TextEdit::singleline(&mut draft.width).desired_width(65.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.width)
+                    .desired_width(65.0)
+                    .align(egui::Align2::LEFT_CENTER),
+            );
             ui.label(tr!("高", "Height", "高さ"));
-            ui.add(egui::TextEdit::singleline(&mut draft.height).desired_width(65.0));
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.height)
+                    .desired_width(65.0)
+                    .align(egui::Align2::LEFT_CENTER),
+            );
         });
         if draft.resolution().is_none() {
             ui.colored_label(

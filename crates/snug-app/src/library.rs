@@ -13,10 +13,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use snug_core::Rect;
 use snug_core::apps::AppAction;
 use snug_core::desk::{DeskWork, DeskWorkKind};
 use snug_core::windows::{AppInfo, RunningApp, WindowKey};
-use snug_core::Rect;
 use snug_win::WinApps;
 use snug_win::display::{DisplayApi, WinDisplay};
 use snug_win::window::{WinDesktop, WindowApi};
@@ -41,7 +41,7 @@ pub(crate) fn pinned_heading() -> &'static str {
 }
 
 pub(crate) fn other_apps_heading() -> &'static str {
-    tr!("其他 App", "Other apps", "その他のアプリ")
+    tr!("其他应用", "Other apps", "その他のアプリ")
 }
 
 pub(crate) fn work_status(work: &DeskWork, desktop: bool) -> String {
@@ -49,9 +49,15 @@ pub(crate) fn work_status(work: &DeskWork, desktop: bool) -> String {
         DeskWorkKind::Opening => tr!("正在打开", "Opening", "起動中"),
         DeskWorkKind::Placing if desktop => tr!("正在移至此屏", "Moving here", "この画面に移動中"),
         DeskWorkKind::Placing => tr!("正在铺窗", "Fitting window", "ウィンドウを配置中"),
-        DeskWorkKind::PuttingBack => tr!("正在还原窗口", "Restoring window", "ウィンドウを元に戻しています"),
+        DeskWorkKind::PuttingBack => tr!(
+            "正在还原窗口",
+            "Restoring window",
+            "ウィンドウを元に戻しています"
+        ),
         DeskWorkKind::Zooming => tr!("正在调整字号", "Adjusting text size", "文字サイズを調整中"),
-        DeskWorkKind::Reshaping if desktop => tr!("正在调整屏幕", "Resizing display", "画面サイズを変更中"),
+        DeskWorkKind::Reshaping if desktop => {
+            tr!("正在调整屏幕", "Resizing display", "画面サイズを変更中")
+        }
         DeskWorkKind::Reshaping => tr!("正在应用分辨率", "Applying resolution", "解像度を適用中"),
         DeskWorkKind::Dismissing => tr!("正在退出屏幕", "Closing display", "画面を閉じています"),
     };
@@ -139,11 +145,22 @@ impl Library {
     /// Available apps in the saved pin order; unavailable pin IDs remain saved until the app returns.
     pub(crate) fn pinned_apps(&self) -> Vec<AppInfo> {
         let mut available = HashMap::new();
-        for app in self.installed.iter().chain(self.running.iter().map(|app| &app.app)) {
-            available.entry(app.app_id.to_ascii_lowercase()).or_insert(app);
+        for app in self
+            .installed
+            .iter()
+            .chain(self.running.iter().map(|app| &app.app))
+        {
+            available
+                .entry(app.app_id.to_ascii_lowercase())
+                .or_insert(app);
         }
-        self.pins.iter()
-            .filter_map(|pin| available.get(&pin.to_ascii_lowercase()).map(|app| (**app).clone()))
+        self.pins
+            .iter()
+            .filter_map(|pin| {
+                available
+                    .get(&pin.to_ascii_lowercase())
+                    .map(|app| (**app).clone())
+            })
             .collect()
     }
 
@@ -274,7 +291,11 @@ impl Library {
                         Some((window.key, (bounds, name)))
                     })
                     .collect();
-                let _ = tx.send(ScanResult { installed, running, locations });
+                let _ = tx.send(ScanResult {
+                    installed,
+                    running,
+                    locations,
+                });
             }) {
             Ok(_) => self.scan = Some(Scan { rx }),
             Err(error) => crate::warn!("资源库：无法启动扫描线程，稍后重试：{error}"),
@@ -290,7 +311,11 @@ impl Library {
         match scan.rx.try_recv() {
             // 移动前已启动的扫描可能带回旧位置。等它结束，再由下一次 needs_scan 重扫。
             Ok(_) if self.last_scan.is_none() => self.scan = None,
-            Ok(ScanResult { installed, running, locations }) => {
+            Ok(ScanResult {
+                installed,
+                running,
+                locations,
+            }) => {
                 crate::info!(
                     "资源库：{} 个已安装 App、{} 个运行中",
                     installed.len(),
@@ -332,7 +357,8 @@ impl Library {
                 .collect();
             ctx.load_texture(
                 format!("app-icon-{key}"),
-                egui::ColorImage::new(size, pixels).with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
+                egui::ColorImage::new(size, pixels)
+                    .with_source_size(egui::Vec2::new(size[0] as f32, size[1] as f32)),
                 egui::TextureOptions::LINEAR,
             )
         });
@@ -543,7 +569,11 @@ mod tests {
     }
 
     fn running(app: AppInfo, pid: i32) -> RunningApp {
-        RunningApp { app, pid, windows: Vec::new() }
+        RunningApp {
+            app,
+            pid,
+            windows: Vec::new(),
+        }
     }
 
     fn running_ids(apps: &[RunningApp]) -> Vec<&str> {
@@ -619,8 +649,16 @@ mod tests {
         ]);
         let shortcuts = library.pinned_apps();
         assert_eq!(
-            shortcuts.iter().map(|app| app.app_id.as_str()).collect::<Vec<_>>(),
-            ["running-second.exe", "installed-second.exe", "running-first.exe", "installed-first.exe"],
+            shortcuts
+                .iter()
+                .map(|app| app.app_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "running-second.exe",
+                "installed-second.exe",
+                "running-first.exe",
+                "installed-first.exe"
+            ],
         );
         assert_eq!(
             shortcuts[3], installed_first,
@@ -643,7 +681,11 @@ mod tests {
         );
         assert_eq!(
             running_ids(&view.running),
-            ["running-second.exe", "running-first.exe", "INSTALLED-FIRST.EXE"],
+            [
+                "running-second.exe",
+                "running-first.exe",
+                "INSTALLED-FIRST.EXE"
+            ],
             "the running list recovers the same pin order"
         );
         assert!(
@@ -652,7 +694,11 @@ mod tests {
         );
         library.installed.reverse();
         library.running.reverse();
-        assert_eq!(library.pinned_apps(), shortcuts, "scan ordering cannot reorder shortcuts");
+        assert_eq!(
+            library.pinned_apps(),
+            shortcuts,
+            "scan ordering cannot reorder shortcuts"
+        );
     }
 
     #[test]

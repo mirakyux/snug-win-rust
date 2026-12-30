@@ -92,6 +92,10 @@
 | [tools](../../tools) | 拼音、几何参考值、字体和图标生成工具。几何 TSV 和拼音数据也用于回归测试 |
 | `target/` 与 `dist/` | 本地编译产物与打包结果 |
 
+## UI 设计系统
+
+[UI 设计系统基线](ui-design-system.md)记录当前的间距、字体、颜色、圆角、交互状态和图标规范。修改界面前先按这份基线复用令牌，避免重新引入不一致的按钮、Tab、输入框或卡片比例。
+
 ## 验证入口
 
 [日常测试和 Clippy](quality.md) · [端到端验收](end-to-end.md) · [显示模块专项验收](display-acceptance.md) · [体积预算](size-budget.md) · [打包与发布](release.md) · [文档目录](../)

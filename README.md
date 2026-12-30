@@ -32,6 +32,7 @@ Snug 装在**被控的 Windows 电脑**上，按设备比例创建虚拟屏，�
 
 | 日期 | 公告 |
 | :--- | :--- |
+| **2026‑12‑30** | UI 设计系统统一：按钮、Tab、输入框和卡片采用同一间距与层级，搜索文字对齐，精简重复说明，并加入 `Ctrl/Cmd+K` 命令面板。 |
 | **2026‑12‑25** | 跟进上游 v2.16.5：隐藏远控工具栏后可选择[铺满整屏](docs/guide/usage.md#设置屏幕)，并加入 ToDesk 适配；手机竖屏建议最长支持 3:1。 |
 | **2026‑12‑21** | 支持[切换界面语言](#language)。加撤虚拟屏后，若鼠标无法移到原先可达的实体屏，Snug 会核对布局并尝试[恢复鼠标通路](docs/guide/multi-screen.md#多屏之间移动鼠标)。 |
 | **2026‑12‑15** | 新增[手机屏缩放](docs/guide/usage.md#缩放和字号)和托盘[重建设置窗口](docs/guide/limitations.md#排查桌面设置白屏)功能。 |
@@ -46,12 +47,12 @@ Snug 装在**被控的 Windows 电脑**上，按设备比例创建虚拟屏，�
 | Windows x64 | 用途 |
 | :--- | :--- |
 | [**snug.exe**](https://github.com/mirakyux/snug-win-rust/releases/latest/download/snug.exe) | 推荐。单文件运行，内嵌虚拟显示驱动。 |
-| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.27/Snug-v2026.12.27-win-x64-selfcontained.zip) | v2026.12.27 的完整更新包，解压后得到同一份 EXE。 |
-| [发布说明和校验文件](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.27) | 包含 SHA-256 校验文件、公开证书与驱动包。 |
+| [自包含 ZIP](https://github.com/mirakyux/snug-win-rust/releases/download/v2026.12.30/Snug-v2026.12.30-win-x64-selfcontained.zip) | v2026.12.30 的完整更新包，解压后得到同一份 EXE。 |
+| [发布说明和校验文件](https://github.com/mirakyux/snug-win-rust/releases/tag/v2026.12.30) | 包含 SHA-256 校验文件、公开证书与驱动包。 |
 
 将 `snug.exe` 放在当前账户可写的固定目录，例如 `%LOCALAPPDATA%\Programs\Snug`。手动升级时，先从托盘退出旧版，再替换文件。
 
-**驱动与证书。** v2026.12.27 内嵌驱动 `0.4.0.15` 和项目公开证书。运行前请用 `checksums.txt` 核对下载文件。首次需要安装驱动时，Snug 会在你确认管理员授权后核对固定证书指纹，并将证书导入本机的「受信任的根证书颁发机构」和「受信任的发布者」，然后再安装驱动；这会影响整台电脑的证书信任。发布页仍提供证书，供手动修复或独立核验。
+**驱动与证书。** v2026.12.30 内嵌驱动 `0.4.0.15` 和项目公开证书。运行前请用 `checksums.txt` 核对下载文件。首次需要安装驱动时，Snug 会在你确认管理员授权后核对固定证书指纹，并将证书导入本机的「受信任的根证书颁发机构」和「受信任的发布者」，然后再安装驱动；这会影响整台电脑的证书信任。发布页仍提供证书，供手动修复或独立核验。
 
 双击运行并确认管理员授权，Snug 会按需安装驱动。[首次安装与证书核对](docs/guide/usage.md#下载与启动) · [旧版升级](docs/guide/usage.md#登录自启与更新)
 
@@ -194,7 +195,7 @@ cargo build --release -p snug-app --locked
 
 默认产物 `target/release/snug.exe` 不含驱动。构建发布用单文件 EXE 还需要与源码匹配的签名驱动归档。开发分支为 `dev`，发布分支为 `main`。
 
-[文档目录](docs/README.md) · [工作原理](docs/architecture/how-it-works.md) · [开发文档](docs/development/README.md) · [接入新的远控](docs/remotes/README.md) · [打包与发布](docs/development/release.md)
+[文档目录](docs/README.md) · [工作原理](docs/architecture/how-it-works.md) · [开发文档](docs/development/README.md) · [UI 设计系统](docs/development/ui-design-system.md) · [接入新的远控](docs/remotes/README.md) · [打包与发布](docs/development/release.md)
 
 <a id="uninstall"></a>
 

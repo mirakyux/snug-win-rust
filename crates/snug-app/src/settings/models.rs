@@ -20,11 +20,13 @@ fn display_name_field(
         || cfg.next_automatic_display_name(),
         ScreenConfig::automatic_display_name,
     );
-    let input = egui::TextEdit::singleline(draft).hint_text(trf!(
+    let input = egui::TextEdit::singleline(draft)
+        .align(egui::Align2::LEFT_CENTER)
+        .hint_text(trf!(
         "留空使用 {automatic}",
         "Default: {automatic}",
         "既定：{automatic}"
-    ));
+        ));
     let response = if desktop {
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("显示器短名", "Display alias", "表示用の短縮名"));
@@ -32,7 +34,7 @@ fn display_name_field(
         }).inner
     } else {
         ui.label(tr!("显示器短名", "Display alias", "表示用の短縮名"));
-        ui.add_sized([ui.available_width(), 48.0], input)
+        ui.add_sized([ui.available_width(), tokens::FIELD_HEIGHT], input)
     };
     let result = cfg.validate_display_name(screen, draft);
     if let Err(error) = result {
@@ -49,20 +51,6 @@ fn display_name_field(
             ),
         };
         ui.colored_label(ui.visuals().error_fg_color, message);
-    } else if cfg.use_uu_super_screen {
-        ui.weak(tr!("复用 UU 超级屏时，沿用该屏原名。", "UU Super Screen keeps its existing name.", "UU スーパー画面では元の名前を使います。"));
-    } else if screen.is_some() {
-        ui.weak(tr!(
-            "下次创建虚拟屏时，将此名称上报给 Windows。",
-            "Windows will see this name the next time the screen is created.",
-            "次回の画面作成時に、この名前を Windows に通知します。",
-        ));
-    } else {
-        ui.weak(tr!(
-            "创建虚拟屏时，将此名称上报给 Windows。",
-            "Windows will see this name when the screen is created.",
-            "画面の作成時に、この名前を Windows に通知します。",
-        ));
     }
     (response, result)
 }
@@ -271,7 +259,8 @@ impl SettingsWindow {
             ui.label(tr!("名字", "Name", "名前"));
             (
                 ui.add_sized([ui.available_width(), tokens::FIELD_HEIGHT], input),
-                egui::Button::new(tr!("保存名字", "Save name", "名前を保存")).min_size(egui::vec2(112.0, tokens::TOUCH_TARGET)),
+                egui::Button::new(tr!("保存名字", "Save name", "名前を保存"))
+                    .min_size(egui::vec2(112.0, tokens::BUTTON_HEIGHT)),
             )
         };
         let name = self.screen_name_draft.trim();
@@ -298,7 +287,7 @@ impl SettingsWindow {
         let can_save = name.as_ref().is_ok_and(|name| *name != screen.display_name);
         let mut save = egui::Button::new(tr!("保存短名", "Save alias", "短縮名を保存"));
         if !desktop {
-            save = save.min_size(egui::vec2(112.0, 48.0));
+            save = save.min_size(egui::vec2(112.0, tokens::BUTTON_HEIGHT));
         }
         let clicked = ui.add_enabled(can_save, save).clicked();
         let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));

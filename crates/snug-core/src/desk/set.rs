@@ -12,6 +12,7 @@
 //! 状态变化只在真的变化时向上转发一次（`Desk::set_state` 自己会去重）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::paths::Paths;
@@ -45,7 +46,12 @@ pub struct DeskSetOptions {
 
 impl Default for DeskSetOptions {
     fn default() -> Self {
-        Self { timeline: None, default_zoom: 2, tablet_default_zoom: 0, events: DeskSetEvents::default() }
+        Self {
+            timeline: None,
+            default_zoom: 2,
+            tablet_default_zoom: 0,
+            events: DeskSetEvents::default(),
+        }
     }
 }
 
@@ -67,6 +73,7 @@ pub struct DeskSet {
     remote: bool,
     events: DeskSetEvents,
     restore_files_discovered: Mutex<bool>,
+    check_returns_pending: Arc<AtomicBool>,
 }
 
 impl DeskSet {
@@ -82,7 +89,11 @@ impl DeskSet {
         let timeline = options
             .timeline
             .unwrap_or_else(|| Arc::new(SystemTimeline::new()) as Arc<dyn Timeline>);
-        let books = Arc::new(SharedDeskBooks::load(paths, options.default_zoom, options.tablet_default_zoom));
+        let books = Arc::new(SharedDeskBooks::load(
+            paths,
+            options.default_zoom,
+            options.tablet_default_zoom,
+        ));
         DeskSet {
             displays,
             windows,
@@ -97,6 +108,7 @@ impl DeskSet {
             remote: false,
             events: options.events,
             restore_files_discovered: Mutex::new(false),
+            check_returns_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -178,7 +190,10 @@ impl DeskSet {
     /// Recover records left by screens removed from the saved configuration.
     /// These cores keep wanted=false, so recovery never creates their displays.
     fn discover_restore_files(&self) {
-        let mut discovered = self.restore_files_discovered.lock().expect("restore discovery");
+        let mut discovered = self
+            .restore_files_discovered
+            .lock()
+            .expect("restore discovery");
         if *discovered {
             return;
         }
@@ -192,15 +207,27 @@ impl DeskSet {
             for entry in entries {
                 let entry = entry?;
                 let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue; };
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
                 let lower = name.to_ascii_lowercase();
                 let id = if lower == "phone-screen.json" {
                     crate::config::ScreenConfig::LEGACY_PHONE_ID.to_string()
-                } else if let Some(id) = lower.strip_prefix("borrowed-").and_then(|n| n.strip_suffix(".json")) {
-                    if id.is_empty() { continue; }
+                } else if let Some(id) = lower
+                    .strip_prefix("borrowed-")
+                    .and_then(|n| n.strip_suffix(".json"))
+                {
+                    if id.is_empty() {
+                        continue;
+                    }
                     name["borrowed-".len()..name.len() - ".json".len()].to_owned()
-                } else if let Some(id) = lower.strip_prefix("screen-").and_then(|name| name.strip_suffix(".json")) {
-                    if id.is_empty() || id.eq_ignore_ascii_case(crate::config::ScreenConfig::LEGACY_PHONE_ID) {
+                } else if let Some(id) = lower
+                    .strip_prefix("screen-")
+                    .and_then(|name| name.strip_suffix(".json"))
+                {
+                    if id.is_empty()
+                        || id.eq_ignore_ascii_case(crate::config::ScreenConfig::LEGACY_PHONE_ID)
+                    {
                         continue;
                     }
                     name["screen-".len()..name.len() - ".json".len()].to_string()
@@ -209,31 +236,50 @@ impl DeskSet {
                 };
                 // Matching paths must also guard unreadable directories or links.
                 // The existing ledger reader decides whether recovery is possible.
-                if !ids.contains(&id) { ids.push(id); }
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
             Ok(ids)
         })();
         let ids = match ids {
             Ok(ids) => ids,
             Err(error) => {
-                self.log(format!("还原记录目录读取失败，暂不处理共享归还，稍后重试：{error}"));
-                self.lane.run(|hub: &mut DeskHub| hub.set_restore_scan_failed(true));
+                self.log(format!(
+                    "还原记录目录读取失败，暂不处理共享归还，稍后重试：{error}"
+                ));
+                self.lane
+                    .run(|hub: &mut DeskHub| hub.set_restore_scan_failed(true));
                 return;
             }
         };
         for id in ids {
             let key = DeskHub::key(&id);
-            if self.desks.contains_key(&key) || self.wishes.iter().any(|wish| DeskHub::key(&wish.id) == key) {
+            if self.desks.contains_key(&key)
+                || self.wishes.iter().any(|wish| DeskHub::key(&wish.id) == key)
+            {
                 continue;
             }
             let _desk = Desk::spawn(
-                &self.lane, self.books.clone(), self.displays.clone(), self.windows.clone(), self.apps.clone(),
-                &self.paths, self.timeline.clone(), crate::screen_fit::ScreenFit::standard(),
-                id, "残留窗口恢复", None, ScreenBehavior::TouchScreen, self.forwarded_events(), None,
+                &self.lane,
+                self.books.clone(),
+                self.displays.clone(),
+                self.windows.clone(),
+                self.apps.clone(),
+                &self.paths,
+                self.timeline.clone(),
+                crate::screen_fit::ScreenFit::standard(),
+                id,
+                "残留窗口恢复",
+                None,
+                ScreenBehavior::TouchScreen,
+                self.forwarded_events(),
+                None,
             );
             self.lane.run(move |hub: &mut DeskHub| hub.remove(&key));
         }
-        self.lane.run(|hub: &mut DeskHub| hub.set_restore_scan_failed(false));
+        self.lane
+            .run(|hub: &mut DeskHub| hub.set_restore_scan_failed(false));
         *discovered = true;
     }
 
@@ -264,11 +310,16 @@ impl DeskSet {
 
     /// 所有屏的状态（C# `AllStates`），key 是原始屏 id。
     pub fn all_states(&self) -> HashMap<String, DeskState> {
-        self.desks.values().map(|desk| (desk.screen_id(), desk.state())).collect()
+        self.desks
+            .values()
+            .map(|desk| (desk.screen_id(), desk.state()))
+            .collect()
     }
 
     pub fn is_any_ready(&self) -> bool {
-        self.desks.values().any(|desk| desk.state().screen_phase == PhoneScreenPhase::Ready)
+        self.desks
+            .values()
+            .any(|desk| desk.state().screen_phase == PhoneScreenPhase::Ready)
     }
 
     pub fn is_any_touch_ready(&self) -> bool {
@@ -286,7 +337,9 @@ impl DeskSet {
 
     /// 某块显示器上的 desk（C# `DeskOfDisplay`）。
     pub fn desk_of_display(&self, display_id: u32) -> Option<&Desk> {
-        self.desks.values().find(|desk| desk.state().display_id == Some(display_id))
+        self.desks
+            .values()
+            .find(|desk| desk.state().display_id == Some(display_id))
     }
 
     /// 对应 C# `DeskForScreen`：给了 id 就找它，找不到 / 没给就退到第一块触屏，再退到第一块。
@@ -324,7 +377,9 @@ impl DeskSet {
         let books = Arc::clone(&self.books);
         let log = self.events.log.clone();
         self.lane.run(move |_| {
-            if let Err(error) = books.set_default_zoom(group, steps) && let Some(log) = log {
+            if let Err(error) = books.set_default_zoom(group, steps)
+                && let Some(log) = log
+            {
                 log(&format!("zoom.json 保存失败：{error}"));
             }
         });
@@ -350,8 +405,14 @@ impl DeskSet {
             let result = hub.change_desktop_origin(&books, change);
             let _ = send.send(result);
         });
-        receive.recv().map_err(|_| tr!("窗口工作线程已退出", "The window management thread has stopped.",
-            "ウィンドウ管理スレッドが終了しました。").to_owned())?
+        receive.recv().map_err(|_| {
+            tr!(
+                "窗口工作线程已退出",
+                "The window management thread has stopped.",
+                "ウィンドウ管理スレッドが終了しました。"
+            )
+            .to_owned()
+        })?
     }
 
     pub fn verify_placement(&self) {
@@ -372,9 +433,17 @@ impl DeskSet {
     }
 
     pub fn check_returns(&self) {
-        for desk in self.desks.values() {
-            desk.check_returns();
+        // Keep one pending pass for the whole set. The shared lane refreshes
+        // cross-screen ownership between desks, so independent per-desk jobs
+        // would reintroduce the duplicate-claim race this pass prevents.
+        if self.check_returns_pending.swap(true, Ordering::SeqCst) {
+            return;
         }
+        let pending = Arc::clone(&self.check_returns_pending);
+        self.lane.run(move |hub: &mut DeskHub| {
+            hub.check_returns();
+            pending.store(false, Ordering::SeqCst);
+        });
     }
 
     pub fn check_ready_displays(&self, observed: Vec<(u32, String)>) {
@@ -530,7 +599,10 @@ impl DeskSet {
             self.log(format!(
                 "放 {}：找不到屏 {target_screen_id}（现有 {:?}）",
                 window.label(),
-                self.wishes().into_iter().map(|wish| wish.id.clone()).collect::<Vec<_>>()
+                self.wishes()
+                    .into_iter()
+                    .map(|wish| wish.id.clone())
+                    .collect::<Vec<_>>()
             ));
             return;
         };
@@ -545,7 +617,10 @@ impl DeskSet {
         let window_key = window.key;
         // 连点去重：同一个窗口已经在入队/执行的路上，这次点击直接丢掉。
         if !target.claim_pull(window_key) {
-            self.log(format!("放 {}：上一次点击还在执行，这次点击忽略", window.label()));
+            self.log(format!(
+                "放 {}：上一次点击还在执行，这次点击忽略",
+                window.label()
+            ));
             return;
         }
         let guard = target.pull_guard();
@@ -566,7 +641,9 @@ impl DeskSet {
                 hub.pull_with_transfer(&target_key, window);
             } else {
                 match hub.core_mut(&target_key) {
-                    Some(core) => { core.pull_from_library(window); }
+                    Some(core) => {
+                        core.pull_from_library(window);
+                    }
                     None => {
                         if let Some(log) = &log {
                             log(&format!("放 {label}：桌面队列里没有屏 {key_label}"));
@@ -688,22 +765,27 @@ mod tests {
 
     #[cfg(windows)]
     fn startup_shared_read_failure_preserves_debts(unlock_before_handoff: bool) {
-        use std::os::windows::fs::OpenOptionsExt;
         use crate::left_behind::{LeftBehindBook, LeftBehindEntry};
         use crate::store::JsonFileStore;
+        use std::os::windows::fs::OpenOptionsExt;
 
         let mut harness = DeskSetHarness::new();
         let old = closed_record(960, "Code.exe");
         let new = closed_record(961, "notepad.exe");
         let path = harness.paths.left_behind_file();
         let store = JsonFileStore::<LeftBehindBook>::new(&path);
-        store.save(&LeftBehindBook {
-            entries: vec![LeftBehindEntry::new(old.clone(), 1_800_000_000_000)],
-        }).unwrap();
+        store
+            .save(&LeftBehindBook {
+                entries: vec![LeftBehindEntry::new(old.clone(), 1_800_000_000_000)],
+            })
+            .unwrap();
         let original = std::fs::read(&path).unwrap();
         // Deny reads while explicitly allowing replacement of the destination.
         let guard = std::fs::OpenOptions::new()
-            .write(true).share_mode(0x2 | 0x4).open(&path).unwrap();
+            .write(true)
+            .share_mode(0x2 | 0x4)
+            .open(&path)
+            .unwrap();
         assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));
         restart_set(&mut harness);
         let mut guard = Some(guard);
@@ -712,23 +794,38 @@ mod tests {
         }
         harness.set.set_wishes(vec![harness.wish("a")]);
         harness.set.idle();
-        let source = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
+        let source =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
         source.record(&new).unwrap();
         harness.set.recover();
         harness.set.idle();
         drop(guard);
 
         if !unlock_before_handoff {
-            assert_eq!(std::fs::read(&path).unwrap(), original, "unread shared debts must not be overwritten");
-            assert_eq!(source.pending(), Some(new.clone()), "the new source must stay recoverable");
-            assert_eq!(harness.set.state_of("a").unwrap().notice, Some(crate::desk::model::DeskNotice::RecordUnwritable));
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                original,
+                "unread shared debts must not be overwritten"
+            );
+            assert_eq!(
+                source.pending(),
+                Some(new.clone()),
+                "the new source must stay recoverable"
+            );
+            assert_eq!(
+                harness.set.state_of("a").unwrap().notice,
+                Some(crate::desk::model::DeskNotice::RecordUnwritable)
+            );
             harness.set.recover();
             harness.set.idle();
         }
         let saved = store.try_load_or_quarantine().unwrap().unwrap();
         assert!(saved.entries.iter().any(|entry| entry.record == old));
         assert!(saved.entries.iter().any(|entry| entry.record == new));
-        assert!(source.pending().is_none(), "unlocking must allow the handoff to retry");
+        assert!(
+            source.pending().is_none(),
+            "unlocking must allow the handoff to retry"
+        );
     }
 
     #[cfg(windows)]
@@ -748,25 +845,50 @@ mod tests {
         let harness = ready_two_screens();
         let key = WindowKey::new(901, 0x9011);
         let info = window(key, Some("Code.exe"), "active workspace");
-        harness.windows.insert_window(info.clone(), Rect::new(10.0, 20.0, 800.0, 600.0));
+        harness
+            .windows
+            .insert_window(info.clone(), Rect::new(10.0, 20.0, 800.0, 600.0));
         harness.set.pull("a", info);
         harness.set.idle();
         let before = harness.windows.frame_of(key).expect("active frame");
-        let active = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a"))).pending().expect("active debt");
+        let active =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")))
+                .pending()
+                .expect("active debt");
         let stale = PhoneRecord {
             window: WindowKey::new(901, 0x9012),
             original: Rect::new(800.0, 600.0, 700.0, 500.0),
             title: Some("closed workspace".into()),
             ..active
         };
-        harness.set.books.left_behind.lock().expect("shared book").entries.push(crate::left_behind::LeftBehindEntry::new(stale, 1_800_000_000_000));
+        harness
+            .set
+            .books
+            .left_behind
+            .lock()
+            .expect("shared book")
+            .entries
+            .push(crate::left_behind::LeftBehindEntry::new(
+                stale,
+                1_800_000_000_000,
+            ));
         harness.apps.set_pids("Code.exe", vec![901]);
         harness.set.check_returns();
         harness.set.idle();
         let after = harness.windows.frame_of(key).expect("active frame");
-        eprintln!("active A before={before:?}, after B checks={after:?}, zoom_delta={}", harness.windows.zoom_delta_total());
-        assert_eq!(after, before, "B must not move a window currently owned by A");
-        assert_eq!(harness.windows.zoom_delta_total(), 2, "B must not repay A's live zoom debt");
+        eprintln!(
+            "active A before={before:?}, after B checks={after:?}, zoom_delta={}",
+            harness.windows.zoom_delta_total()
+        );
+        assert_eq!(
+            after, before,
+            "B must not move a window currently owned by A"
+        );
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            2,
+            "B must not repay A's live zoom debt"
+        );
     }
 
     #[cfg(windows)]
@@ -777,7 +899,10 @@ mod tests {
         let harness = ready_two_screens();
         let old = WindowKey::new(900, 0x9001);
         let other = WindowKey::new(900, 0x9002);
-        harness.windows.insert_window(window(other, Some("zed.exe"), "other"), Rect::new(10.0, 20.0, 800.0, 600.0));
+        harness.windows.insert_window(
+            window(other, Some("zed.exe"), "other"),
+            Rect::new(10.0, 20.0, 800.0, 600.0),
+        );
         let record = PhoneRecord {
             window: old,
             app: "Zed".into(),
@@ -791,18 +916,31 @@ mod tests {
         let path = harness.paths.record_file_for_screen(Some("a"));
         let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
         ledger.record(&record).expect("source ledger");
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).expect("deny source settlement");
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("deny source settlement");
         harness.set.recover();
         harness.set.check_returns();
         harness.set.idle();
         let while_locked = harness.windows.zoom_delta_total();
-        eprintln!("while source A locked: zoom_delta={while_locked}, source_pending={}", ledger.pending().is_some());
+        eprintln!(
+            "while source A locked: zoom_delta={while_locked}, source_pending={}",
+            ledger.pending().is_some()
+        );
         drop(guard);
         harness.set.recover();
         harness.set.idle();
         let after_retry = harness.windows.zoom_delta_total();
-        eprintln!("after unlock/recover: zoom_delta={after_retry}, source_pending={}", ledger.pending().is_some());
-        assert_eq!(while_locked, 0, "B must not repay shared destination while A still owns source debt");
+        eprintln!(
+            "after unlock/recover: zoom_delta={after_retry}, source_pending={}",
+            ledger.pending().is_some()
+        );
+        assert_eq!(
+            while_locked, 0,
+            "B must not repay shared destination while A still owns source debt"
+        );
         assert_eq!(after_retry, -2, "repay the source debt exactly once");
     }
 
@@ -815,7 +953,9 @@ mod tests {
         let record = closed_record(930, "zed.exe");
         let key = WindowKey::new(930, 0x9301);
         let returned = Rect::new(100.0, 100.0, 1080.0, 1800.0);
-        harness.windows.insert_window(window(key, Some("zed.exe"), "returned Zed"), returned);
+        harness
+            .windows
+            .insert_window(window(key, Some("zed.exe"), "returned Zed"), returned);
         harness.apps.set_pids("zed.exe", vec![930]);
         let book = LeftBehindBook {
             entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
@@ -828,18 +968,45 @@ mod tests {
         harness.set.check_returns();
         harness.set.idle();
         assert_eq!(harness.windows.zoom_delta_total(), -1);
-        assert_eq!(harness.windows.frame_of(key), Some(returned), "pending zoom must stop the same return scan");
-        assert_eq!(store.try_load_strict().unwrap().unwrap().entries.len(), 1,
-            "the pending journal must retain its only shared source");
-        assert!(harness.paths.data_dir().join("zoom-operation.json").exists());
+        assert_eq!(
+            harness.windows.frame_of(key),
+            Some(returned),
+            "pending zoom must stop the same return scan"
+        );
+        assert_eq!(
+            store.try_load_strict().unwrap().unwrap().entries.len(),
+            1,
+            "the pending journal must retain its only shared source"
+        );
+        assert!(
+            harness
+                .paths
+                .data_dir()
+                .join("zoom-operation.json")
+                .exists()
+        );
 
         harness.windows.set_zoom_uncertain(false);
-        harness.set.desk_for_screen(Some("a")).unwrap().confirm_manual_zoom_reset();
+        harness
+            .set
+            .desk_for_screen(Some("a"))
+            .unwrap()
+            .confirm_manual_zoom_reset();
         harness.set.idle();
-        assert!(!harness.paths.data_dir().join("zoom-operation.json").exists());
+        assert!(
+            !harness
+                .paths
+                .data_dir()
+                .join("zoom-operation.json")
+                .exists()
+        );
         harness.set.check_returns();
         harness.set.idle();
-        assert_eq!(harness.windows.zoom_delta_total(), -1, "manual confirmation cannot send more keys");
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            -1,
+            "manual confirmation cannot send more keys"
+        );
         assert_eq!(harness.windows.frame_of(key), Some(record.original));
         assert!(store.try_load_strict().unwrap().unwrap().entries.is_empty());
     }
@@ -852,12 +1019,16 @@ mod tests {
         let harness = ready_two_screens();
         let pending = closed_record(931, "zed.exe");
         let later = closed_record(932, "zed.exe");
-        harness.windows.insert_window(window(WindowKey::new(931, 0x9311), Some("zed.exe"), "active Zed"),
-            Rect::new(100.0, 100.0, 800.0, 600.0));
+        harness.windows.insert_window(
+            window(WindowKey::new(931, 0x9311), Some("zed.exe"), "active Zed"),
+            Rect::new(100.0, 100.0, 800.0, 600.0),
+        );
         harness.apps.set_running(932, false);
         let book = LeftBehindBook {
-            entries: vec![LeftBehindEntry::new(pending, 1_800_000_000_000),
-                LeftBehindEntry::new(later.clone(), 1_800_000_000_000)],
+            entries: vec![
+                LeftBehindEntry::new(pending, 1_800_000_000_000),
+                LeftBehindEntry::new(later.clone(), 1_800_000_000_000),
+            ],
         };
         *harness.set.books.left_behind.lock().unwrap() = book.clone();
         let store = JsonFileStore::<LeftBehindBook>::new(harness.paths.left_behind_file());
@@ -867,9 +1038,18 @@ mod tests {
         harness.set.check_returns();
         harness.set.idle();
         let saved = store.try_load_strict().unwrap().unwrap();
-        assert_eq!(saved.entries[1].record, later, "a pending zoom must stop later shared debt mutations");
+        assert_eq!(
+            saved.entries[1].record, later,
+            "a pending zoom must stop later shared debt mutations"
+        );
         assert_eq!(harness.windows.zoom_delta_total(), -1);
-        assert!(harness.paths.data_dir().join("zoom-operation.json").exists());
+        assert!(
+            harness
+                .paths
+                .data_dir()
+                .join("zoom-operation.json")
+                .exists()
+        );
     }
 
     #[test]
@@ -881,7 +1061,9 @@ mod tests {
         let record = closed_record(933, "zed.exe");
         let key = WindowKey::new(933, 0x9331);
         let returned = Rect::new(100.0, 100.0, 1080.0, 1800.0);
-        harness.windows.insert_window(window(key, Some("zed.exe"), "returned Zed"), returned);
+        harness
+            .windows
+            .insert_window(window(key, Some("zed.exe"), "returned Zed"), returned);
         harness.apps.set_pids("zed.exe", vec![933]);
         let book = LeftBehindBook {
             entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
@@ -894,9 +1076,18 @@ mod tests {
         harness.set.check_returns();
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(key), Some(returned));
-        assert_eq!(store.try_load_strict().unwrap().unwrap().entries[0].record, record,
-            "rejected app-wide input must preserve its zoom debt");
-        assert!(!harness.paths.data_dir().join("zoom-operation.json").exists());
+        assert_eq!(
+            store.try_load_strict().unwrap().unwrap().entries[0].record,
+            record,
+            "rejected app-wide input must preserve its zoom debt"
+        );
+        assert!(
+            !harness
+                .paths
+                .data_dir()
+                .join("zoom-operation.json")
+                .exists()
+        );
 
         harness.windows.set_zoom_ok(true);
         harness.set.check_returns();
@@ -926,21 +1117,30 @@ mod tests {
 
         let harness = ready_two_screens();
         let record = closed_record(902, "Code.exe");
-        let ledger = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
+        let ledger =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
         ledger.record(&record).unwrap();
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-            .open(harness.paths.record_file_for_screen(Some("a"))).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(harness.paths.record_file_for_screen(Some("a")))
+            .unwrap();
         harness.set.recover();
         harness.set.idle();
         let key = WindowKey::new(902, 0x9021);
         let info = window(key, Some("Code.exe"), "returned workspace");
-        harness.windows.insert_window(info.clone(), record.filled.unwrap());
+        harness
+            .windows
+            .insert_window(info.clone(), record.filled.unwrap());
         harness.set.pull("b", info.clone());
         harness.set.idle();
         assert!(harness.set.state_of("b").unwrap().placed.is_none());
         assert!(!harness.set.record_file_exists("b"));
         assert_eq!(harness.windows.zoom_delta_total(), 0);
-        assert_eq!(harness.set.books.left_behind.lock().unwrap().entries[0].record, record);
+        assert_eq!(
+            harness.set.books.left_behind.lock().unwrap().entries[0].record,
+            record
+        );
 
         drop(guard);
         harness.set.recover();
@@ -949,7 +1149,10 @@ mod tests {
         harness.set.idle();
         assert!(harness.set.state_of("b").unwrap().placed.is_some());
         assert!(ledger.pending().is_none());
-        let target = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("b"))).pending().unwrap();
+        let target =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("b")))
+                .pending()
+                .unwrap();
         assert_eq!(target.original, record.original);
         assert_eq!(target.zoom, 2);
     }
@@ -962,11 +1165,17 @@ mod tests {
         let mut harness = ready_two_screens();
         let record = closed_record(903, "zed.exe");
         let other = WindowKey::new(903, 0x9031);
-        harness.windows.insert_window(window(other, Some("zed.exe"), "other"), record.original);
+        harness
+            .windows
+            .insert_window(window(other, Some("zed.exe"), "other"), record.original);
         let path = harness.paths.record_file_for_screen(Some("a"));
         let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
         ledger.record(&record).unwrap();
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
         harness.set.recover();
         harness.set.idle();
         harness.set.set_wishes(vec![harness.wish("b")]);
@@ -996,20 +1205,30 @@ mod tests {
         let record = closed_record(904, "zed.exe");
         let key = WindowKey::new(904, 0x9041);
         let info = window(key, Some("zed.exe"), "returned");
-        harness.windows.insert_window(info.clone(), record.filled.unwrap());
+        harness
+            .windows
+            .insert_window(info.clone(), record.filled.unwrap());
         harness.apps.set_pids("zed.exe", vec![904]);
         let path = harness.paths.record_file_for_screen(Some("a"));
         let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
         ledger.record(&record).unwrap();
         harness.set.books.left_behind.lock().unwrap().entries.push(
-            crate::left_behind::LeftBehindEntry::new(record.clone(), 1_800_000_000_000));
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            crate::left_behind::LeftBehindEntry::new(record.clone(), 1_800_000_000_000),
+        );
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
         harness.set.check_returns();
         harness.set.pull("b", info);
         harness.set.idle();
         assert!(harness.set.state_of("b").unwrap().placed.is_none());
         assert_eq!(harness.windows.zoom_delta_total(), 0);
-        assert_eq!(harness.set.books.left_behind.lock().unwrap().entries[0].record, record);
+        assert_eq!(
+            harness.set.books.left_behind.lock().unwrap().entries[0].record,
+            record
+        );
 
         drop(guard);
         harness.set.recover();
@@ -1021,8 +1240,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn pruning_and_new_handoffs_preserve_other_screen_unsettled_destination() {
+        use crate::left_behind::{LIMIT, LeftBehindEntry};
         use std::os::windows::fs::OpenOptionsExt;
-        use crate::left_behind::{LeftBehindEntry, LIMIT};
 
         let harness = ready_two_screens();
         let protected = closed_record(905, "Code.exe");
@@ -1031,17 +1250,36 @@ mod tests {
         ledger.record(&protected).unwrap();
         {
             let mut book = harness.set.books.left_behind.lock().unwrap();
-            book.entries.push(LeftBehindEntry::new(protected.clone(), 0));
+            book.entries
+                .push(LeftBehindEntry::new(protected.clone(), 0));
             for n in 1..LIMIT {
-                book.entries.push(LeftBehindEntry::new(closed_record(1000 + n as i32, "other.exe"), 1_800_000_000_000 + n as i64));
+                book.entries.push(LeftBehindEntry::new(
+                    closed_record(1000 + n as i32, "other.exe"),
+                    1_800_000_000_000 + n as i64,
+                ));
             }
         }
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
         harness.set.check_returns();
         harness.set.idle();
-        assert!(harness.set.books.left_behind.lock().unwrap().entries.iter().any(|e| e.record == protected));
+        assert!(
+            harness
+                .set
+                .books
+                .left_behind
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.record == protected)
+        );
         let arriving = closed_record(906, "Code.exe");
-        let target = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("b")));
+        let target =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("b")));
         target.record(&arriving).unwrap();
         harness.set.recover();
         harness.set.idle();
@@ -1058,28 +1296,48 @@ mod tests {
     fn placement_can_reuse_handoff_settled_in_the_same_action() {
         let harness = ready_two_screens();
         let record = closed_record(907, "Code.exe");
-        let ledger = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
+        let ledger =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
         ledger.record(&record).unwrap();
         let key = WindowKey::new(907, 0x9071);
         let info = window(key, Some("Code.exe"), "returned workspace");
-        harness.windows.insert_window(info.clone(), record.filled.unwrap());
+        harness
+            .windows
+            .insert_window(info.clone(), record.filled.unwrap());
         harness.set.pull("a", info);
         harness.set.idle();
-        assert!(harness.set.state_of("a").unwrap().placed.is_some(), "the successful settlement must release its guard before matching");
+        assert!(
+            harness.set.state_of("a").unwrap().placed.is_some(),
+            "the successful settlement must release its guard before matching"
+        );
         assert_eq!(ledger.pending().unwrap().original, record.original);
-        assert!(harness.set.books.left_behind.lock().unwrap().entries.is_empty());
+        assert!(
+            harness
+                .set
+                .books
+                .left_behind
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]
     fn other_screen_pending_record_does_not_block_unrelated_repayment() {
         let harness = ready_two_screens();
         let unrelated = closed_record(908, "Code.exe");
-        RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a"))).record(&unrelated).unwrap();
+        RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")))
+            .record(&unrelated)
+            .unwrap();
         let owed = closed_record(909, "zed.exe");
         let key = WindowKey::new(909, 0x9091);
-        harness.windows.insert_window(window(key, Some("zed.exe"), "other"), owed.original);
+        harness
+            .windows
+            .insert_window(window(key, Some("zed.exe"), "other"), owed.original);
         harness.set.books.left_behind.lock().unwrap().entries.push(
-            crate::left_behind::LeftBehindEntry::new(owed, 1_800_000_000_000));
+            crate::left_behind::LeftBehindEntry::new(owed, 1_800_000_000_000),
+        );
         harness.set.check_returns();
         harness.set.idle();
         assert_eq!(harness.windows.zoom_delta_total(), -2);
@@ -1088,15 +1346,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn startup_recovers_removed_screen_source_without_creating_its_display() {
-        use std::os::windows::fs::OpenOptionsExt;
         use crate::left_behind::{LeftBehindBook, LeftBehindEntry};
         use crate::store::JsonFileStore;
+        use std::os::windows::fs::OpenOptionsExt;
 
         for id in ["removed", ScreenConfig::LEGACY_PHONE_ID] {
             let mut harness = DeskSetHarness::new();
             let record = PhoneRecord {
                 window: WindowKey::new(910, 0x9100),
-                app: "Zed".into(), app_id: Some("zed.exe".into()), label: "closed source".into(), zoom: 2,
+                app: "Zed".into(),
+                app_id: Some("zed.exe".into()),
+                label: "closed source".into(),
+                zoom: 2,
                 original: Rect::new(10.0, 20.0, 800.0, 600.0),
                 filled: Some(Rect::new(2560.0, 0.0, 1080.0, 1800.0)),
                 ..PhoneRecord::default()
@@ -1104,28 +1365,54 @@ mod tests {
             let path = harness.paths.record_file_for_screen(Some(id));
             let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
             ledger.record(&record).unwrap();
-            JsonFileStore::new(harness.paths.left_behind_file()).save(&LeftBehindBook {
-                entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
-            }).unwrap();
+            JsonFileStore::new(harness.paths.left_behind_file())
+                .save(&LeftBehindBook {
+                    entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
+                })
+                .unwrap();
             let other = WindowKey::new(910, 0x9101);
-            harness.windows.insert_window(window(other, Some("zed.exe"), "other"), record.original);
+            harness
+                .windows
+                .insert_window(window(other, Some("zed.exe"), "other"), record.original);
             harness.set = DeskSet::new(
-                harness.displays.clone(), harness.windows.clone(), harness.apps.clone(), &harness.paths,
-                DeskSetOptions { timeline: Some(harness.timeline.clone()), ..DeskSetOptions::default() });
-            let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+                harness.displays.clone(),
+                harness.windows.clone(),
+                harness.apps.clone(),
+                &harness.paths,
+                DeskSetOptions {
+                    timeline: Some(harness.timeline.clone()),
+                    ..DeskSetOptions::default()
+                },
+            );
+            let guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2)
+                .open(&path)
+                .unwrap();
             harness.set.set_remote(true);
             harness.set.set_wishes(vec![harness.wish("b")]);
             harness.set.recover();
             harness.set.check_returns();
             harness.set.idle();
-            assert_eq!(harness.windows.zoom_delta_total(), 0, "startup must protect removed source {id}");
-            assert_eq!(harness.displays.create_calls().len(), 1, "recovery must not create the removed screen");
+            assert_eq!(
+                harness.windows.zoom_delta_total(),
+                0,
+                "startup must protect removed source {id}"
+            );
+            assert_eq!(
+                harness.displays.create_calls().len(),
+                1,
+                "recovery must not create the removed screen"
+            );
             assert_eq!(ledger.pending(), Some(record));
             drop(guard);
             harness.set.settle_displays();
             harness.set.check_returns();
             harness.set.idle();
-            assert!(ledger.pending().is_none(), "removed source {id} must have a retry path");
+            assert!(
+                ledger.pending().is_none(),
+                "removed source {id} must have a retry path"
+            );
             assert_eq!(harness.windows.zoom_delta_total(), -2);
             harness.set.settle_displays();
             harness.set.idle();
@@ -1135,17 +1422,28 @@ mod tests {
 
     fn restart_set(harness: &mut DeskSetHarness) {
         harness.set = DeskSet::new(
-            harness.displays.clone(), harness.windows.clone(), harness.apps.clone(), &harness.paths,
-            DeskSetOptions { timeline: Some(harness.timeline.clone()), ..DeskSetOptions::default() });
+            harness.displays.clone(),
+            harness.windows.clone(),
+            harness.apps.clone(),
+            &harness.paths,
+            DeskSetOptions {
+                timeline: Some(harness.timeline.clone()),
+                ..DeskSetOptions::default()
+            },
+        );
     }
 
     fn seed_startup_debt(harness: &DeskSetHarness, id: &str, record: &PhoneRecord) {
         use crate::left_behind::{LeftBehindBook, LeftBehindEntry};
         use crate::store::JsonFileStore;
-        RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some(id))).record(record).unwrap();
-        JsonFileStore::new(harness.paths.left_behind_file()).save(&LeftBehindBook {
-            entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
-        }).unwrap();
+        RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some(id)))
+            .record(record)
+            .unwrap();
+        JsonFileStore::new(harness.paths.left_behind_file())
+            .save(&LeftBehindBook {
+                entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
+            })
+            .unwrap();
     }
 
     #[cfg(windows)]
@@ -1158,9 +1456,15 @@ mod tests {
         seed_startup_debt(&harness, "removed", &record);
         restart_set(&mut harness);
         let other = WindowKey::new(911, 0x9111);
-        harness.windows.insert_window(window(other, Some("zed.exe"), "other"), record.original);
+        harness
+            .windows
+            .insert_window(window(other, Some("zed.exe"), "other"), record.original);
         let path = harness.paths.record_file_for_screen(Some("removed"));
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
         harness.set.set_remote(true);
         harness.set.set_wishes(vec![harness.wish("b")]);
         harness.set.recover();
@@ -1182,7 +1486,9 @@ mod tests {
         seed_startup_debt(&harness, "removed", &record);
         restart_set(&mut harness);
         let other = WindowKey::new(912, 0x9121);
-        harness.windows.insert_window(window(other, Some("zed.exe"), "other"), record.original);
+        harness
+            .windows
+            .insert_window(window(other, Some("zed.exe"), "other"), record.original);
         let hidden = harness.dir.with_extension("unavailable");
         std::fs::rename(&harness.dir, &hidden).unwrap();
         std::fs::write(&harness.dir, b"directory temporarily unavailable").unwrap();
@@ -1197,12 +1503,21 @@ mod tests {
         harness.set.check_returns();
         harness.set.idle();
         assert_eq!(harness.windows.zoom_delta_total(), -2);
-        assert!(!harness.paths.record_file_for_screen(Some("removed")).exists());
+        assert!(
+            !harness
+                .paths
+                .record_file_for_screen(Some("removed"))
+                .exists()
+        );
         harness.set.set_wishes(vec![harness.wish("b")]);
         harness.set.recover();
         harness.set.settle_displays();
         harness.set.idle();
-        assert_eq!(harness.windows.zoom_delta_total(), -2, "successful discovery must not register sources twice");
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            -2,
+            "successful discovery must not register sources twice"
+        );
         assert_eq!(harness.displays.create_calls().len(), 1);
     }
 
@@ -1225,10 +1540,17 @@ mod tests {
             harness.set.recover();
             harness.set.settle_displays();
             harness.set.idle();
-            let active = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some(id))).pending().unwrap();
+            let active = RestoreRecordStore::<PhoneRecord>::new(
+                harness.paths.record_file_for_screen(Some(id)),
+            )
+            .pending()
+            .unwrap();
             assert_eq!(active.window, key);
             assert_eq!(active.zoom, 2);
-            assert_eq!(harness.set.state_of(id).unwrap().placed.unwrap().window.key, key);
+            assert_eq!(
+                harness.set.state_of(id).unwrap().placed.unwrap().window.key,
+                key
+            );
             assert_eq!(harness.windows.zoom_delta_total(), 2);
             assert_eq!(harness.displays.create_calls().len(), 1);
         }
@@ -1237,24 +1559,43 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn restoring_source_reclaims_failed_handoff_before_changing_its_debt() {
-        use std::os::windows::fs::OpenOptionsExt;
         use crate::left_behind::LeftBehindEntry;
+        use std::os::windows::fs::OpenOptionsExt;
 
         let harness = ready_two_screens();
         let record = closed_record(915, "zed.exe");
         let path = harness.paths.record_file_for_screen(Some("a"));
         let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
         ledger.record(&record).unwrap();
-        harness.set.books.left_behind.lock().unwrap().entries.push(LeftBehindEntry::new(record.clone(), 1_800_000_000_000));
+        harness
+            .set
+            .books
+            .left_behind
+            .lock()
+            .unwrap()
+            .entries
+            .push(LeftBehindEntry::new(record.clone(), 1_800_000_000_000));
         // A failed handoff can be retried after the same process reuses the HWND.
-        harness.windows.insert_window(window(record.window, Some("zed.exe"), "source returned"), record.filled.unwrap());
-        harness.windows.insert_window(window(WindowKey::new(915, 0x9151), Some("zed.exe"), "other"), record.original);
+        harness.windows.insert_window(
+            window(record.window, Some("zed.exe"), "source returned"),
+            record.filled.unwrap(),
+        );
+        harness.windows.insert_window(
+            window(WindowKey::new(915, 0x9151), Some("zed.exe"), "other"),
+            record.original,
+        );
         let guard = Arc::new(Mutex::new(None));
         let held = guard.clone();
         harness.windows.on_zoom(move |_, _| {
             let mut held = held.lock().unwrap();
             if held.is_none() {
-                *held = Some(std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap());
+                *held = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1 | 0x2)
+                        .open(&path)
+                        .unwrap(),
+                );
             }
         });
         harness.set.desk_for_screen(Some("a")).unwrap().recover();
@@ -1263,8 +1604,21 @@ mod tests {
         assert_eq!(harness.windows.zoom_delta_total(), -2);
         harness.set.check_returns();
         harness.set.idle();
-        assert_eq!(harness.windows.zoom_delta_total(), -2, "the original shared copy must not survive source repayment");
-        assert!(harness.set.books.left_behind.lock().unwrap().entries.is_empty());
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            -2,
+            "the original shared copy must not survive source repayment"
+        );
+        assert!(
+            harness
+                .set
+                .books
+                .left_behind
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         guard.lock().unwrap().take();
         harness.windows.on_zoom(|_, _| {});
         harness.set.recover();
@@ -1283,13 +1637,20 @@ mod tests {
         std::fs::rename(&path, &hidden).unwrap();
         std::fs::create_dir(&path).unwrap();
         restart_set(&mut harness);
-        harness.windows.insert_window(window(WindowKey::new(916, 0x9161), Some("zed.exe"), "other"), record.original);
+        harness.windows.insert_window(
+            window(WindowKey::new(916, 0x9161), Some("zed.exe"), "other"),
+            record.original,
+        );
         harness.set.set_remote(true);
         harness.set.set_wishes(vec![harness.wish("b")]);
         harness.set.recover();
         harness.set.check_returns();
         harness.set.idle();
-        assert_eq!(harness.windows.zoom_delta_total(), 0, "matching unreadable source paths must not be ignored");
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            0,
+            "matching unreadable source paths must not be ignored"
+        );
         std::fs::remove_dir(&path).unwrap();
         std::fs::rename(hidden, &path).unwrap();
         harness.set.settle_displays();
@@ -1301,33 +1662,55 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn source_repayment_waits_until_shared_copy_can_be_reclaimed() {
-        use std::os::windows::fs::OpenOptionsExt;
         use crate::left_behind::{LeftBehindBook, LeftBehindEntry};
         use crate::store::JsonFileStore;
+        use std::os::windows::fs::OpenOptionsExt;
 
         let harness = ready_two_screens();
         let record = closed_record(917, "zed.exe");
-        let ledger = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
+        let ledger =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
         ledger.record(&record).unwrap();
-        let book = LeftBehindBook { entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)] };
+        let book = LeftBehindBook {
+            entries: vec![LeftBehindEntry::new(record.clone(), 1_800_000_000_000)],
+        };
         *harness.set.books.left_behind.lock().unwrap() = book.clone();
         let path = harness.paths.left_behind_file();
         JsonFileStore::new(&path).save(&book).unwrap();
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
-        harness.windows.insert_window(window(record.window, Some("zed.exe"), "source returned"), record.filled.unwrap());
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
+        harness.windows.insert_window(
+            window(record.window, Some("zed.exe"), "source returned"),
+            record.filled.unwrap(),
+        );
         harness.set.desk_for_screen(Some("a")).unwrap().recover();
         harness.set.idle();
         assert_eq!(ledger.pending(), Some(record.clone()));
         assert_eq!(harness.windows.zoom_delta_total(), 0);
         assert_eq!(harness.windows.frame_of(record.window), record.filled);
-        assert_eq!(harness.set.books.left_behind.lock().unwrap().entries[0].record, record);
+        assert_eq!(
+            harness.set.books.left_behind.lock().unwrap().entries[0].record,
+            record
+        );
         drop(guard);
         harness.set.desk_for_screen(Some("a")).unwrap().recover();
         harness.set.check_returns();
         harness.set.idle();
         assert!(ledger.pending().is_none());
         assert_eq!(harness.windows.zoom_delta_total(), -2);
-        assert!(harness.set.books.left_behind.lock().unwrap().entries.is_empty());
+        assert!(
+            harness
+                .set
+                .books
+                .left_behind
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[cfg(windows)]
@@ -1338,25 +1721,50 @@ mod tests {
         let harness = ready_two_screens();
         let key = WindowKey::new(918, 0x9181);
         let info = window(key, Some("zed.exe"), "active Zed");
-        harness.windows.insert_window(info.clone(), Rect::new(10.0, 20.0, 800.0, 600.0));
+        harness
+            .windows
+            .insert_window(info.clone(), Rect::new(10.0, 20.0, 800.0, 600.0));
         harness.set.pull("a", info.clone());
         harness.set.idle();
         let filled = harness.windows.frame_of(key).unwrap();
         let path = harness.paths.record_file_for_screen(Some("a"));
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2).open(&path).unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .unwrap();
         harness.windows.remove(key);
         harness.set.verify_placement();
         harness.set.idle();
         assert!(harness.set.state_of("a").unwrap().placed.is_some());
-        assert_eq!(harness.set.books.left_behind.lock().unwrap().entries.len(), 1);
+        assert_eq!(
+            harness.set.books.left_behind.lock().unwrap().entries.len(),
+            1
+        );
         drop(guard);
         harness.windows.insert_window(info, filled);
-        harness.windows.insert_window(window(WindowKey::new(918, 0x9182), Some("zed.exe"), "other Zed"), Rect::new(30.0, 40.0, 800.0, 600.0));
+        harness.windows.insert_window(
+            window(WindowKey::new(918, 0x9182), Some("zed.exe"), "other Zed"),
+            Rect::new(30.0, 40.0, 800.0, 600.0),
+        );
         harness.set.zoom("a", 1);
         harness.set.check_returns();
         harness.set.idle();
-        assert_eq!(harness.windows.zoom_delta_total(), 3, "the old shared debt must be reclaimed before zoom changes its source");
-        assert!(harness.set.books.left_behind.lock().unwrap().entries.is_empty());
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            3,
+            "the old shared debt must be reclaimed before zoom changes its source"
+        );
+        assert!(
+            harness
+                .set
+                .books
+                .left_behind
+                .lock()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         harness.set.put_back(Some("a"));
         harness.set.idle();
         assert_eq!(harness.windows.zoom_delta_total(), 0);
@@ -1380,28 +1788,49 @@ mod tests {
             let source_path = harness.paths.record_file_for_screen(Some("a"));
             let source = RestoreRecordStore::<PhoneRecord>::new(&source_path);
             let record = source.pending().unwrap();
-            let source_guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-                .open(&source_path).unwrap();
+            let source_guard = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0x1 | 0x2)
+                .open(&source_path)
+                .unwrap();
             harness.windows.remove(key);
             harness.set.verify_placement();
             harness.set.idle();
             assert_eq!(source.pending(), Some(record.clone()));
-            assert_eq!(harness.set.books.left_behind.lock().unwrap().entries.len(), 1);
+            assert_eq!(
+                harness.set.books.left_behind.lock().unwrap().entries.len(),
+                1
+            );
             drop(source_guard);
             harness.windows.insert_window(info.clone(), filled);
-            harness.windows.insert_window(window(WindowKey::new(919, 0x9192), Some("zed.exe"), "other Zed"), original);
-            let shared_guard = lock_shared.then(|| std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-                .open(harness.paths.left_behind_file()).unwrap());
+            harness.windows.insert_window(
+                window(WindowKey::new(919, 0x9192), Some("zed.exe"), "other Zed"),
+                original,
+            );
+            let shared_guard = lock_shared.then(|| {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0x1 | 0x2)
+                    .open(harness.paths.left_behind_file())
+                    .unwrap()
+            });
             harness.set.pull("b", info.clone());
             harness.set.check_returns();
             harness.set.idle();
             if lock_shared {
-                assert_eq!(source.pending(), Some(record.clone()), "failed shared reclaim must retain the source");
+                assert_eq!(
+                    source.pending(),
+                    Some(record.clone()),
+                    "failed shared reclaim must retain the source"
+                );
                 assert!(harness.set.state_of("a").unwrap().placed.is_some());
                 assert!(harness.set.state_of("b").unwrap().placed.is_none());
                 assert!(!harness.set.record_file_exists("b"));
                 assert_eq!(harness.windows.frame_of(key), Some(filled));
-                assert_eq!(harness.set.books.left_behind.lock().unwrap().entries[0].record, record);
+                assert_eq!(
+                    harness.set.books.left_behind.lock().unwrap().entries[0].record,
+                    record
+                );
                 assert_eq!(harness.windows.zoom_delta_total(), 2);
                 drop(shared_guard);
                 harness.set.pull("b", info);
@@ -1411,8 +1840,22 @@ mod tests {
             assert!(source.pending().is_none());
             assert!(harness.set.state_of("a").unwrap().placed.is_none());
             assert!(harness.set.state_of("b").unwrap().placed.is_some());
-            assert!(harness.set.books.left_behind.lock().unwrap().entries.is_empty(), "transfer must withdraw the obsolete shared debt");
-            assert_eq!(harness.windows.zoom_delta_total(), 2, "transfer cannot repay the shared copy of an active debt");
+            assert!(
+                harness
+                    .set
+                    .books
+                    .left_behind
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .is_empty(),
+                "transfer must withdraw the obsolete shared debt"
+            );
+            assert_eq!(
+                harness.windows.zoom_delta_total(),
+                2,
+                "transfer cannot repay the shared copy of an active debt"
+            );
             harness.set.put_back(Some("b"));
             harness.set.check_returns();
             harness.set.idle();
@@ -1461,7 +1904,11 @@ mod tests {
     fn follow_skips_windows_placed_or_borrowed_on_another_screen() {
         for computer in [false, true] {
             let mut h = DeskSetHarness::new();
-            let second = if computer { h.computer_wish("b") } else { h.wish("b") };
+            let second = if computer {
+                h.computer_wish("b")
+            } else {
+                h.wish("b")
+            };
             h.set.set_remote(true);
             h.set.set_wishes(vec![h.wish("a"), second]);
             h.set.idle();
@@ -1482,9 +1929,49 @@ mod tests {
             *h.windows.foreground.lock().unwrap() = Some(viewer.key);
             h.set.verify_placement();
             h.set.idle();
-            assert_eq!(h.set.state_of("a").unwrap().placed.unwrap().window.key, main.key);
+            assert_eq!(
+                h.set.state_of("a").unwrap().placed.unwrap().window.key,
+                main.key
+            );
             assert_eq!(h.windows.frame_of(viewer.key), before);
         }
+    }
+
+    #[test]
+    fn replacement_follow_claims_a_new_window_on_only_one_screen() {
+        let harness = ready_two_screens();
+        let first = window(WindowKey::new(41, 1), Some("Chat.exe"), "first");
+        let second = window(WindowKey::new(41, 2), Some("Chat.exe"), "second");
+        let replacement = window(WindowKey::new(41, 3), Some("Chat.exe"), "replacement");
+        let frame = Rect::new(40.0, 55.0, 810.0, 670.0);
+        harness.windows.insert_window(first.clone(), frame);
+        harness.windows.insert_window(second.clone(), frame);
+        harness.set.pull("a", first.clone());
+        harness.set.pull("b", second.clone());
+        harness.set.idle();
+
+        // Both placed windows disappear before the next shared return pass.
+        // Each desk records a replacement candidate for the same process.
+        harness.windows.remove(first.key);
+        harness.windows.remove(second.key);
+        harness.set.verify_placement();
+        harness.set.idle();
+        harness.windows.insert_window(replacement.clone(), frame);
+
+        harness.set.check_returns();
+        harness.set.idle();
+
+        let owners = ["a", "b"]
+            .into_iter()
+            .filter(|id| {
+                harness
+                    .set
+                    .state_of(id)
+                    .and_then(|state| state.placed)
+                    .is_some_and(|placed| placed.window.key == replacement.key)
+            })
+            .count();
+        assert_eq!(owners, 1, "a replacement window must have one screen owner");
     }
 
     #[test]
@@ -1505,14 +1992,22 @@ mod tests {
             );
         }
 
-        let c_display = harness.set.state_of("c").unwrap().display_id.expect("c 的屏");
+        let c_display = harness
+            .set
+            .state_of("c")
+            .unwrap()
+            .display_id
+            .expect("c 的屏");
         harness.set.set_wishes(vec![harness.wish("a")]);
         harness.set.idle();
 
         assert_eq!(harness.set.len(), 1, "只剩 a");
         assert!(harness.set.state_of("b").is_none());
         assert!(harness.set.state_of("c").is_none());
-        assert!(!harness.displays.is_online(c_display), "撤掉的 desk 要把屏也撤了");
+        assert!(
+            !harness.displays.is_online(c_display),
+            "撤掉的 desk 要把屏也撤了"
+        );
         assert_eq!(harness.displays.screen_count(), 1);
     }
 
@@ -1579,7 +2074,9 @@ mod tests {
         let key = WindowKey::new(45, 0x103);
         let original = Rect::new(10.0, 20.0, 900.0, 600.0);
         harness.windows.insert(key, original);
-        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "README.md"));
         harness.set.idle();
         assert_ne!(harness.windows.frame_of(key), Some(original));
 
@@ -1606,7 +2103,9 @@ mod tests {
         let key = WindowKey::new(45, 0x103);
         let original = Rect::new(10.0, 20.0, 900.0, 600.0);
         harness.windows.insert(key, original);
-        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "README.md"));
         harness.set.idle();
         let placed = harness.windows.frame_of(key);
         assert_ne!(placed, Some(original));
@@ -1633,16 +2132,23 @@ mod tests {
 
         let mut harness = DeskSetHarness::new();
         let phone = harness.wish("phone");
-        let tablet = harness.wish_with_fit("tablet", ScreenFit::from_device(
-            &PhoneSpec::new(1640.0, 2360.0, Some(820.0)), DeviceKind::Tablet, ScreenOrientation::Portrait,
-        ));
+        let tablet = harness.wish_with_fit(
+            "tablet",
+            ScreenFit::from_device(
+                &PhoneSpec::new(1640.0, 2360.0, Some(820.0)),
+                DeviceKind::Tablet,
+                ScreenOrientation::Portrait,
+            ),
+        );
         let mut computer = harness.computer_wish("computer");
         computer.behavior = ScreenBehavior::TouchScreen;
         harness.set.set_remote(true);
         harness.set.set_wishes(vec![phone, tablet, computer]);
         harness.set.idle();
         let key = WindowKey::new(45, 0x103);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
         let app = window(key, Some("Code.exe"), "README.md");
         let pull = |id: &str| {
             harness.set.pull(id, app.clone());
@@ -1664,9 +2170,18 @@ mod tests {
         harness.set.set_default_zoom(3);
         harness.set.set_tablet_default_zoom(0);
         harness.set.idle();
-        let book = harness.set.books.zoom_file.try_load_strict().unwrap().unwrap();
+        let book = harness
+            .set
+            .books
+            .zoom_file
+            .try_load_strict()
+            .unwrap()
+            .unwrap();
         assert_eq!(book.steps_for(Some("Code.exe"), 3), 3);
-        assert_eq!(book.steps_in(crate::zoom::ZoomGroup::Tablet, Some("Code.exe"), 0), 1);
+        assert_eq!(
+            book.steps_in(crate::zoom::ZoomGroup::Tablet, Some("Code.exe"), 0),
+            1
+        );
     }
 
     #[test]
@@ -1679,7 +2194,9 @@ mod tests {
         let key = WindowKey::new(45, 0x103);
         let original = Rect::new(10.0, 20.0, 900.0, 600.0);
         harness.windows.insert(key, original);
-        harness.set.pull("a", window(key, Some("Code.exe"), "README.md"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "README.md"));
         harness.set.idle();
         let retained = harness.windows.frame_of(key);
         assert_ne!(retained, Some(original));
@@ -1709,7 +2226,9 @@ mod tests {
         let b = WindowKey::new(46, 0x106);
         for (screen, key) in [("a", a), ("b", b)] {
             harness.windows.insert(key, original);
-            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness
+                .set
+                .pull(screen, window(key, Some("editor.exe"), "Document"));
             harness.set.idle();
         }
         harness.set.restore_cached_screen("missing");
@@ -1728,7 +2247,9 @@ mod tests {
         let other = WindowKey::new(46, 0x106);
         for (screen, key) in [("a", pinned), ("b", other)] {
             harness.windows.insert(key, original);
-            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness
+                .set
+                .pull(screen, window(key, Some("editor.exe"), "Document"));
             harness.set.idle();
             assert_ne!(harness.windows.frame_of(key), Some(original));
         }
@@ -1748,17 +2269,27 @@ mod tests {
         let b_before = harness.set.state_of("b").unwrap();
 
         let key = WindowKey::new(50, 0x300);
-        harness.windows.insert(key, Rect::new(100.0, 100.0, 900.0, 700.0));
+        harness
+            .windows
+            .insert(key, Rect::new(100.0, 100.0, 900.0, 700.0));
         harness.set.pull("a", window(key, Some("Code.exe"), "a.rs"));
         harness.set.idle();
 
         assert!(harness.set.state_of("a").unwrap().placed.is_some());
         assert!(harness.set.state_of("b").unwrap().placed.is_none());
-        assert_eq!(harness.set.state_of("b").unwrap(), b_before, "往 A 铺窗口不该动 B");
+        assert_eq!(
+            harness.set.state_of("b").unwrap(),
+            b_before,
+            "往 A 铺窗口不该动 B"
+        );
 
         harness.set.show_list(Some("a"));
         harness.set.idle();
-        assert_eq!(harness.set.state_of("b").unwrap(), b_before, "show_list(A) 也不该动 B");
+        assert_eq!(
+            harness.set.state_of("b").unwrap(),
+            b_before,
+            "show_list(A) 也不该动 B"
+        );
     }
 
     #[test]
@@ -1768,7 +2299,9 @@ mod tests {
         let second = window(WindowKey::new(52, 0x302), Some("Code.exe"), "second");
         let placed = |id: &str| harness.set.state_of(id).unwrap().placed.unwrap();
         for entry in [&first, &second] {
-            harness.windows.insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness
+                .windows
+                .insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
             harness.set.pull("a", entry.clone());
             harness.set.idle();
         }
@@ -1799,7 +2332,9 @@ mod tests {
         let first = window(WindowKey::new(51, 0x301), Some("notes.exe"), "first");
         let other = window(WindowKey::new(52, 0x302), Some("edit.exe"), "second");
         for (id, entry) in [("a", &first), ("b", &other)] {
-            harness.windows.insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness
+                .windows
+                .insert_window(entry.clone(), Rect::new(10.0, 20.0, 900.0, 600.0));
             harness.set.pull(id, entry.clone());
             harness.set.idle();
         }
@@ -1828,12 +2363,16 @@ mod tests {
         let key = WindowKey::new(51, 0x301);
         harness.windows.insert(key, original);
 
-        harness.set.pull("a", window(key, Some("Code.exe"), "同一个窗口"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "同一个窗口"));
         harness.set.idle();
         assert!(harness.set.state_of("a").unwrap().placed.is_some());
 
         // 同一窗口改投 B 屏。
-        harness.set.pull("b", window(key, Some("Code.exe"), "同一个窗口"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "同一个窗口"));
         harness.set.idle();
 
         let a_state = harness.set.state_of("a").unwrap();
@@ -1841,19 +2380,25 @@ mod tests {
         assert!(a_state.list_visible, "A 要回到 App 资源库");
         assert!(harness.set.state_of("b").unwrap().placed.is_some());
 
-        let store = RestoreRecordStore::<PhoneRecord>::new(
-            harness.paths.record_file_for_screen(Some("b")),
-        );
+        let store =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("b")));
         let record = store.pending().expect("B 屏应有还原记录");
-        assert_eq!(record.original, original, "跨屏转移要沿用来源屏的原始还原坐标");
+        assert_eq!(
+            record.original, original,
+            "跨屏转移要沿用来源屏的原始还原坐标"
+        );
     }
 
     #[test]
     fn transfer_never_leaves_both_persistent_ledgers_absent() {
         let harness = ready_two_screens();
         let key = WindowKey::new(51, 0x301);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-        harness.set.pull("a", window(key, Some("Code.exe"), "continuous debt"));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "continuous debt"));
         harness.set.idle();
         let source = harness.paths.record_file_for_screen(Some("a"));
         let target = harness.paths.record_file_for_screen(Some("b"));
@@ -1861,17 +2406,27 @@ mod tests {
         let observed = Arc::clone(&snapshots);
         harness.windows.on_look(move |looked_up| {
             if looked_up == key {
-                observed.lock().unwrap().push((source.is_file(), target.is_file()));
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((source.is_file(), target.is_file()));
             }
         });
 
-        harness.set.pull("b", window(key, Some("Code.exe"), "continuous debt"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "continuous debt"));
         harness.set.idle();
 
         let snapshots = snapshots.lock().unwrap();
-        assert!(!snapshots.is_empty(), "observe target preparation and placement");
-        assert!(snapshots.iter().all(|(source, target)| *source || *target),
-            "a crash at any observed boundary must retain a persistent debt: {snapshots:?}");
+        assert!(
+            !snapshots.is_empty(),
+            "observe target preparation and placement"
+        );
+        assert!(
+            snapshots.iter().all(|(source, target)| *source || *target),
+            "a crash at any observed boundary must retain a persistent debt: {snapshots:?}"
+        );
         assert!(!harness.set.record_file_exists("a"));
         assert!(harness.set.record_file_exists("b"));
     }
@@ -1882,8 +2437,12 @@ mod tests {
 
         let harness = ready_two_screens();
         let key = WindowKey::new(51, 0x301);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-        harness.set.pull("a", window(key, Some("Code.exe"), "source retained"));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "source retained"));
         harness.set.idle();
         let source = harness.paths.record_file_for_screen(Some("a"));
         let source_bytes = std::fs::read(&source).unwrap();
@@ -1899,15 +2458,29 @@ mod tests {
             }
         });
 
-        harness.set.pull("b", window(key, Some("Code.exe"), "source retained"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "source retained"));
         harness.set.idle();
 
-        assert_eq!(observations.load(Ordering::SeqCst), 2, "target appears after leftover check");
+        assert_eq!(
+            observations.load(Ordering::SeqCst),
+            2,
+            "target appears after leftover check"
+        );
         assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
-        assert_eq!(std::fs::read(&target).unwrap(), target_bytes, "no target replacement");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            target_bytes,
+            "no target replacement"
+        );
         assert!(harness.set.state_of("a").unwrap().placed.is_some());
         assert!(harness.set.state_of("b").unwrap().placed.is_none());
-        assert_eq!(harness.windows.zoom_delta_total(), 2, "no premature repayment");
+        assert_eq!(
+            harness.windows.zoom_delta_total(),
+            2,
+            "no premature repayment"
+        );
     }
 
     #[test]
@@ -1921,13 +2494,19 @@ mod tests {
         let other = closed_record(92, "notepad.exe");
         source.record(&original).unwrap();
         target.record(&other).unwrap();
-        assert_eq!(source.try_transfer_to(&target).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            source.try_transfer_to(&target).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         assert_eq!(source.pending(), Some(original.clone()));
         assert_eq!(target.pending(), Some(other));
         let outside_path = harness.dir.join("other-directory").join("restore.json");
         std::fs::create_dir(outside_path.parent().unwrap()).unwrap();
         let outside = RestoreRecordStore::<PhoneRecord>::new(&outside_path);
-        assert_eq!(source.try_transfer_to(&outside).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            source.try_transfer_to(&outside).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         assert!(!outside_path.exists());
         assert_eq!(source.pending(), Some(original));
     }
@@ -1936,7 +2515,8 @@ mod tests {
     #[test]
     fn transfer_store_refuses_a_dangling_target_without_losing_source() {
         let harness = ready_two_screens();
-        let source = RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
+        let source =
+            RestoreRecordStore::<PhoneRecord>::new(harness.paths.record_file_for_screen(Some("a")));
         let target_path = harness.paths.record_file_for_screen(Some("b"));
         let backing = harness.dir.join("missing-transfer-target");
         let original = closed_record(91, "Code.exe");
@@ -1955,8 +2535,14 @@ mod tests {
         let result = source.try_transfer_to(&target);
         let target_retained = std::fs::symlink_metadata(&target_path).is_ok();
         std::fs::remove_dir(&target_path).unwrap();
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
-        assert!(target_retained, "the dangling target entry must be preserved");
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(
+            target_retained,
+            "the dangling target entry must be preserved"
+        );
         assert_eq!(source.pending(), Some(original));
     }
 
@@ -1964,12 +2550,21 @@ mod tests {
     fn transfer_settles_source_before_both_desks_recover() {
         let harness = ready_two_screens();
         let key = WindowKey::new(51, 0x301);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-        harness.set.pull("a", window(key, Some("Code.exe"), "single debt"));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "single debt"));
         harness.set.idle();
-        harness.set.pull("b", window(key, Some("Code.exe"), "single debt"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "single debt"));
         harness.set.idle();
-        assert!(!harness.set.record_file_exists("a"), "移交后只能留下目标债务");
+        assert!(
+            !harness.set.record_file_exists("a"),
+            "移交后只能留下目标债务"
+        );
         harness.set.put_back(Some("b"));
         harness.set.recover();
         harness.set.idle();
@@ -1981,25 +2576,39 @@ mod tests {
         for list_visible in [false, true] {
             let harness = ready_two_screens();
             let key = WindowKey::new(51, 0x301);
-            harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-            harness.set.pull("a", window(key, Some("Code.exe"), "source retained"));
+            harness
+                .windows
+                .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness
+                .set
+                .pull("a", window(key, Some("Code.exe"), "source retained"));
             harness.set.idle();
             if list_visible {
                 harness.set.show_list(Some("a"));
                 harness.set.idle();
             }
-            assert_eq!(harness.set.state_of("a").expect("source").list_visible, list_visible);
+            assert_eq!(
+                harness.set.state_of("a").expect("source").list_visible,
+                list_visible
+            );
             let target = harness.paths.record_file_for_screen(Some("b"));
             std::fs::create_dir(&target).expect("block target source");
-            harness.set.pull("b", window(key, Some("Code.exe"), "source retained"));
+            harness
+                .set
+                .pull("b", window(key, Some("Code.exe"), "source retained"));
             harness.set.idle();
             let source = harness.set.state_of("a").expect("source");
             assert!(source.placed.is_some());
-            assert_eq!(source.list_visible, list_visible, "拒收后应恢复来源屏原来的显示状态");
+            assert_eq!(
+                source.list_visible, list_visible,
+                "拒收后应恢复来源屏原来的显示状态"
+            );
             assert!(harness.set.state_of("b").expect("target").placed.is_none());
             assert_eq!(harness.windows.zoom_delta_total(), 2);
             std::fs::remove_dir(&target).expect("unblock target source");
-            harness.set.pull("b", window(key, Some("Code.exe"), "source retained"));
+            harness
+                .set
+                .pull("b", window(key, Some("Code.exe"), "source retained"));
             harness.set.idle();
             assert!(harness.set.state_of("b").expect("target").placed.is_some());
             harness.set.put_back(Some("b"));
@@ -2015,10 +2624,14 @@ mod tests {
         let key = WindowKey::new(51, 0x301);
         let original = Rect::new(10.0, 20.0, 900.0, 600.0);
         harness.windows.insert(key, original);
-        harness.set.pull("a", window(key, Some("Code.exe"), "failed target fill"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "failed target fill"));
         harness.set.idle();
         harness.windows.misplace_moves(3);
-        harness.set.pull("b", window(key, Some("Code.exe"), "failed target fill"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "failed target fill"));
         harness.set.idle();
         assert!(harness.set.state_of("a").expect("source").placed.is_none());
         assert!(harness.set.state_of("b").expect("target").placed.is_none());
@@ -2037,18 +2650,29 @@ mod tests {
 
         let harness = ready_two_screens();
         let key = WindowKey::new(51, 0x301);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-        harness.set.pull("a", window(key, Some("Code.exe"), "locked source"));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "locked source"));
         harness.set.idle();
         let path = harness.paths.record_file_for_screen(Some("a"));
-        let guard = std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-            .open(&path).expect("deny source settlement");
-        harness.set.pull("b", window(key, Some("Code.exe"), "locked source"));
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2)
+            .open(&path)
+            .expect("deny source settlement");
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "locked source"));
         harness.set.idle();
         assert!(harness.set.state_of("a").expect("source").placed.is_some());
         assert!(harness.set.state_of("b").expect("target").placed.is_none());
         drop(guard);
-        harness.set.pull("b", window(key, Some("Code.exe"), "locked source"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "locked source"));
         harness.set.idle();
         assert!(harness.set.state_of("b").expect("target").placed.is_some());
         harness.set.put_back(Some("b"));
@@ -2064,8 +2688,12 @@ mod tests {
 
         let harness = ready_two_screens();
         let key = WindowKey::new(51, 0x301);
-        harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-        harness.set.pull("a", window(key, Some("Code.exe"), "transfer debt"));
+        harness
+            .windows
+            .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "transfer debt"));
         harness.set.idle();
         let path = harness.paths.record_file_for_screen(Some("a"));
         let guard = Arc::new(std::sync::Mutex::new(None));
@@ -2073,13 +2701,20 @@ mod tests {
         harness.windows.on_zoom(move |_, _| {
             let mut held = lock.lock().expect("lock slot");
             if held.is_none() {
-                *held = Some(std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-                    .open(&path).expect("lock after reservation"));
+                *held = Some(
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0x1 | 0x2)
+                        .open(&path)
+                        .expect("lock after reservation"),
+                );
             }
         });
         harness.windows.set_zoom_ok(false);
         harness.set.put_back(Some("a"));
-        harness.set.pull("b", window(key, Some("Code.exe"), "transfer debt"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "transfer debt"));
         harness.set.idle();
         assert!(harness.set.state_of("a").expect("source").placed.is_some());
         assert!(harness.set.state_of("b").expect("target").placed.is_none());
@@ -2087,7 +2722,9 @@ mod tests {
         guard.lock().expect("lock slot").take();
         harness.windows.on_zoom(|_, _| {});
         harness.windows.set_zoom_ok(true);
-        harness.set.pull("b", window(key, Some("Code.exe"), "transfer debt"));
+        harness
+            .set
+            .pull("b", window(key, Some("Code.exe"), "transfer debt"));
         harness.set.idle();
         assert!(harness.set.state_of("a").expect("source").placed.is_none());
         assert!(harness.set.state_of("b").expect("target").placed.is_some());
@@ -2104,8 +2741,12 @@ mod tests {
         for readd_before_unlock in [false, true] {
             let mut harness = ready_two_screens();
             let key = WindowKey::new(51, 0x301);
-            harness.windows.insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
-            harness.set.pull("a", window(key, Some("Code.exe"), "retired debt"));
+            harness
+                .windows
+                .insert(key, Rect::new(10.0, 20.0, 900.0, 600.0));
+            harness
+                .set
+                .pull("a", window(key, Some("Code.exe"), "retired debt"));
             harness.set.idle();
             let path = harness.paths.record_file_for_screen(Some("a"));
             let ledger = RestoreRecordStore::<PhoneRecord>::new(&path);
@@ -2114,8 +2755,13 @@ mod tests {
             harness.windows.on_zoom(move |_, _| {
                 let mut held = lock.lock().expect("lock slot");
                 if held.is_none() {
-                    *held = Some(std::fs::OpenOptions::new().read(true).share_mode(0x1 | 0x2)
-                        .open(&path).expect("lock after reservation"));
+                    *held = Some(
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .share_mode(0x1 | 0x2)
+                            .open(&path)
+                            .expect("lock after reservation"),
+                    );
                 }
             });
             harness.windows.set_zoom_ok(false);
@@ -2124,12 +2770,18 @@ mod tests {
             harness.set.set_wishes(vec![harness.wish("b")]);
             harness.set.idle();
             if readd_before_unlock {
-                harness.set.set_wishes(vec![harness.wish("a"), harness.wish("b")]);
+                harness
+                    .set
+                    .set_wishes(vec![harness.wish("a"), harness.wish("b")]);
                 harness.set.idle();
             }
             let next = WindowKey::new(52, 0x302);
-            harness.windows.insert(next, Rect::new(30.0, 40.0, 800.0, 600.0));
-            harness.set.pull("a", window(next, Some("Code.exe"), "next"));
+            harness
+                .windows
+                .insert(next, Rect::new(30.0, 40.0, 800.0, 600.0));
+            harness
+                .set
+                .pull("a", window(next, Some("Code.exe"), "next"));
             harness.set.settle_displays();
             harness.set.idle();
             assert_eq!(ledger.pending().expect("reserved source").zoom, 0);
@@ -2142,18 +2794,32 @@ mod tests {
             harness.set.settle_displays();
             harness.set.idle();
             if readd_before_unlock {
-                assert_eq!(ledger.pending().expect("active desk inherited debt").zoom, 2);
+                assert_eq!(
+                    ledger.pending().expect("active desk inherited debt").zoom,
+                    2
+                );
             } else {
-                assert!(ledger.pending().is_none(), "retired source should finish without a new wish");
+                assert!(
+                    ledger.pending().is_none(),
+                    "retired source should finish without a new wish"
+                );
                 assert_eq!(harness.windows.zoom_delta_total(), 0);
             }
             if !readd_before_unlock {
-                harness.set.set_wishes(vec![harness.wish("a"), harness.wish("b")]);
+                harness
+                    .set
+                    .set_wishes(vec![harness.wish("a"), harness.wish("b")]);
                 harness.set.idle();
             }
-            harness.set.pull("a", window(next, Some("Code.exe"), "next"));
+            harness
+                .set
+                .pull("a", window(next, Some("Code.exe"), "next"));
             harness.set.idle();
-            assert_eq!(harness.windows.zoom_delta_total(), 2, "先还旧债再放大新窗口");
+            assert_eq!(
+                harness.windows.zoom_delta_total(),
+                2,
+                "先还旧债再放大新窗口"
+            );
             harness.set.put_back(Some("a"));
             harness.set.recover();
             harness.set.settle_displays();
@@ -2174,11 +2840,19 @@ mod tests {
 
         let first = WindowKey::new(52, 0x302);
         let second = WindowKey::new(53, 0x303);
-        harness.windows.insert(first, Rect::new(10.0, 10.0, 800.0, 600.0));
-        harness.windows.insert(second, Rect::new(30.0, 30.0, 800.0, 600.0));
-        harness.set.pull(legacy, window(first, Some("Code.exe"), "一"));
+        harness
+            .windows
+            .insert(first, Rect::new(10.0, 10.0, 800.0, 600.0));
+        harness
+            .windows
+            .insert(second, Rect::new(30.0, 30.0, 800.0, 600.0));
+        harness
+            .set
+            .pull(legacy, window(first, Some("Code.exe"), "一"));
         harness.set.idle();
-        harness.set.pull("b", window(second, Some("Code.exe"), "二"));
+        harness
+            .set
+            .pull("b", window(second, Some("Code.exe"), "二"));
         harness.set.idle();
 
         assert!(harness.set.record_file_exists(legacy));
@@ -2201,7 +2875,9 @@ mod tests {
         let original = Rect::new(20.0, 30.0, 900.0, 700.0);
         let key = WindowKey::new(77, 0x304);
         harness.windows.insert(key, original);
-        harness.set.pull("a", window(key, Some("Code.exe"), "被别处退出"));
+        harness
+            .set
+            .pull("a", window(key, Some("Code.exe"), "被别处退出"));
         harness.set.idle();
         assert!(harness.set.state_of("a").unwrap().placed.is_some());
 
@@ -2219,28 +2895,43 @@ mod tests {
 
         for computer in [false, true] {
             let mut harness = DeskSetHarness::new();
-            let source = if computer { harness.computer_wish("a") } else { harness.wish("a") };
+            let source = if computer {
+                harness.computer_wish("a")
+            } else {
+                harness.wish("a")
+            };
             harness.set.set_wishes(vec![source, harness.wish("b")]);
             harness.set.idle();
             let original = Rect::new(150.0, 100.0, 900.0, 700.0);
             let key = WindowKey::new(77, 0x305);
             harness.apps.set_running(key.pid, true);
             harness.windows.insert(key, original);
-            harness.set.pull("a", window(key, Some("Code.exe"), "editor"));
+            harness
+                .set
+                .pull("a", window(key, Some("Code.exe"), "editor"));
             harness.set.idle();
             assert_ne!(harness.windows.frame_of(key), Some(original));
 
             harness.windows.misplace_moves(1);
-            harness.set.quit("b", running(key.pid, "VS Code", "Code.exe"));
+            harness
+                .set
+                .quit("b", running(key.pid, "VS Code", "Code.exe"));
             harness.set.idle();
             assert!(harness.apps.is_running(key.pid));
             let target = harness.set.state_of("b").unwrap();
-            assert_eq!(target.notice, Some(DeskNotice::QuitRestoreFailed { app: "VS Code".into() }));
+            assert_eq!(
+                target.notice,
+                Some(DeskNotice::QuitRestoreFailed {
+                    app: "VS Code".into()
+                })
+            );
             assert!(target.quitting.is_empty());
             let source = harness.set.state_of("a").unwrap();
             assert!(source.placed.is_some() || source.borrowed.contains(&key));
 
-            harness.set.quit("b", running(key.pid, "VS Code", "Code.exe"));
+            harness
+                .set
+                .quit("b", running(key.pid, "VS Code", "Code.exe"));
             harness.set.idle();
             assert!(!harness.apps.is_running(key.pid));
             assert_eq!(harness.windows.frame_of(key), Some(original));
@@ -2259,23 +2950,30 @@ mod tests {
         std::fs::write(harness.paths.borrowed_file_for_screen("removed"), serde_json::to_vec(&serde_json::json!([
             {"window": orphan, "process_start": 71, "original": original, "was_minimized": false},
         ])).unwrap()).unwrap();
-        harness.set.set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
+        harness
+            .set
+            .set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
         harness.set.idle();
         let borrowed = WindowKey::new(72, 0x702);
         let placed = WindowKey::new(73, 0x703);
         for (screen, key) in [("desk", borrowed), ("phone", placed)] {
             harness.windows.insert(key, original);
-            harness.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            harness
+                .set
+                .pull(screen, window(key, Some("editor.exe"), "Document"));
             harness.set.idle();
             assert_ne!(harness.windows.frame_of(key), Some(original));
         }
         let windows = harness.windows.clone();
-        harness.set.change_desktop_origin(move || {
-            for key in [orphan, borrowed, placed] {
-                assert_eq!(windows.frame_of(key), Some(original));
-            }
-            Ok(())
-        }).unwrap();
+        harness
+            .set
+            .change_desktop_origin(move || {
+                for key in [orphan, borrowed, placed] {
+                    assert_eq!(windows.frame_of(key), Some(original));
+                }
+                Ok(())
+            })
+            .unwrap();
         assert!(harness.set.state_of("desk").unwrap().borrowed.is_empty());
         assert!(harness.set.state_of("phone").unwrap().placed.is_none());
     }
@@ -2286,13 +2984,24 @@ mod tests {
         harness.set.set_wishes(vec![harness.computer_wish("desk")]);
         harness.set.idle();
         let key = WindowKey::new(74, 0x704);
-        harness.windows.insert(key, Rect::new(20.0, 40.0, 450.0, 425.0));
-        harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+        harness
+            .windows
+            .insert(key, Rect::new(20.0, 40.0, 450.0, 425.0));
+        harness
+            .set
+            .pull("desk", window(key, Some("editor.exe"), "Document"));
         harness.set.idle();
         harness.windows.misplace_moves(1);
         let forbidden = || panic!("changed the desktop with an unsettled window record");
         assert!(harness.set.change_desktop_origin(forbidden).is_err());
-        assert!(harness.set.state_of("desk").unwrap().borrowed.contains(&key));
+        assert!(
+            harness
+                .set
+                .state_of("desk")
+                .unwrap()
+                .borrowed
+                .contains(&key)
+        );
         harness.set.change_desktop_origin(|| Ok(())).unwrap();
         let ledger = harness.paths.borrowed_file_for_screen("desk");
         std::fs::write(&ledger, b"invalid").unwrap();
@@ -2312,29 +3021,50 @@ mod tests {
     fn desktop_translation_keeps_live_windows_and_their_durable_original_positions() {
         let mut h = DeskSetHarness::new();
         h.displays.set_origin([0, 0]);
-        h.set.set_wishes(vec![h.computer_wish("desk"), h.wish("phone")]);
+        h.set
+            .set_wishes(vec![h.computer_wish("desk"), h.wish("phone")]);
         h.set.idle();
         let borrowed = WindowKey::new(172, 0x702);
         let placed = WindowKey::new(173, 0x703);
         let original = Rect::new(25.0, 35.0, 550.0, 425.0);
         for (screen, key) in [("desk", borrowed), ("phone", placed)] {
             h.windows.insert(key, original);
-            h.set.pull(screen, window(key, Some("editor.exe"), "Document"));
+            h.set
+                .pull(screen, window(key, Some("editor.exe"), "Document"));
             h.set.idle();
         }
         let before = [borrowed, placed].map(|key| h.windows.frame_of(key).unwrap());
         let displays = h.displays.clone();
-        h.set.change_desktop_origin(move || { displays.set_origin([-1920, 17]); Ok(()) }).unwrap();
+        h.set
+            .change_desktop_origin(move || {
+                displays.set_origin([-1920, 17]);
+                Ok(())
+            })
+            .unwrap();
         for (key, frame) in [borrowed, placed].into_iter().zip(before) {
-            assert_eq!(h.windows.frame_of(key), Some(Rect::new(frame.x - 1920., frame.y + 17., frame.width, frame.height)));
+            assert_eq!(
+                h.windows.frame_of(key),
+                Some(Rect::new(
+                    frame.x - 1920.,
+                    frame.y + 17.,
+                    frame.width,
+                    frame.height
+                ))
+            );
         }
         assert!(h.set.state_of("desk").unwrap().borrowed.contains(&borrowed));
-        assert_eq!(h.set.state_of("phone").unwrap().placed.unwrap().window.key, placed);
+        assert_eq!(
+            h.set.state_of("phone").unwrap().placed.unwrap().window.key,
+            placed
+        );
         h.set.return_borrowed("desk", borrowed);
         h.set.put_back(Some("phone"));
         h.set.idle();
         for key in [borrowed, placed] {
-            assert_eq!(h.windows.frame_of(key), Some(Rect::new(-1895., 52., 550., 425.)));
+            assert_eq!(
+                h.windows.frame_of(key),
+                Some(Rect::new(-1895., 52., 550., 425.))
+            );
         }
     }
 
@@ -2351,19 +3081,31 @@ mod tests {
         harness.windows.insert(first, a);
         harness.windows.insert(second, b);
         for key in [first, second] {
-            harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+            harness
+                .set
+                .pull("desk", window(key, Some("editor.exe"), "Document"));
             harness.set.idle();
         }
         let state = harness.set.state_of("desk").unwrap();
         assert_eq!(state.borrowed.len(), 2);
         assert!(state.placed.is_none());
-        let area = harness.displays.bounds_of(state.display_id.unwrap()).unwrap();
+        let area = harness
+            .displays
+            .bounds_of(state.display_id.unwrap())
+            .unwrap();
         assert!(area.contains(harness.windows.frame_of(first).unwrap().center()));
         assert!(area.contains(harness.windows.frame_of(second).unwrap().center()));
         harness.set.return_borrowed("desk", first);
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(first), Some(a));
-        assert!(harness.set.state_of("desk").unwrap().borrowed.contains(&second));
+        assert!(
+            harness
+                .set
+                .state_of("desk")
+                .unwrap()
+                .borrowed
+                .contains(&second)
+        );
         harness.set.shutdown();
         assert_eq!(harness.windows.frame_of(second), Some(b));
         assert!(!harness.paths.data_dir().join("borrowed-desk.json").exists());
@@ -2379,7 +3121,9 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         harness.set.set_wishes(vec![harness.computer_wish("desk")]);
         harness.set.idle();
-        harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+        harness
+            .set
+            .pull("desk", window(key, Some("editor.exe"), "Document"));
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(key), Some(frame));
         std::fs::remove_dir(path).unwrap();
@@ -2395,7 +3139,9 @@ mod tests {
         let original = Rect::new(150.0, 100.0, 550.0, 425.0);
         for key in [first, second] {
             harness.windows.insert(key, original);
-            harness.set.pull("desk", window(key, Some("editor.exe"), "Document"));
+            harness
+                .set
+                .pull("desk", window(key, Some("editor.exe"), "Document"));
             harness.set.idle();
         }
         harness.windows.misplace_moves(1);
@@ -2405,13 +3151,18 @@ mod tests {
         harness.set.check_returns();
         harness.set.idle();
         assert_eq!(harness.windows.frame_of(first), Some(original));
-        assert_eq!(harness.set.state_of("desk").unwrap().borrowed, [second].into());
+        assert_eq!(
+            harness.set.state_of("desk").unwrap().borrowed,
+            [second].into()
+        );
     }
 
     #[test]
     fn moving_between_a_computer_screen_and_a_phone_preserves_the_physical_origin() {
         let mut harness = DeskSetHarness::new();
-        harness.set.set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
+        harness
+            .set
+            .set_wishes(vec![harness.computer_wish("desk"), harness.wish("phone")]);
         harness.set.idle();
         let key = WindowKey::new(82, 0x382);
         let original = Rect::new(150.0, 100.0, 550.0, 425.0);
@@ -2441,10 +3192,15 @@ mod tests {
         harness.windows.insert(other, current);
         let path = harness.paths.borrowed_file_for_screen("removed/旧电脑屏");
         std::fs::create_dir_all(harness.paths.data_dir()).unwrap();
-        std::fs::write(&path, serde_json::to_vec(&serde_json::json!([
-            {"window": key, "process_start": 75, "original": original, "was_minimized": false},
-            {"window": other, "process_start": 1, "original": original, "was_minimized": false},
-        ])).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!([
+                {"window": key, "process_start": 75, "original": original, "was_minimized": false},
+                {"window": other, "process_start": 1, "original": original, "was_minimized": false},
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
         harness.windows.misplace_moves(1);
         harness.set.recover();
         harness.set.idle();
@@ -2464,12 +3220,18 @@ mod tests {
         harness.set.set_wishes(vec![harness.computer_wish("pc")]);
         harness.set.idle();
 
-        let display = harness.set.state_of("pc").unwrap().display_id.expect("电脑屏");
+        let display = harness
+            .set
+            .state_of("pc")
+            .unwrap()
+            .display_id
+            .expect("电脑屏");
         let bounds = harness.displays.bounds_of(display).expect("屏矩形");
         let key = WindowKey::new(60, 0x400);
-        harness
-            .windows
-            .insert(key, Rect::new(bounds.x + 20.0, bounds.y + 20.0, 300.0, 200.0));
+        harness.windows.insert(
+            key,
+            Rect::new(bounds.x + 20.0, bounds.y + 20.0, 300.0, 200.0),
+        );
 
         let desk = harness.set.desk_of_display(display).expect("desk");
         desk.evacuate_computer_screen_windows();
@@ -2512,18 +3274,35 @@ mod tests {
                 windows.mark_minimized(key);
             }
         });
-        harness.set.desk_of_display(display).unwrap().evacuate_computer_screen_windows();
+        harness
+            .set
+            .desk_of_display(display)
+            .unwrap()
+            .evacuate_computer_screen_windows();
         harness.set.idle();
-        assert_eq!(harness.windows.move_calls(), vec![(resized, Rect::new(660.0, 320.0, 600.0, 400.0))]);
+        assert_eq!(
+            harness.windows.move_calls(),
+            vec![(resized, Rect::new(660.0, 320.0, 600.0, 400.0))]
+        );
     }
 
     #[test]
     fn external_screen_returns_only_windows_moved_by_snug() {
         let mut harness = DeskSetHarness::new();
-        harness.displays.borrow_existing.store(true, std::sync::atomic::Ordering::SeqCst);
-        harness.set.set_wishes(vec![harness.computer_wish("external")]);
+        harness
+            .displays
+            .borrow_existing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        harness
+            .set
+            .set_wishes(vec![harness.computer_wish("external")]);
         harness.set.idle();
-        let display = harness.set.state_of("external").unwrap().display_id.unwrap();
+        let display = harness
+            .set
+            .state_of("external")
+            .unwrap()
+            .display_id
+            .unwrap();
         let screen = harness.displays.bounds_of(display).unwrap();
         let resident = WindowKey::new(216, 101);
         let managed = WindowKey::new(217, 102);
@@ -2531,7 +3310,9 @@ mod tests {
         let external = Rect::new(screen.x + 40.0, screen.y + 50.0, 400.0, 250.0);
         harness.windows.insert(resident, external);
         harness.windows.insert(managed, original);
-        harness.set.pull("external", window(managed, Some("editor.exe"), "Document"));
+        harness
+            .set
+            .pull("external", window(managed, Some("editor.exe"), "Document"));
         harness.set.idle();
         assert!(screen.contains(harness.windows.frame_of(managed).unwrap().center()));
         harness.set.set_wishes(Vec::new());
@@ -2562,7 +3343,11 @@ mod tests {
             .evacuate_computer_screen_windows();
         harness.set.idle();
 
-        assert_eq!(harness.windows.frame_of(key), Some(original), "屏没就绪不该搬");
+        assert_eq!(
+            harness.windows.frame_of(key),
+            Some(original),
+            "屏没就绪不该搬"
+        );
     }
 
     #[test]
@@ -2593,8 +3378,11 @@ mod tests {
         let first = WindowKey::new(76, 0x376);
         let second = WindowKey::new(77, 0x377);
         let original = Rect::new(90., 75., 700., 500.);
-        for key in [first, second] { h.windows.insert(key, original); }
-        h.set.pull("screen", window(first, Some("editor.exe"), "First"));
+        for key in [first, second] {
+            h.windows.insert(key, original);
+        }
+        h.set
+            .pull("screen", window(first, Some("editor.exe"), "First"));
         h.set.idle();
         assert!(h.set.state_of("screen").unwrap().placed.is_some());
         wish.behavior = ScreenBehavior::Computer;
@@ -2604,7 +3392,8 @@ mod tests {
         assert_eq!(h.set.state_of("screen").unwrap().display_id, Some(display));
         assert_eq!(h.windows.frame_of(first), Some(original));
         for key in [first, second] {
-            h.set.pull("screen", window(key, Some("editor.exe"), "Document"));
+            h.set
+                .pull("screen", window(key, Some("editor.exe"), "Document"));
             h.set.idle();
         }
         assert_eq!(h.set.state_of("screen").unwrap().borrowed.len(), 2);
@@ -2622,7 +3411,9 @@ mod tests {
         assert!(h.set.is_any_touch_ready());
         assert_eq!(done.display_id, Some(display));
         assert!(done.borrowed.is_empty());
-        for key in [first, second] { assert_eq!(h.windows.frame_of(key), Some(original)); }
+        for key in [first, second] {
+            assert_eq!(h.windows.frame_of(key), Some(original));
+        }
     }
 
     #[test]
@@ -2642,7 +3433,11 @@ mod tests {
         let desk = harness.set.desk_for_screen(Some("a")).unwrap();
         assert_eq!(desk.screen_name(), "改过的名字");
         assert_eq!(harness.set.fit_of("a"), Some(narrow.clone()));
-        assert_eq!(harness.displays.fit_of(display), Some(narrow), "屏也要换比例");
+        assert_eq!(
+            harness.displays.fit_of(display),
+            Some(narrow),
+            "屏也要换比例"
+        );
     }
 
     #[test]
@@ -2650,7 +3445,9 @@ mod tests {
         let harness = ready_two_screens();
 
         let first = WindowKey::new(70, 0x500);
-        harness.windows.insert(first, Rect::new(10.0, 10.0, 900.0, 700.0));
+        harness
+            .windows
+            .insert(first, Rect::new(10.0, 10.0, 900.0, 700.0));
         harness.set.pull("a", window(first, Some("Code.exe"), "一"));
         harness.set.idle();
         // 默认 2 级。
@@ -2662,8 +3459,12 @@ mod tests {
 
         // 同一个 App 放到 B：应带上 A 记住的 3 级，而不是回到默认 2 级。
         let second = WindowKey::new(71, 0x501);
-        harness.windows.insert(second, Rect::new(10.0, 10.0, 900.0, 700.0));
-        harness.set.pull("b", window(second, Some("Code.exe"), "二"));
+        harness
+            .windows
+            .insert(second, Rect::new(10.0, 10.0, 900.0, 700.0));
+        harness
+            .set
+            .pull("b", window(second, Some("Code.exe"), "二"));
         harness.set.idle();
         assert_eq!(
             harness.windows.zoom_delta_total(),

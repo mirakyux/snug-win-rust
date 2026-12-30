@@ -4,11 +4,11 @@
 
 ## 参考版本
 
-截至 2026-12-27，macOS 主库已核对至 v2.17.0，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
+截至 2026-12-30，macOS 主库已核对至 v2.17.3，四个社区分支沿用各自最近核对的版本。表中的版本号属于各自仓库，远控软件本身的版本另行标明。
 
 | 仓库 | 核对版本与提交 | 对 Windows 实现的影响 |
 | --- | --- | --- |
-| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.17.0](https://github.com/zephyr4123/snug/releases/tag/v2.17.0)（2026-12-25），主线 `923227b43b` | 在 macOS 自己的实体屏上可选启用触控手势；此前的逐屏操作模式、字号、资源库交互、远控比例建议（含铺满整屏）、窗口归还和多屏指针通路仍在。Windows 不接管实体屏手势。 |
+| [zephyr4123/snug](https://github.com/zephyr4123/snug) | [v2.17.3](https://github.com/zephyr4123/snug/releases/tag/v2.17.3)（2026-12-30），主线 `bbb43cc7e9` | v2.17.1 先收起 Snug 自己的面板再撤屏，v2.17.2 修复远控旋转后恢复屏幕方向，v2.17.3 收口跨屏换窗归属与取消询问后的关闭按钮状态。方向恢复和面板生命周期依赖 macOS；Windows 沿用现有撤屏前归还窗口、触控屏手势边界和跨屏归属实现，不直接移植 Swift 专属代码。 |
 | [rizetngan/snug-for-windows](https://github.com/rizetngan/snug-for-windows) | v0.2.52 · `4d133ac340` | Windows 逐屏模式切换、设置窗口重开、应用字号跟随与窗口归还。 |
 | [nicocart/snug-win](https://github.com/nicocart/snug-win) | v1.10.0 · `562102b0a0` | 显示器身份核验、CrossDesk 1.7.8 重新枚举屏幕、断线时重置输入和 ToDesk 视频会话识别。 |
 | [skyvense/snug-sunlogin](https://github.com/skyvense/snug-sunlogin) | v2.7.5 · `be7d7c1e9c` | 向日葵实验选项按被控桌面会话建屏和撤屏。单凭日志增长无法确认新连接。 |
@@ -16,11 +16,21 @@
 
 [2026-12-08 的五库整合记录](../archive/upstream-integration-20261208.md)保留了此前 v2.15.0 基线、各分支当时的提交和分项测试结果。
 
+## v2.17.3：最新上游收口（Windows 的取舍）
+
+上游已从 v2.17.0 发布到 [v2.17.3](https://github.com/zephyr4123/snug/releases/tag/v2.17.3)，对应主线提交 `bbb43cc7e93717cd641b94c32627101d78daf36c`。逐项核对 `v2.17.0..v2.17.3` 后，Windows 需要保持的边界如下：
+
+- **v2.17.1（#74）**：macOS 在撤屏前先收起 Snug 自己的面板，避免资源库残留到主屏。Windows 的 `Desk::remove_screen` 已先归还窗口、再撤显示器并把状态切回资源库；关闭进程时由 `PhoneHomeApp::finish` 统一收控制器。Windows 不直接照搬 macOS 的 `WindowService`，面板在撤屏瞬间的可见性仍由 Windows UI 路径负责。
+- **v2.17.2（#97）**：远控把 macOS 屏幕转向后，撤屏时恢复原方向。Windows 的虚拟显示驱动方向由 Windows 显示配置管理，当前无同一运行路径；不移植 macOS 的旋转恢复逻辑。
+- **v2.17.3（PR #76）**：把换窗跟随的跨屏归属检查集中到 `DeskSet`，并在询问弹窗取消或停止监视后恢复关闭按钮拦截。Windows 已在 `snug-core::desk::DeskSet` 统一执行跨屏转移，并由关闭按钮状态代数使过期查询失效；本次核对没有新的 Windows 专属改动。
+
+因此本项目的「跟进上游」基线更新为 v2.17.3；后续若出现 Windows 端对应报告，应在现有 `DeskSet` / `Desk` 入口修复，而不是引入 Swift 平台层。
+
 ## v2.17.0：Mac 自己的屏幕手势（Windows 不移植）
 
 [v2.17.0](https://github.com/zephyr4123/snug/releases/tag/v2.17.0) 的唯一运行功能是 [Issue #96](https://github.com/zephyr4123/snug/issues/96)：在不启用 Snug 虚拟屏时，也可以让远控输入在 Mac 自己的内建或外接显示器上翻译为单指滚动、长按拖动和长按松开右键。功能默认关闭，只有总手势开关、Mac 屏手势开关、辅助功能权限和远控在线四项同时满足时才接管实体屏；断连、重排或关闭监听时会补齐滚动结束并清理管线状态。
 
-Windows 端不直接移植这项功能。当前 `Controller::sync_touch` 只为已确认上线的 Snug 触控屏建立 `TouchPane` 区域，实体屏不会进入手势接管范围；这条边界保护本机鼠标、触控板和实体显示器布局。Windows 仍支持在 Snug 虚拟屏上使用现有触控手势，v2026.12.27 的远控比例与分辨率行为不变。上游其余提交只是原型、说明、测试和远控能力文案，没有新的 Windows 可复用运行逻辑。
+Windows 端不直接移植这项功能。当前 `Controller::sync_touch` 只为已确认上线的 Snug 触控屏建立 `TouchPane` 区域，实体屏不会进入手势接管范围；这条边界保护本机鼠标、触控板和实体显示器布局。Windows 仍支持在 Snug 虚拟屏上使用现有触控手势，v2026.12.30 的远控比例与分辨率行为不变。上游其余提交只是原型、说明、测试和远控能力文案，没有新的 Windows 可复用运行逻辑。
 
 ## v2.16.5：手机竖屏铺满整屏
 
@@ -32,7 +42,7 @@ Windows 端已接入同一编辑器行为。选择「铺满整屏」或具体远
 
 [从上次核对的 `ee144779f1` 到 `afafa18af3` 的 6 个提交](https://github.com/zephyr4123/snug/compare/ee144779f142861ff6f9da0a12435627512dfb9b...afafa18af3194334f79b394e36cf2a64a8913f40)中，唯一影响运行行为的是 yupeng 的 [PR #94](https://github.com/zephyr4123/snug/pull/94)。在报告的三屏 Mac 上，新手机屏占了右屏的位置，右屏被挤到只与左屏碰角的位置。撤屏后系统已接通右屏，旧逻辑却把它移回了角落。
 
-Windows v2026.12.27 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
+Windows v2026.12.30 沿用[共用边判定和新屏让位](../../crates/snug-win/src/display/primary/arrangement.rs)，但只在能接回本次加撤屏失去通路的实体屏时自动调整。已经能从实体主屏一路移入的布局，即使坐标变了也会保留。Windows 逐块建撤屏，每次只有刚建好的那块 Snug 屏可以让位。[提交条件](../architecture/display-parity.md#加撤屏后恢复鼠标通路) · [三屏验收](display-acceptance.md#三屏之间移动鼠标)
 
 ## 2026-12-16 的 PR 与 Issue
 
